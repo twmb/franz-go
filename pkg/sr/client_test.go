@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"reflect"
 	"strconv"
 	"strings"
@@ -756,5 +757,30 @@ func TestRequestsInFlight(t *testing.T) {
 	}
 	if p := peak.Load(); p != maxConcurrentRequests {
 		t.Errorf("peak requests in flight: got %d, want %d", p, maxConcurrentRequests)
+	}
+}
+
+// TestWithParamsKeepsContextParams checks that params already in the
+// context survive a later WithParams, including the one HardDelete adds.
+func TestWithParamsKeepsContextParams(t *testing.T) {
+	var query url.Values
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		query = r.URL.Query()
+		w.Write([]byte(`[1]`))
+	}))
+	t.Cleanup(ts.Close)
+	cl, err := NewClient(URLs(ts.URL))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := WithParams(context.Background(), RawParams(url.Values{"tenant": {"a"}}))
+	ctx = WithParams(ctx, Verbose)
+	if _, err := cl.DeleteSubject(ctx, "foo", HardDelete); err != nil {
+		t.Fatal(err)
+	}
+	for k, v := range map[string]string{"tenant": "a", "verbose": "true", "permanent": "true"} {
+		if got := query.Get(k); got != v {
+			t.Errorf("query param %q: got %q, want %q", k, got, v)
+		}
 	}
 }
