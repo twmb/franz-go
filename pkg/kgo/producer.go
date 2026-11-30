@@ -789,6 +789,11 @@ func (cl *Client) produce(
 	cl.loadPartsAndPartition(promisedRec{ctx, promise, r})
 }
 
+type recErr struct {
+	idx int32
+	err error
+}
+
 type batchPromise struct {
 	baseOffset int64
 	pid        int64
@@ -797,6 +802,7 @@ type batchPromise struct {
 	beforeBuf  bool
 	recs       []promisedRec
 	err        error
+	recErrs    []recErr // sorted by idx, at most one per record; these replace err for the records they name
 }
 
 // promiseBatch finishes a batch of records. This never parks on the ring's
@@ -847,7 +853,12 @@ func (p *producer) finishPromises(b batchPromise) {
 start:
 	for i, pr := range b.recs {
 		pr.LeaderEpoch = -1
-		if b.err != nil {
+		err := b.err
+		if err != nil {
+			if len(b.recErrs) > 0 && b.recErrs[0].idx == int32(i) {
+				err = b.recErrs[0].err
+				b.recErrs = b.recErrs[1:]
+			}
 			// Failed records carry unknown-sentinels, not the
 			// batchPromise zero values: without this, a failed
 			// record's offset was its index within the failed
@@ -868,7 +879,7 @@ start:
 			pr.ProducerEpoch = b.epoch
 			pr.Attrs = b.attrs
 		}
-		recBroadcast := cl.finishRecordPromise(pr, b.err, b.beforeBuf)
+		recBroadcast := cl.finishRecordPromise(pr, err, b.beforeBuf)
 		broadcast = broadcast || recBroadcast
 	}
 	clear(b.recs) // drop references so the pooled slice does not retain them
