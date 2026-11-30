@@ -613,7 +613,8 @@ func TestCreateSchemaWithContext(t *testing.T) {
 	dummySchema := Schema{Schema: `{"type":"string"}`}
 
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		path := r.URL.EscapedPath()
+		// Like the registry, accept the context name without its dot.
+		path := strings.Replace(r.URL.EscapedPath(), "/contexts/myctx/", "/contexts/.myctx/", 1)
 		var output any
 		switch {
 		case path == "/contexts/.myctx/subjects/foo/versions" && r.Method == http.MethodPost:
@@ -657,6 +658,22 @@ func TestCreateSchemaWithContext(t *testing.T) {
 		}
 		if ss.ID != 1 {
 			t.Errorf("expected ID 1, got %d", ss.ID)
+		}
+	})
+
+	t.Run("InContextNoDot", func(t *testing.T) {
+		// The registry adds the missing dot: "myctx" stores
+		// subjects as ":.myctx:foo".
+		c, err := NewClient(URLs(ts.URL))
+		if err != nil {
+			t.Fatalf("unable to create client: %s", err)
+		}
+		ss, err := c.CreateSchema(InContext(ctx, "myctx"), "foo", dummySchema)
+		if err != nil {
+			t.Fatalf("CreateSchema with InContext without dot failed: %s", err)
+		}
+		if ss.Subject != ":.myctx:foo" {
+			t.Errorf("expected subject %q, got %q", ":.myctx:foo", ss.Subject)
 		}
 	})
 

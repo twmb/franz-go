@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/url"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 )
@@ -483,6 +484,11 @@ func (cl *Client) CreateSchemaWithIDAndVersion(ctx context.Context, subject stri
 	// context prefix (e.g. ":.myctx:subject"). We need to match against
 	// both the plain subject and the context-prefixed form.
 	ctxName := cl.schemaContext(ctx)
+	// The registry adds a missing leading dot to a context name, so
+	// InContext(ctx, "foo") stores subjects as ":.foo:subject".
+	if ctxName != "" && !strings.HasPrefix(ctxName, ".") {
+		ctxName = "." + ctxName
+	}
 	for _, usage := range usages {
 		if usage.Subject == subject {
 			return usage, nil
