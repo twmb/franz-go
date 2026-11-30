@@ -2,6 +2,7 @@ package kgo
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -1325,11 +1326,12 @@ func (s *sink) handleReqRespBatch(
 		fallthrough
 	default:
 		if err != nil {
+			batch.reject(err, rp)
 			s.cl.cfg.logger.Log(LogLevelInfo, "batch in a produce request failed",
 				"broker", logID(s.nodeID),
 				"topic", topic,
 				"partition", rp.Partition,
-				"err", err,
+				"err", cmp.Or(batch.rejectErr, err),
 				"err_is_retryable", kerr.IsRetriable(err),
 				"max_retries_reached", !failUnknown && batch.tries.Load() > s.cl.cfg.recordRetries,
 			)
@@ -1360,6 +1362,30 @@ func (s *sink) handleReqRespBatch(
 		}
 	}
 	return false, didProduce // no retry
+}
+
+// reject saves the broker's description of why it rejected this batch, if the
+// broker sent one, for failAllRecords to use.
+func (b *recBatch) reject(err error, rp *kmsg.ProduceResponseTopicPartition) {
+	var msg string
+	if rp.ErrorMessage != nil {
+		msg = *rp.ErrorMessage
+	}
+	if msg == "" && len(rp.ErrorRecords) == 0 {
+		return
+	}
+	b.rejectErr = &ErrRecordRejected{Err: err, Message: msg}
+	for _, re := range rp.ErrorRecords {
+		var recMsg string
+		if re.ErrorMessage != nil {
+			recMsg = *re.ErrorMessage
+		}
+		// RecordMessage marks the records that caused the rejection, so
+		// it must not be empty even if the broker sent no message.
+		recMsg = cmp.Or(recMsg, msg, err.Error())
+		b.recErrs = append(b.recErrs, recErr{re.RelativeOffset, &ErrRecordRejected{Err: err, Message: msg, RecordMessage: recMsg}})
+	}
+	slices.SortFunc(b.recErrs, func(l, r recErr) int { return cmp.Compare(l.idx, r.idx) })
 }
 
 // finishBatch removes a batch from its owning record buffer and finishes all
@@ -1964,8 +1990,9 @@ func (recBuf *recBuf) failAllRecords(err error) {
 		batch.mu.Unlock()
 
 		recBuf.cl.producer.promiseBatch(batchPromise{
-			recs: records,
-			err:  err,
+			recs:    records,
+			err:     cmp.Or(batch.rejectErr, err),
+			recErrs: batch.recErrs,
 		})
 	}
 	recBuf.resetBatchDrainIdx()
@@ -2071,6 +2098,12 @@ type recBatch struct {
 
 	mu      xsync.Mutex   // guards appendTo's reading of records against failAllRecords emptying it
 	records []promisedRec // record w/ length, ts calculated
+
+	// If the broker rejected this batch and described why, rejectErr is the
+	// error for this batch's records, and recErrs has the errors of the
+	// records the broker said are bad.
+	rejectErr error
+	recErrs   []recErr
 
 	// stream is set on a batch that mergeBacklog built: the records are
 	// already compressed, and appendTo writes the blob rather than

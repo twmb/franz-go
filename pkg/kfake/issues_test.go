@@ -1,6 +1,7 @@
 package kfake
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"errors"
@@ -6268,5 +6269,102 @@ func TestPausedTopicSplitAcrossFetchEntries(t *testing.T) {
 	cl.ResumeFetchTopics("a")
 	if fs := cl.PollRecords(ctx, 10); fs.NumRecords() != 1 || fs.Records()[0].Partition != 1 {
 		t.Errorf("second poll got %v, want one record from a/1", fs.Records())
+	}
+}
+
+// TestIssue1581 ensures that when the broker rejects a batch, only the records
+// the broker names have a RecordMessage, and only records in the rejected batch
+// fail with ErrRecordRejected. The partition's next batch is failed as well,
+// with the broker's plain error.
+func TestIssue1581(t *testing.T) {
+	t.Parallel()
+	const topic, batchMsg = "issue-1581", "the batch is invalid"
+	type named struct {
+		idx int32
+		msg string // "" for none
+	}
+	for _, test := range []struct {
+		name  string
+		msg   string         // the batch's message, "" for none
+		named []named        // records the broker names, in the order it names them
+		want  map[int]string // records that must have a RecordMessage => that RecordMessage
+	}{
+		{
+			name:  "both messages",
+			msg:   batchMsg,
+			named: []named{{9, "not in the batch"}, {1, ""}, {0, "record 0 is invalid"}, {-1, "not in the batch"}},
+			want:  map[int]string{0: "record 0 is invalid", 1: batchMsg},
+		},
+		{name: "only a batch message", msg: batchMsg},
+		{name: "no message", named: []named{{1, ""}}, want: map[int]string{1: kerr.InvalidRecord.Error()}},
+		{name: "no details"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			c := newCluster(t, NumBrokers(1), SeedTopics(1, topic))
+			c.ControlKey(int16(kmsg.Produce), func(kreq kmsg.Request) (kmsg.Response, error, bool) {
+				req := kreq.(*kmsg.ProduceRequest)
+				sp := kmsg.NewProduceResponseTopicPartition()
+				sp.ErrorCode = kerr.InvalidRecord.Code
+				if test.msg != "" {
+					sp.ErrorMessage = &test.msg
+				}
+				for _, n := range test.named {
+					re := kmsg.NewProduceResponseTopicPartitionErrorRecord()
+					re.RelativeOffset = n.idx
+					if n.msg != "" {
+						re.ErrorMessage = &n.msg
+					}
+					sp.ErrorRecords = append(sp.ErrorRecords, re)
+				}
+				st := kmsg.NewProduceResponseTopic()
+				st.Topic, st.TopicID = req.Topics[0].Topic, req.Topics[0].TopicID
+				st.Partitions = append(st.Partitions, sp)
+				resp := req.ResponseKind().(*kmsg.ProduceResponse)
+				resp.Topics = append(resp.Topics, st)
+				return resp, nil, true
+			})
+
+			// A batch cannot fit both big records, so the first batch is
+			// records 0 to 2 and the second is records 3 to 5.
+			cl := newPlainClient(t, c, kgo.DefaultProduceTopic(topic), kgo.ManualFlushing())
+			big := strings.Repeat("x", 600<<10)
+			errs := make([]error, 6)
+			for i, v := range []string{"a", "b", big, big, "c", "d"} {
+				cl.Produce(context.Background(), kgo.StringRecord(v), func(_ *kgo.Record, err error) { errs[i] = err })
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			if err := cl.Flush(ctx); err != nil {
+				t.Fatalf("flush: %v", err)
+			}
+
+			for i, err := range errs {
+				if !errors.Is(err, kerr.InvalidRecord) {
+					t.Errorf("record %d: got %v, want INVALID_RECORD", i, err)
+				}
+				var got kgo.ErrRecordRejected
+				rej, ok := errors.AsType[*kgo.ErrRecordRejected](err)
+				if ok {
+					got = *rej
+				}
+				wantRej := i < 3 && (test.msg != "" || test.named != nil)
+				var wantMsg string
+				if wantRej {
+					wantMsg = test.msg
+				}
+				if ok != wantRej || got.Message != wantMsg || got.RecordMessage != test.want[i] {
+					t.Errorf("record %d: got %v (rejected %v, Message %q, RecordMessage %q), want rejected %v, %q, %q",
+						i, err, ok, got.Message, got.RecordMessage, wantRej, wantMsg, test.want[i])
+				}
+				wantText := kerr.InvalidRecord.Error()
+				if m := cmp.Or(test.want[i], wantMsg); m != "" && m != wantText {
+					wantText += ": " + m
+				}
+				if err.Error() != wantText {
+					t.Errorf("record %d: got %q, want %q", i, err, wantText)
+				}
+			}
+		})
 	}
 }
