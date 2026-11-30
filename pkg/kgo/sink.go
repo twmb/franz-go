@@ -2,6 +2,7 @@ package kgo
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -922,7 +923,7 @@ func (s *sink) handleReqRespNoack(b *bytes.Buffer, debug bool, req *produceReque
 				if debug {
 					fmt.Fprintf(b, "%d{0=>%d}, ", partition, len(batch.records))
 				}
-				s.cl.finishBatch(batch.recBatch, req.producerID, req.producerEpoch, 0, nil)
+				s.cl.finishBatch(batch.recBatch, req.producerID, req.producerEpoch, 0, nil, nil)
 			} else if debug {
 				fmt.Fprintf(b, "%d{skipped}, ", partition)
 			}
@@ -1258,7 +1259,7 @@ func (s *sink) handleReqRespBatch(
 			// A pinned batch's epoch can be behind the one we must stop.
 			s.cl.failProducerID(reqID, reqEpoch, err)
 
-			s.cl.finishBatch(batch.recBatch, producerID, producerEpoch, rp.BaseOffset, err)
+			s.cl.finishBatch(batch.recBatch, producerID, producerEpoch, rp.BaseOffset, err, nil)
 			if debug {
 				fmt.Fprintf(b, "fatal@%d,%d(%s)}, ", rp.BaseOffset, nrec, err)
 			}
@@ -1324,7 +1325,9 @@ func (s *sink) handleReqRespBatch(
 		err = nil
 		fallthrough
 	default:
+		var recErrs []error
 		if err != nil {
+			err, recErrs = rejectionErrs(err, rp, nrec)
 			s.cl.cfg.logger.Log(LogLevelInfo, "batch in a produce request failed",
 				"broker", logID(s.nodeID),
 				"topic", topic,
@@ -1349,7 +1352,7 @@ func (s *sink) handleReqRespBatch(
 				batch.owner.addedToTxn.Swap(true)
 			}
 		}
-		s.cl.finishBatch(batch.recBatch, producerID, producerEpoch, rp.BaseOffset, err)
+		s.cl.finishBatch(batch.recBatch, producerID, producerEpoch, rp.BaseOffset, err, recErrs)
 		didProduce = err == nil
 		if debug {
 			if err != nil {
@@ -1362,19 +1365,54 @@ func (s *sink) handleReqRespBatch(
 	return false, didProduce // no retry
 }
 
+// rejectionErrs returns the errors for a batch of nrec records the broker
+// rejected with err. If the broker sent no details, it returns err and nil.
+// Otherwise every record fails with an *ErrRecordRejected: batchErr, except
+// each record i the broker named as a cause (KIP-467), which fails with
+// recErrs[i] and also has a RecordMessage. recErrs[i] is nil for every other
+// record.
+func rejectionErrs(err error, rp *kmsg.ProduceResponseTopicPartition, nrec int) (batchErr error, recErrs []error) {
+	var msg string
+	if rp.ErrorMessage != nil {
+		msg = *rp.ErrorMessage
+	}
+	if msg == "" && len(rp.ErrorRecords) == 0 {
+		return err, nil
+	}
+	desc := err.Error()
+	if ke, ok := errors.AsType[*kerr.Error](err); ok {
+		desc = ke.Description
+	}
+	recErrs = make([]error, nrec)
+	for _, re := range rp.ErrorRecords {
+		if re.RelativeOffset < 0 || int(re.RelativeOffset) >= nrec {
+			continue
+		}
+		var recMsg string
+		if re.ErrorMessage != nil {
+			recMsg = *re.ErrorMessage
+		}
+		// A named record's RecordMessage must be non-empty, even if the
+		// broker sent no message for the record or the batch.
+		recErrs[re.RelativeOffset] = &ErrRecordRejected{Err: err, Message: msg, RecordMessage: cmp.Or(recMsg, msg, desc)}
+	}
+	return &ErrRecordRejected{Err: err, Message: msg}, recErrs
+}
+
 // finishBatch removes a batch from its owning record buffer and finishes all
-// records in the batch.
+// records in the batch. If the batch failed, recErrs, if non-nil, holds the
+// error for each record in the batch, overriding err where non-nil.
 //
 // This is safe even if the owning recBuf migrated sinks, since we are
 // finishing based off the status of an inflight req from the original sink.
-func (cl *Client) finishBatch(batch *recBatch, producerID int64, producerEpoch int16, baseOffset int64, err error) {
+func (cl *Client) finishBatch(batch *recBatch, producerID int64, producerEpoch int16, baseOffset int64, err error, recErrs []error) {
 	recBuf := batch.owner
 
 	if err != nil {
 		// We know that Kafka replied this batch is a failure. We can
 		// fail this batch and all batches in this partition.
 		// This will keep sequence numbers correct.
-		recBuf.failAllRecords(err)
+		recBuf.failAllRecordsRejected(err, batch, recErrs)
 		return
 	}
 
@@ -1942,6 +1980,13 @@ func (recBuf *recBuf) checkUnknownFailLimit(err error) bool {
 //   - if not idempotent && hit retry / timeout limit
 //   - if batch fails fatally when producing
 func (recBuf *recBuf) failAllRecords(err error) {
+	recBuf.failAllRecordsRejected(err, nil, nil)
+}
+
+// failAllRecordsRejected is failAllRecords, but each record i of rejected, the
+// batch a produce response rejected, fails with recErrs[i] where that is
+// non-nil.
+func (recBuf *recBuf) failAllRecordsRejected(err error, rejected *recBatch, recErrs []error) {
 	recBuf.lockedStopLinger()
 	// All pins in a recBuf share one ID and epoch: only the reset in
 	// tryAddBatch moves a recBuf to a new epoch, and it clears every pin.
@@ -1963,10 +2008,14 @@ func (recBuf *recBuf) failAllRecords(err error) {
 		batch.releaseStream()
 		batch.mu.Unlock()
 
-		recBuf.cl.producer.promiseBatch(batchPromise{
+		bp := batchPromise{
 			recs: records,
 			err:  err,
-		})
+		}
+		if batch == rejected { // the broker's per-record errors describe this batch only
+			bp.recErrs = recErrs
+		}
+		recBuf.cl.producer.promiseBatch(bp)
 	}
 	recBuf.resetBatchDrainIdx()
 	recBuf.buffered.Store(0)

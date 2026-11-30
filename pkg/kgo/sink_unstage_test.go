@@ -100,7 +100,7 @@ func TestUndoStagedBatchesWithInflight(t *testing.T) {
 	// A and B succeed; each pops the head and decrements the drain index.
 	for _, b := range []*recBatch{b0, b1} {
 		r.mu.Lock()
-		cl.finishBatch(b, 5, 0, 0, nil)
+		cl.finishBatch(b, 5, 0, 0, nil, nil)
 		b.decInflight()
 		r.mu.Unlock()
 	}
@@ -177,7 +177,7 @@ func TestCreateReqSkipsPendingSeqResetWithInflight(t *testing.T) {
 
 	// Once nothing is inflight, the head stages and consumes the reset.
 	r.mu.Lock()
-	cl.finishBatch(b0, 5, 0, 0, nil)
+	cl.finishBatch(b0, 5, 0, 0, nil, nil)
 	b0.decInflight()
 	r.mu.Unlock()
 

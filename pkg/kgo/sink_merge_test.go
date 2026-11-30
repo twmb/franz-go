@@ -302,7 +302,7 @@ func TestMergeUnsupportedWaitsForInflight(t *testing.T) {
 		t.Fatal("createReq staged or failed the merged batch behind an inflight batch")
 	}
 	r.mu.Lock()
-	r.cl.finishBatch(b0, 5, 0, 0, nil)
+	r.cl.finishBatch(b0, 5, 0, 0, nil, nil)
 	b0.decInflight()
 	r.mu.Unlock()
 	if req, _, _ := s.createReq(5, 0); len(req.batches.bs) != 0 || r.batches != nil {

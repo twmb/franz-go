@@ -6270,3 +6270,141 @@ func TestPausedTopicSplitAcrossFetchEntries(t *testing.T) {
 		t.Errorf("second poll got %v, want one record from a/1", fs.Records())
 	}
 }
+
+// TestIssue1581 produces one batch that the broker rejects. If the broker
+// sends details, every record must fail with a kgo.ErrRecordRejected that
+// unwraps to the broker's error and carries the batch's message, and only the
+// records the broker named as a cause (KIP-467) have a RecordMessage, even
+// when the broker sent no message for them. Without details, records fail
+// with the broker's error alone.
+func TestIssue1581(t *testing.T) {
+	t.Parallel()
+	const keyless = "Compacted topic cannot accept message without key."
+	for _, test := range []struct {
+		name     string
+		keys     []string         // "" produces a keyless record
+		compact  bool             // kfake itself rejects the keyless records
+		err      *kerr.Error      // otherwise a control answers with err,
+		batchMsg string           // the batch's message, "" for none,
+		named    map[int32]string // and these named records with their messages, "" for none
+		causes   map[int]string   // records that fail as a cause => their RecordMessage
+	}{
+		{
+			name:     "keyless records on a compacted topic",
+			keys:     []string{"k0", "", "k2", ""},
+			compact:  true,
+			err:      kerr.InvalidRecord,
+			batchMsg: keyless,
+			causes:   map[int]string{1: keyless, 3: keyless},
+		},
+		{
+			name:     "named record without its own message",
+			keys:     []string{"k0", "k1", "k2", "k3"},
+			err:      kerr.InvalidRecord,
+			batchMsg: "One or more records have been rejected due to 2 record errors in total",
+			named:    map[int32]string{0: "record 0 is invalid", 2: ""},
+			causes: map[int]string{
+				0: "record 0 is invalid",
+				2: "One or more records have been rejected due to 2 record errors in total",
+			},
+		},
+		{
+			name:   "named record without any message",
+			keys:   []string{"k0", "k1", "k2"},
+			err:    kerr.InvalidRecord,
+			named:  map[int32]string{1: ""},
+			causes: map[int]string{1: kerr.InvalidRecord.Description},
+		},
+		{
+			name:     "named index outside the batch",
+			keys:     []string{"k0", "k1"},
+			err:      kerr.InvalidRecord,
+			batchMsg: "One or more records have been rejected due to 1 record errors in total",
+			named:    map[int32]string{5: "record 5 is invalid"},
+		},
+		{
+			name: "no details",
+			keys: []string{"k0", "k1"},
+			err:  kerr.PolicyViolation,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			const topic = "issue-1581"
+			c := newCluster(t, NumBrokers(1))
+			var configs map[string]string
+			if test.compact {
+				configs = map[string]string{"cleanup.policy": "compact"}
+			}
+			if err := c.CreateTopic(topic, 1, configs); err != nil {
+				t.Fatal(err)
+			}
+			if !test.compact {
+				c.ControlKey(int16(kmsg.Produce), func(kreq kmsg.Request) (kmsg.Response, error, bool) {
+					req := kreq.(*kmsg.ProduceRequest)
+					resp := req.ResponseKind().(*kmsg.ProduceResponse)
+					for _, rt := range req.Topics {
+						st := kmsg.NewProduceResponseTopic()
+						st.Topic, st.TopicID = rt.Topic, rt.TopicID
+						for _, rp := range rt.Partitions {
+							sp := kmsg.NewProduceResponseTopicPartition()
+							sp.Partition = rp.Partition
+							sp.ErrorCode = test.err.Code
+							if test.batchMsg != "" {
+								sp.ErrorMessage = kmsg.StringPtr(test.batchMsg)
+							}
+							for i, msg := range test.named {
+								re := kmsg.NewProduceResponseTopicPartitionErrorRecord()
+								re.RelativeOffset = i
+								if msg != "" {
+									re.ErrorMessage = kmsg.StringPtr(msg)
+								}
+								sp.ErrorRecords = append(sp.ErrorRecords, re)
+							}
+							st.Partitions = append(st.Partitions, sp)
+						}
+						resp.Topics = append(resp.Topics, st)
+					}
+					return resp, nil, true
+				})
+			}
+
+			// Lingering keeps every record in one batch, so the broker's
+			// indexes are the records' positions in recs.
+			cl := newPlainClient(t, c, kgo.DefaultProduceTopic(topic), kgo.ProducerLinger(time.Second))
+			recs := make([]*kgo.Record, len(test.keys))
+			for i, key := range test.keys {
+				recs[i] = kgo.StringRecord("v")
+				if key != "" {
+					recs[i].Key = []byte(key)
+				}
+			}
+			for _, res := range cl.ProduceSync(context.Background(), recs...) {
+				i, err := slices.Index(recs, res.Record), res.Err
+				if !errors.Is(err, test.err) {
+					t.Errorf("record %d: got %v, want %s", i, err, test.err.Message)
+					continue
+				}
+				rej, ok := errors.AsType[*kgo.ErrRecordRejected](err)
+				if details := test.batchMsg != "" || len(test.causes) > 0; ok != details {
+					t.Errorf("record %d: got %v, want an ErrRecordRejected %v", i, err, details)
+					continue
+				}
+				if !ok {
+					continue
+				}
+				if rej.Message != test.batchMsg || rej.RecordMessage != test.causes[i] {
+					t.Errorf("record %d: got Message %q RecordMessage %q, want %q %q",
+						i, rej.Message, rej.RecordMessage, test.batchMsg, test.causes[i])
+				}
+				want := test.causes[i]
+				if want == "" {
+					want = test.batchMsg
+				}
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("record %d: got %v, want it to contain %q", i, err, want)
+				}
+			}
+		})
+	}
+}

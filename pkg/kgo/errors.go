@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"strings"
 	"syscall"
 
 	"github.com/twmb/franz-go/pkg/kerr"
@@ -484,6 +485,39 @@ func (e *ErrDecompressTooLarge) Error() string {
 }
 
 func (*ErrDecompressTooLarge) Unwrap() error { return ErrMaxDecompress }
+
+// ErrRecordRejected is the produce error of every record that a broker's
+// rejection fails, when the broker sent details: a message for the batch, or
+// the records in the batch that caused the rejection (KIP-467, produce v8+).
+// It unwraps to the broker's error, so errors.Is(err, kerr.InvalidRecord)
+// matches every record of an INVALID_RECORD rejection.
+//
+// A record the broker named as a cause has a non-empty RecordMessage; every
+// other record failed with it has an empty RecordMessage.
+type ErrRecordRejected struct {
+	// Err is the broker's error for the batch, such as kerr.InvalidRecord.
+	Err error
+	// Message is the broker's message for the batch, if it sent one.
+	Message string
+	// RecordMessage is set only if the broker named this record as a cause.
+	// It is the broker's message for the record, or if the broker sent
+	// none, Message, or else the description of Err.
+	RecordMessage string
+}
+
+func (e *ErrRecordRejected) Error() string {
+	msg := e.RecordMessage
+	if msg == "" {
+		msg = e.Message
+	}
+	s := e.Err.Error()
+	if msg == "" || strings.Contains(s, msg) {
+		return s
+	}
+	return fmt.Sprintf("%s: %s", s, msg)
+}
+
+func (e *ErrRecordRejected) Unwrap() error { return e.Err }
 
 type errDecompress struct {
 	err error
