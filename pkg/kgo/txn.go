@@ -506,15 +506,10 @@ func (s *GroupTransactSession) End(ctx context.Context, commit TransactionEndTry
 		defer cancel()
 	}
 
-	// We have a few potential retryable errors from EndTransaction.
-	// OperationNotAttempted will be returned at most once.
-	//
-	// UnknownServerError should not be returned, but some brokers do
-	// (e.g. Redpanda in certain versions). After UnknownServerError, we do
-	// not know whether the broker completed the commit or abort. We call
-	// EndTransaction again with the same TransactionEndTry (see the case
-	// below), which resends the same EndTxn, and we report a commit only
-	// if a resent commit succeeds.
+	// We answer OperationNotAttempted and TransactionAbortable with an
+	// abort. A broker can answer the abort with TransactionAbortable
+	// again, so we bound the tries. Any other error ends End: we do not
+	// resend after UnknownServerError, and neither does Java.
 	var tries int
 retry:
 	endTxnErr := s.cl.EndTransaction(ctx, TransactionEndTry(willTryCommit))
@@ -529,13 +524,6 @@ retry:
 		case errors.Is(endTxnErr, kerr.TransactionAbortable):
 			s.cl.cfg.logger.Log(LogLevelInfo, "end transaction returned TransactionAbortable; retrying as abort")
 			willTryCommit = false
-			goto retry
-
-		case errors.Is(endTxnErr, kerr.UnknownServerError) && s.cl.producer.endUnconfirmed.Load() != nil:
-			// We still do not know whether the commit or abort
-			// happened. EndTransaction resends the same EndTxn only for
-			// the same TransactionEndTry, as Java does.
-			s.cl.cfg.logger.Log(LogLevelInfo, "end transaction returned an unknown server error and did not learn whether the commit or abort happened; resending the same EndTxn", "commit", willTryCommit)
 			goto retry
 		}
 	}

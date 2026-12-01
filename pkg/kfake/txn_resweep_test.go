@@ -14,13 +14,11 @@ import (
 
 // TestAuditTxnEndTxnUnknownServerErrorNotFalseCommit verifies that an
 // UNKNOWN_SERVER_ERROR from EndTxn during a GroupTransactSession commit is NOT
-// reported as a successful commit, and that a resent commit that succeeds is.
+// reported as a successful commit.
 //
-// GroupTransactSession.End calls EndTransaction again with the same
-// TransactionEndTry after UNKNOWN_SERVER_ERROR, and EndTransaction(ctx,
-// TryCommit) resends the commit. Previously, a retry that returned nil without
-// sending anything was reported as a commit, and the consumer offsets advanced
-// for a transaction the broker may have aborted: a silent EOS data loss.
+// GroupTransactSession.End does not resend an EndTxn answered with
+// UNKNOWN_SERVER_ERROR: End returns the error, and a second End returns the
+// same error without sending anything.
 //
 // Some brokers (e.g. Redpanda in certain versions) return UNKNOWN_SERVER_ERROR
 // from EndTxn; conformant Kafka / kfake does not emit it on their own, so the
@@ -28,23 +26,19 @@ import (
 //
 // Before KIP-447, End stops resending EndTxn after the rebalance timeout. An
 // End that does not learn whether its commit happened fails the session, and a
-// second End returns the same error without sending anything. A resent commit
-// answered with INVALID_TXN_STATE is definitive and ends End, even when a
-// producer ID reload would get UNKNOWN_SERVER_ERROR.
+// second End returns the same error without sending anything.
 func TestAuditTxnEndTxnUnknownServerErrorNotFalseCommit(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
 		name          string
 		err           *kerr.Error // what the faulted EndTxn requests get
 		faults        int         // EndTxn requests that get err; -1 is every one
-		then          *kerr.Error // if non-nil, the next EndTxn gets this answer, and an InitProducerID gets UNKNOWN_SERVER_ERROR
 		pre447        bool        // pin TxnOffsetCommit below KIP-447, with a short rebalance timeout
 		wantCommitted bool
 	}{
-		{"every-end", kerr.UnknownServerError, -1, nil, false, false},
-		{"one-end", kerr.UnknownServerError, 1, nil, false, true},
-		{"resend-invalid-txn-state", kerr.UnknownServerError, 1, kerr.InvalidTxnState, false, false},
-		{"pre447-not-coordinator", kerr.NotCoordinator, -1, nil, true, false},
+		{name: "every-end", err: kerr.UnknownServerError, faults: -1},
+		{name: "one-end", err: kerr.UnknownServerError, faults: 1}, // a resent commit would succeed
+		{name: "pre447-not-coordinator", err: kerr.NotCoordinator, faults: -1, pre447: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
@@ -98,15 +92,14 @@ func TestAuditTxnEndTxnUnknownServerErrorNotFalseCommit(t *testing.T) {
 				t.Fatalf("polled %d/%d records", got, msgs)
 			}
 
+			// The observer goes in first: a faulted request hits every
+			// fault it matches, and only the erroring fault answers.
+			sent := c.Fault(Fault{Keys: []kmsg.Key{kmsg.EndTxn}, Observe: true, Count: -1})
 			endtxns := c.Fault(Fault{
 				Keys:  []kmsg.Key{kmsg.EndTxn},
 				Err:   test.err,
 				Count: test.faults,
 			})
-			if test.then != nil {
-				c.Fault(Fault{Keys: []kmsg.Key{kmsg.EndTxn}, Err: test.then})
-				c.Fault(Fault{Keys: []kmsg.Key{kmsg.InitProducerID}, Err: kerr.UnknownServerError})
-			}
 
 			committed, err := s.End(ctx, kgo.TryCommit)
 			if endtxns.Hits() == 0 {
@@ -115,14 +108,17 @@ func TestAuditTxnEndTxnUnknownServerErrorNotFalseCommit(t *testing.T) {
 			if committed != test.wantCommitted || (err == nil) != test.wantCommitted {
 				t.Fatalf("End returned committed=%v err=%v, want committed=%v", committed, err, test.wantCommitted)
 			}
+			if test.err == kerr.UnknownServerError && (sent.Hits() != 1 || !errors.Is(err, test.err)) {
+				t.Errorf("End sent %d EndTxn and returned %v, want UNKNOWN_SERVER_ERROR after one EndTxn", sent.Hits(), err)
+			}
 			if test.pre447 && ctx.Err() != nil {
 				t.Fatal("End resent EndTxn past the rebalance timeout")
 			}
 			if !test.wantCommitted {
 				endtxns.Remove()
-				pre := inits.Hits()
-				if committed2, err2 := s.End(ctx, kgo.TryCommit); committed2 || err2 == nil || !errors.Is(err, err2) || inits.Hits() != pre {
-					t.Fatalf("second End: got committed=%v err=%v after %d InitProducerID, want %v after none", committed2, err2, inits.Hits()-pre, err)
+				pre, preSent := inits.Hits(), sent.Hits()
+				if committed2, err2 := s.End(ctx, kgo.TryCommit); committed2 || err2 == nil || !errors.Is(err, err2) || inits.Hits() != pre || sent.Hits() != preSent {
+					t.Fatalf("second End: got committed=%v err=%v after %d InitProducerID and %d EndTxn, want %v after none", committed2, err2, inits.Hits()-pre, sent.Hits()-preSent, err)
 				}
 			}
 		})
