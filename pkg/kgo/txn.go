@@ -445,18 +445,24 @@ func (s *GroupTransactSession) End(ctx context.Context, commit TransactionEndTry
 
 	s.failMu.Lock()
 
-	// If we know the broker supports KIP-447, we can unlock immediately
-	// because RequireStable (always enabled) causes the broker to block
-	// any rebalance's OffsetFetch from outstanding transactions.
+	// Whether the offset commit sent offsets to a broker without KIP-447.
+	// If we sent no offsets, our transaction cannot cause duplicates for
+	// a member taking over our partitions.
+	sentPre447 := sent != nil && len(sent.Topics) > 0 && !kip447
+
+	// If we sent offsets to a broker with KIP-447, or sent no offsets, we
+	// can unlock immediately. With KIP-447, RequireStable (always enabled)
+	// causes the broker to block any rebalance's OffsetFetch from
+	// outstanding transactions.
 	//
-	// If the broker is too old for KIP-447, we spin up a goroutine that
-	// sleeps for 500ms before unlocking to give Kafka a chance to avoid
-	// some odd race that would permit duplicates.
+	// If we sent offsets to a broker too old for KIP-447, we spin up a
+	// goroutine that sleeps for 500ms before unlocking to give Kafka a
+	// chance to avoid some odd race that would permit duplicates.
 	//
 	// This 500ms is not perfect but it should be well enough time on a
 	// stable cluster. On an unstable cluster, I still expect clients to be
 	// slower than intra-cluster communication, but there is a risk.
-	if kip447 {
+	if !sentPre447 {
 		defer s.failMu.Unlock()
 	} else {
 		defer func() {
@@ -495,12 +501,13 @@ func (s *GroupTransactSession) End(ctx context.Context, commit TransactionEndTry
 		"will_try_commit", willTryCommit,
 	)
 
-	// Before KIP-447 (Kafka 2.5, which added RequireStable), a member
-	// taking over our partitions does not wait for our open transaction,
-	// so we stop resending EndTxn once the group could have moved them.
-	// Then End does not learn whether the commit happened, and the
-	// session fails.
-	if sent != nil && !kip447 {
+	// If the commit we are about to try sent offsets to a broker without
+	// KIP-447, we stop resending its EndTxn once the group could have
+	// moved our partitions. Then End does not learn whether the commit
+	// happened, and the session fails. An abort that we fall back to
+	// after that commit attempt keeps the commit's deadline. An End that
+	// starts as an abort, or that sent no offsets, has no limit.
+	if willTryCommit && sentPre447 {
 		var cancel func()
 		ctx, cancel = context.WithTimeout(ctx, s.cl.cfg.rebalanceTimeout)
 		defer cancel()
