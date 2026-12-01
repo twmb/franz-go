@@ -66,9 +66,10 @@ type GroupTransactSession struct {
 // documented Close/LeaveGroup-from-callback restriction applies here too.)
 //
 // This leaves the risk that ending the transaction itself exceeds the
-// rebalance timeout, but this is just one request with no cpu logic. With a
-// proper rebalance timeout, this single request will not fail and the commit
-// will succeed properly.
+// rebalance timeout. Ending is usually one request with no cpu logic, but End
+// resends the request until the coordinator answers. Before Kafka 2.5, to try
+// to avoid duplicates, End errors if a commit repeatedly fails with retryable
+// errors for the duration of a group timeout.
 //
 // If this client detects you are talking to a pre-2.5 cluster (one too old
 // for KIP-447 stable fetch offsets), the client sleeps for 500ms after a
