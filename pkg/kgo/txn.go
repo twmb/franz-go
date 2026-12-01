@@ -1034,16 +1034,31 @@ func (cl *Client) EndTransaction(ctx context.Context, commit TransactionEndTry) 
 	// EndTransaction with the same TransactionEndTry resends. Until then,
 	// nothing reloads the producer ID (see producerID).
 	//
-	// failProducerID only swaps over an error-free id, so this cannot clobber
-	// an already-fatal producer state. If we do not know whether the EndTxn
+	// Neither branch replaces a fatal producer ID error: the definitive
+	// branch leaves a fatal error in place, and failProducerID only swaps
+	// over an error-free id. If we do not know whether the EndTxn
 	// happened, we also restore everything this call consumed, so that the
-	// retry re-enters with the transaction state intact. A definitive answer
-	// ends the attempt: only TRANSACTION_ABORTABLE leaves a transaction for the
-	// caller to abort, so only TRANSACTION_ABORTABLE keeps the transaction
-	// state.
+	// retry re-enters with the transaction state intact. A definitive
+	// answer ends the attempt: only TRANSACTION_ABORTABLE leaves a
+	// transaction for the caller to abort, so only TRANSACTION_ABORTABLE
+	// keeps the transaction state.
 	if err != nil {
 		if definitiveTxnErr(err) {
-			cl.failProducerID(id, epoch, err)
+			// We store the answer over a recoverable error as well as
+			// over no error. While we run, a sink can fail the producer
+			// ID with a recoverable error between our producerID call
+			// above and the EndTxn answer. If the sink's error stayed in
+			// place of PRODUCER_FENCED, the reload on the next produce
+			// would abort the transaction of the producer that fenced us.
+			for {
+				cur := cl.producer.id.Load().(*producerID)
+				if cur.id != id || cur.epoch != epoch || cur.err != nil && !cl.recoverableProducerIDErr(cur.err) {
+					break
+				}
+				if cl.producer.id.CompareAndSwap(cur, &producerID{id: id, epoch: epoch, err: err}) {
+					break
+				}
+			}
 			if errors.Is(err, kerr.TransactionAbortable) {
 				restore()
 			}
