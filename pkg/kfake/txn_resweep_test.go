@@ -24,13 +24,9 @@ import (
 // from EndTxn; conformant Kafka / kfake does not emit it on their own, so the
 // test injects it via a fault.
 //
-// Before KIP-447, End stops resending a commit that sent offsets after the
-// rebalance timeout. A commit of a transaction that consumed nothing, and an
-// End that aborts after its offset commit, resend past the rebalance timeout.
-// After a commit that sent no offsets, End does not keep the session's
-// rebalance callbacks waiting for 500ms. An End that does not learn whether
-// its commit happened fails the session, and a second End returns the same
-// error without sending anything.
+// Before KIP-447, after a group timeout, End stops resending a commit that
+// sent offsets. A commit that sent no offsets, and an abort, have no limit,
+// and End does not sleep 500ms after a commit that sent no offsets.
 //
 // Close cancels an End that is resending EndTxn. A LeaveGroup with no Close
 // waits, and End resends until the commit succeeds.
@@ -42,6 +38,7 @@ func TestAuditTxnEndTxnUnknownServerErrorNotFalseCommit(t *testing.T) {
 		faults        int           // EndTxn requests that get err; -1 is every one
 		pre447        bool          // pin TxnOffsetCommit below KIP-447
 		rebalance     time.Duration // if non-zero, the rebalance timeout
+		session       time.Duration // if non-zero, the session timeout
 		noOffsets     bool          // the transaction produces a record and consumes nothing
 		offsetErr     *kerr.Error   // if non-nil, the TxnOffsetCommit gets this answer, and End aborts and returns no error
 		closeMidEnd   bool          // End has context.Background(), and Close runs once End has resent an EndTxn
@@ -51,6 +48,7 @@ func TestAuditTxnEndTxnUnknownServerErrorNotFalseCommit(t *testing.T) {
 		{name: "every-end", err: kerr.UnknownServerError, faults: -1},
 		{name: "one-end", err: kerr.UnknownServerError, faults: 1}, // a resent commit would succeed
 		{name: "pre447-not-coordinator", err: kerr.NotCoordinator, faults: -1, pre447: true, rebalance: time.Second},
+		{name: "pre447-session-timeout", err: kerr.NotCoordinator, faults: -1, pre447: true, session: time.Second},
 		{name: "close-mid-end", err: kerr.CoordinatorLoadInProgress, faults: -1, closeMidEnd: true},
 		{name: "leave-mid-end", err: kerr.CoordinatorLoadInProgress, faults: -1, leaveMidEnd: true, wantCommitted: true},
 		// The resend waits a retry backoff of at least 200ms, which is
@@ -66,7 +64,7 @@ func TestAuditTxnEndTxnUnknownServerErrorNotFalseCommit(t *testing.T) {
 				msgs  = 4
 			)
 
-			c := newCluster(t, NumBrokers(1), SeedTopics(1, topic))
+			c := newCluster(t, NumBrokers(1), SeedTopics(1, topic), GroupMinSessionTimeout(time.Second))
 			produceN(t, c, topic, msgs)
 			inits := c.Fault(Fault{Keys: []kmsg.Key{kmsg.InitProducerID}, Observe: true, Count: -1})
 
@@ -85,6 +83,9 @@ func TestAuditTxnEndTxnUnknownServerErrorNotFalseCommit(t *testing.T) {
 			}
 			if test.rebalance != 0 {
 				opts = append(opts, kgo.RebalanceTimeout(test.rebalance))
+			}
+			if test.session != 0 {
+				opts = append(opts, kgo.SessionTimeout(test.session), kgo.HeartbeatInterval(test.session/10))
 			}
 			// End logs this line when it keeps the session's rebalance
 			// callbacks waiting for 500ms after a commit.
@@ -207,7 +208,7 @@ func TestAuditTxnEndTxnUnknownServerErrorNotFalseCommit(t *testing.T) {
 				t.Errorf("End sent %d EndTxn and returned %v, want UNKNOWN_SERVER_ERROR after one EndTxn", sent.Hits(), err)
 			}
 			if test.pre447 && ctx.Err() != nil {
-				t.Fatal("End resent EndTxn past the rebalance timeout")
+				t.Fatal("End was still resending EndTxn when the test's 30s context ended")
 			}
 			if wantErr {
 				endtxns.Remove()

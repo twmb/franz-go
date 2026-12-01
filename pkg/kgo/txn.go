@@ -502,15 +502,11 @@ func (s *GroupTransactSession) End(ctx context.Context, commit TransactionEndTry
 		"will_try_commit", willTryCommit,
 	)
 
-	// If the commit we are about to try sent offsets to a broker without
-	// KIP-447, we stop resending its EndTxn once the group could have
-	// moved our partitions. Then End does not learn whether the commit
-	// happened, and the session fails. An abort that we fall back to
-	// after that commit attempt keeps the commit's deadline. An End that
-	// starts as an abort, or that sent no offsets, has no limit.
+	// Before KIP-447, to try to avoid duplicates, we stop resending a
+	// commit once the group could have moved our partitions.
 	if willTryCommit && sentPre447 {
 		var cancel func()
-		ctx, cancel = context.WithTimeout(ctx, s.cl.cfg.rebalanceTimeout)
+		ctx, cancel = context.WithTimeout(ctx, min(s.cl.cfg.rebalanceTimeout, s.cl.cfg.sessionTimeout))
 		defer cancel()
 	}
 
