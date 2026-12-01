@@ -166,13 +166,17 @@ func eosConsumer() {
 			sess.Produce(ctx, kgo.StringRecord("eos "+string(r.Value)), e.Promise())
 		})
 		committed, err := sess.End(ctx, e.Err() == nil)
+		if err != nil {
+			die("unable to eos commit: %v", err)
+		}
 
 		if committed {
 			fmt.Println("eos commit successful!")
 		} else {
-			// A failed End always means an error occurred, because
-			// End retries as appropriate.
-			die("unable to eos commit: %v", err)
+			// End aborts with no error if a produce failed or
+			// if the group rebalanced during the transaction.
+			// After the abort, we consume the same records again.
+			fmt.Println("eos aborted, consuming the records again")
 		}
 	}
 }
