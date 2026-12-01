@@ -4111,7 +4111,8 @@ func TestApiVersionsSoftwareNameValidation(t *testing.T) {
 // definitive. Another producer that took over the transactional ID fences the
 // retry and keeps its transaction. After a definitive answer to the EndTxn,
 // TryAbort is not refused. A produce that fails with a recoverable error while
-// the EndTxn is in flight does not hide a PRODUCER_FENCED answer.
+// the EndTxn is in flight does not hide a PRODUCER_FENCED answer. When the
+// context ends the resends, the error matches the context's error.
 func TestEndTxnUnconfirmedRetry(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
@@ -4265,6 +4266,10 @@ func TestEndTxnUnconfirmedRetry(t *testing.T) {
 			}
 			if err := cl.EndTransaction(firstCtx, kgo.TransactionEndTry(test.commit)); err == nil {
 				t.Fatal("expected an error from the hijacked EndTxn")
+			} else if test.concurrent && (!errors.Is(err, context.Canceled) || !errors.Is(err, kerr.ConcurrentTransactions)) {
+				// The context ended the resends: the error matches the
+				// context's error and the coordinator's last answer.
+				t.Errorf("EndTransaction whose context ended: got %v, want an error matching context.Canceled and CONCURRENT_TRANSACTIONS", err)
 			}
 			firstFault.Remove()
 			if test.purge {

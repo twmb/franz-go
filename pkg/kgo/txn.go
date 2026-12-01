@@ -615,8 +615,8 @@ retry:
 // After EndTransaction returns one of these errors, BeginTransaction may
 // recover the producer ID:
 //
-//   - InvalidProducerIDMapping and InvalidProducerEpoch, against Kafka <4.0 or
-//     a cluster that has not enabled transaction.version 2
+//   - InvalidProducerIDMapping, against Kafka <4.0 or a cluster that has not
+//     enabled transaction.version 2
 //   - UnknownProducerID, against Kafka 2.5+
 //   - TransactionAbortable, after the abort
 //
@@ -1092,7 +1092,7 @@ func definitiveTxnErr(err error) bool {
 // Sends EndTxn until the coordinator answers, and on success stores the
 // producer ID the end leaves us with.
 func (cl *Client) endTxn(ctx context.Context, id int64, epoch int16, commit TransactionEndTry) error {
-	return cl.doWithConcurrentTransactions(ctx, "EndTxn", func() error {
+	err := cl.doWithConcurrentTransactions(ctx, "EndTxn", func() error {
 		req := kmsg.NewPtrEndTxnRequest()
 		req.TransactionalID = *cl.cfg.txnID
 		req.ProducerID = id
@@ -1162,6 +1162,13 @@ func (cl *Client) endTxn(ctx context.Context, id int64, epoch int16, commit Tran
 		}
 		return nil
 	})
+	// If ctx ended the resends, err is the coordinator's last answer,
+	// which does not say why we stopped, so we add ctx's error. We return
+	// a definitive answer alone.
+	if ctxErr := ctx.Err(); ctxErr != nil && err != nil && !definitiveTxnErr(err) && !errors.Is(err, ctxErr) {
+		err = fmt.Errorf("%w, last err: %w", ctxErr, err)
+	}
+	return err
 }
 
 // Clears addedToTxn on every partition and returns the buffers it was set on.
