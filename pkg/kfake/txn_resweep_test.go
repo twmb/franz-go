@@ -27,6 +27,9 @@ import (
 // Before KIP-447, End stops resending EndTxn after the rebalance timeout. An
 // End that does not learn whether its commit happened fails the session, and a
 // second End returns the same error without sending anything.
+//
+// Close cancels an End that is resending EndTxn. A LeaveGroup with no Close
+// waits, and End resends until the commit succeeds.
 func TestAuditTxnEndTxnUnknownServerErrorNotFalseCommit(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
@@ -34,11 +37,15 @@ func TestAuditTxnEndTxnUnknownServerErrorNotFalseCommit(t *testing.T) {
 		err           *kerr.Error // what the faulted EndTxn requests get
 		faults        int         // EndTxn requests that get err; -1 is every one
 		pre447        bool        // pin TxnOffsetCommit below KIP-447, with a short rebalance timeout
+		closeMidEnd   bool        // End has context.Background(), and Close runs once End has resent an EndTxn
+		leaveMidEnd   bool        // LeaveGroup runs once End has resent an EndTxn, and the fault is removed one EndTxn later
 		wantCommitted bool
 	}{
 		{name: "every-end", err: kerr.UnknownServerError, faults: -1},
 		{name: "one-end", err: kerr.UnknownServerError, faults: 1}, // a resent commit would succeed
 		{name: "pre447-not-coordinator", err: kerr.NotCoordinator, faults: -1, pre447: true},
+		{name: "close-mid-end", err: kerr.CoordinatorLoadInProgress, faults: -1, closeMidEnd: true},
+		{name: "leave-mid-end", err: kerr.CoordinatorLoadInProgress, faults: -1, leaveMidEnd: true, wantCommitted: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
@@ -101,7 +108,60 @@ func TestAuditTxnEndTxnUnknownServerErrorNotFalseCommit(t *testing.T) {
 				Count: test.faults,
 			})
 
-			committed, err := s.End(ctx, kgo.TryCommit)
+			endCtx := ctx
+			if test.closeMidEnd {
+				endCtx = context.Background()
+			}
+			type endResult struct {
+				committed bool
+				err       error
+			}
+			ended := make(chan endResult, 1)
+			go func() {
+				committed, err := s.End(endCtx, kgo.TryCommit)
+				ended <- endResult{committed, err}
+			}()
+			if test.closeMidEnd || test.leaveMidEnd {
+				if err := endtxns.Wait(ctx, 2); err != nil {
+					endtxns.Remove() // End can now finish, and with it the deferred Close
+					t.Fatalf("End resent no EndTxn (%d sent): %v", sent.Hits(), err)
+				}
+			}
+			if test.leaveMidEnd {
+				left := make(chan struct{})
+				go func() {
+					defer close(left)
+					s.Client().LeaveGroup()
+				}()
+				wctx, wcancel := context.WithTimeout(ctx, 5*time.Second)
+				werr := endtxns.Wait(wctx, endtxns.Hits()+1)
+				wcancel()
+				select {
+				case <-left:
+					t.Error("LeaveGroup returned before End returned")
+				default:
+				}
+				endtxns.Remove() // End can now commit, and the leave finishes after End returns
+				if werr != nil {
+					t.Errorf("End stopped resending EndTxn after LeaveGroup (%d sent): %v", sent.Hits(), werr)
+				}
+			}
+			if test.closeMidEnd {
+				closed := make(chan struct{})
+				go func() {
+					defer close(closed)
+					s.Close()
+				}()
+				select {
+				case <-closed:
+				case <-time.After(5 * time.Second):
+					t.Errorf("Close did not return within 5s while End resends EndTxn: %d EndTxn sent, End returned: %v", sent.Hits(), len(ended) == 1)
+					endtxns.Remove() // End can now finish, and Close after it
+					<-closed
+				}
+			}
+			res := <-ended
+			committed, err := res.committed, res.err
 			if endtxns.Hits() == 0 {
 				t.Fatalf("expected the EndTxn fault to fire at least once, got 0 (err=%v)", err)
 			}

@@ -506,6 +506,22 @@ func (s *GroupTransactSession) End(ctx context.Context, commit TransactionEndTry
 		defer cancel()
 	}
 
+	// Close cancels End. We cannot wait for the client's context to end.
+	// Close ends the client's context only after the leave, the leave
+	// waits for our revoke callback, and our revoke callback waits for
+	// failMu. A leave ends the group's context first, and Close sets
+	// `kill` before leaving, so we cancel when the group's context ends
+	// with `kill` set. A LeaveGroup with no Close waits for us, and so
+	// does a Close that follows the LeaveGroup.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(s.cl.consumer.g.ctx, func() {
+		if s.cl.consumer.kill.Load() {
+			cancel()
+		}
+	})
+	defer stop()
+
 	// We answer OperationNotAttempted and TransactionAbortable with an
 	// abort. A broker can answer the abort with TransactionAbortable
 	// again, so we bound the tries. Any other error ends End: we do not
