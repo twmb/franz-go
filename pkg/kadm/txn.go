@@ -225,14 +225,40 @@ func (ds DescribedProducersTopics) EachProducer(fn func(DescribedProducer)) {
 // transactions or other transaction related problems. If the input set is
 // empty, this requests data for all partitions.
 //
+// If any topics being described do not exist, a special -1 partition is added
+// to the response with the expected error code kerr.UnknownTopicOrPartition.
+//
 // This may return *ShardErrors or *AuthError.
 func (cl *Client) DescribeProducers(ctx context.Context, s TopicsSet) (DescribedProducersTopics, error) {
+	dts := make(DescribedProducersTopics)
+
+	// A topic that fails to load metadata (e.g. it does not exist) has no
+	// partitions to request; without this it would be missing from both
+	// the result and the error. We report it with a special -1 partition,
+	// as the List.*Offsets functions do.
+	addMetaErrs := func(m Metadata) {
+		for t, td := range m.Topics {
+			if td.Err == nil {
+				continue
+			}
+			dts[t] = DescribedProducersTopic{
+				Topic: t,
+				Partitions: DescribedProducersPartitions{-1: {
+					Leader:    -1,
+					Topic:     t,
+					Partition: -1,
+					Err:       td.Err,
+				}},
+			}
+		}
+	}
 	if len(s) == 0 {
 		m, err := cl.Metadata(ctx)
 		if err != nil {
 			return nil, err
 		}
 		s = m.Topics.TopicsSet()
+		addMetaErrs(m)
 	} else if e := s.EmptyTopics(); len(e) > 0 {
 		m, err := cl.Metadata(ctx, e...)
 		if err != nil {
@@ -241,6 +267,7 @@ func (cl *Client) DescribeProducers(ctx context.Context, s TopicsSet) (Described
 		for t, ps := range m.Topics.TopicsSet() {
 			s[t] = ps
 		}
+		addMetaErrs(m)
 	}
 
 	req := kmsg.NewPtrDescribeProducersRequest()
@@ -251,7 +278,6 @@ func (cl *Client) DescribeProducers(ctx context.Context, s TopicsSet) (Described
 		req.Topics = append(req.Topics, rt)
 	}
 	shards := cl.cl.RequestSharded(ctx, req)
-	dts := make(DescribedProducersTopics)
 	return dts, shardErrEachBroker(req, shards, func(b BrokerDetail, kr kmsg.Response) error {
 		resp := kr.(*kmsg.DescribeProducersResponse)
 		for _, rt := range resp.Topics {

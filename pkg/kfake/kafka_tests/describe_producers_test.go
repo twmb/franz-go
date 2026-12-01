@@ -5,10 +5,12 @@ package kafka_tests
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
 	"github.com/twmb/franz-go/pkg/kadm"
+	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kfake"
 	"github.com/twmb/franz-go/pkg/kgo"
 )
@@ -121,5 +123,29 @@ func TestDescribeProducersAfterCommit(t *testing.T) {
 		if p.CurrentTxnStartOffset != -1 {
 			t.Errorf("expected no open transaction after commit, got start offset %d", p.CurrentTxnStartOffset)
 		}
+	}
+}
+
+// TestDescribeProducersUnknownTopic verifies that a requested topic that does
+// not exist is reported with an error rather than silently dropped.
+func TestDescribeProducersUnknownTopic(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, kfake.NumBrokers(1), kfake.SeedTopics(1, "describe-producers-exists"))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	adm := newAdminClient(t, c)
+	missing := "describe-producers-missing"
+	described, err := adm.DescribeProducers(ctx, kadm.TopicsSet{missing: nil})
+	if err != nil {
+		t.Fatalf("DescribeProducers failed: %v", err)
+	}
+	p, ok := described[missing].Partitions[-1]
+	if !ok {
+		t.Fatalf("missing topic not in response: %v", described)
+	}
+	if !errors.Is(p.Err, kerr.UnknownTopicOrPartition) {
+		t.Errorf("got err %v, want %v", p.Err, kerr.UnknownTopicOrPartition)
 	}
 }
