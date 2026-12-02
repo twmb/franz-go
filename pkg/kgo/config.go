@@ -1214,7 +1214,7 @@ func LeaderAck() Acks { return Acks{1} }
 func AllISRAcks() Acks { return Acks{-1} }
 
 // RequiredAcks sets the required acks for produced records,
-// overriding the default RequireAllISRAcks.
+// overriding the default AllISRAcks.
 func RequiredAcks(acks Acks) ProducerOpt {
 	return producerOpt{func(cfg *cfg) { cfg.acks = acks }}
 }
