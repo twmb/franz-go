@@ -57,6 +57,18 @@ func TestSchemaRegistryAPI(t *testing.T) {
 				}
 			case "/mode":
 				output = map[string]string{"mode": "READWRITE"}
+			case "/mode/foo":
+				switch r.Method {
+				case http.MethodPut:
+					var body map[string]string
+					json.NewDecoder(r.Body).Decode(&body)
+					output = body
+				case http.MethodDelete:
+					output = map[string]string{"mode": "READWRITE"}
+				default:
+					http.Error(w, "unexpected method "+r.Method, http.StatusMethodNotAllowed)
+					return
+				}
 			case "/subjects":
 				output = []string{dummySchema.Subject, dummySchemaWithRef.Subject}
 			case "/subjects/foo/versions", "/subjects/bar/versions":
@@ -221,7 +233,7 @@ func TestSchemaRegistryAPI(t *testing.T) {
 			expected: `{"subject":"foo","version":1,"id":1,"guid":"11111111-2222-4333-8444-555555555555","schema":"{\"name\":\"foo\", \"type\": \"record\", \"fields\":[{\"name\":\"str\", \"type\": \"string\"}]}"}`,
 		},
 		{
-			name:     "get schema text by ID",
+			name:     "get schema text by version",
 			fn:       func() (any, error) { return c.SchemaTextByVersion(ctx, dummySchema.Subject, dummySchema.Version) },
 			expected: `"\"{\\\"name\\\":\\\"foo\\\", \\\"type\\\": \\\"record\\\", \\\"fields\\\":[{\\\"name\\\":\\\"str\\\", \\\"type\\\": \\\"string\\\"}]}\""`,
 		},
@@ -326,14 +338,14 @@ func TestSchemaRegistryAPI(t *testing.T) {
 			expected: `[{"Subject":"","Mode":"READWRITE","Err":null}]`,
 		},
 		{
-			name:     "get mode",
+			name:     "set subject mode",
 			fn:       func() (any, error) { return c.SetMode(ctx, ModeReadOnly, dummySchema.Subject), nil },
-			expected: `[{"Subject":"foo","Mode":"IMPORT","Err":{"error_code":0,"message":""}}]`,
+			expected: `[{"Subject":"foo","Mode":"READONLY","Err":null}]`,
 		},
 		{
-			name:     "get mode",
+			name:     "reset subject mode",
 			fn:       func() (any, error) { return c.ResetMode(ctx, dummySchema.Subject), nil },
-			expected: `[{"Subject":"foo","Mode":"IMPORT","Err":{"error_code":0,"message":""}}]`,
+			expected: `[{"Subject":"foo","Mode":"READWRITE","Err":null}]`,
 		},
 		{
 			name:     "get contexts",
