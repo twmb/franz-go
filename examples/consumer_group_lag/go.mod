@@ -3,7 +3,7 @@ module consumer_group_lag
 go 1.27.0
 
 require (
-	github.com/twmb/franz-go v1.22.3
+	github.com/twmb/franz-go v1.22.4
 	github.com/twmb/franz-go/pkg/kadm v1.20.0
 )
 

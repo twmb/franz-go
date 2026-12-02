@@ -3,8 +3,8 @@ module testing_with_kfake
 go 1.27.0
 
 require (
-	github.com/twmb/franz-go v1.22.3
-	github.com/twmb/franz-go/pkg/kfake v0.0.0-20261202002318-bd5d2f9f6de2
+	github.com/twmb/franz-go v1.22.4
+	github.com/twmb/franz-go/pkg/kfake v0.0.0-20261202032824-7e73cbc791f6
 	github.com/twmb/franz-go/pkg/kmsg v1.15.2
 )
 

@@ -3,7 +3,7 @@ module bench
 go 1.27.0
 
 require (
-	github.com/twmb/franz-go v1.22.3
+	github.com/twmb/franz-go v1.22.4
 	github.com/twmb/franz-go/plugin/kprom v1.5.0
 	github.com/twmb/tlscfg v1.3.0
 )
