@@ -1,3 +1,117 @@
+v1.22.4
+===
+
+This patch contains security fixes, some fixes for transactional safety (on
+mostly very odd edge cases), and some other misc / niche fixes.
+
+## Security
+
+For security, the general hole is from int width narrowing: if your application
+allowed random people to generate >4GiB record keys/values, OR you allowed
+users to control other strings (client ID, group name, instance ID, topic name)
+and they used something >32KiB, then they could smuggle in additional requests:
+
+* A request with a string, bytes, or array too long for its length prefix, or
+  larger than `BrokerMaxWriteBytes`, fails before it is written, rather than
+  going out with a wrapped length. A fetch or share fetch refused for its size
+  (request was built too big) reaches the poller as an error, and a produce
+  request written at a lower version than it was sized for can no longer pass
+  `BrokerMaxWriteBytes`.
+
+* `NewClient` refuses a group, share group, instance ID, or transactional ID
+  over 16KiB and a consume topic over 249 bytes. Producing fails a record whose
+  topic is over 249 bytes, and `AddConsumeTopics` and `AddConsumePartitions`
+  skip an empty or too-long topic name.
+
+* kmsg's `AppendTo` / `AppendRequest` now return nil, and kbin's `Append*`
+  functions now append nothing, if you are trying to append something too big,
+  as a way to indicate "this is invalid" without changing the API itself.
+
+* kmsg is bumped to v1.15.2, which refuses to encode a field too long for its
+  length prefix and bounds more decoded counts by the input's size.
+
+## Transactions
+
+For transactions, the general theme is: if a request fails repeatedly, the
+client is now more likely to enter a fatal state, rather than try to recover
+and potentially introduce duplicates; other notes:
+
+* **BUGFIX BEHAVIOR CHANGE** If ending a transaction with a commit failed, the
+  documented recovery path of retrying the End with an abort had an unsafe edge
+  case that could cause duplicates (if your request was actually processed but
+  the response lost / never received, retrying with an abort would rewind you
+  client side). Thus, if you use `cl.EndTransaction(ctx, kgo.TryCommit)`, and
+  it fails without learning whether the commit actually happened, and you
+  retry with `kgo.TryAbort`, that will now be refused and you must retry with
+  `TryCommit` until success, or close the client. `EndTransaction` also now
+  resends EndTxn until the broker answers, rather than giving up after 30s.
+
+* A `GroupTransactSession.End` that does not learn whether its `TryCommit` or
+  `TryAbort` happened (UNKNOWN_SERVER_ERROR, or a canceled context) now
+  permanently fails the client. `Close` now cancels a running `End`.
+
+* More misc...: `INVALID_PRODUCER_EPOCH` from a transactional request is
+  treated as a fence, the producer ID no longer stays failed after repeated
+  `CONCURRENT_TRANSACTIONS` or `TRANSACTION_ABORTABLE` errors, and a
+  transactional producer no longer reloads its producer ID after log
+  truncation; the reload aborted the open transaction.
+
+## The rest
+
+* A produce request no longer stalls on Kafka 3.8+ when one of its batches
+  fails while the request waits to be written. Thanks
+  [@akahn](https://github.com/akahn) for the report, see
+  [#1599](https://github.com/twmb/franz-go/issues/1599).
+
+* A paused topic whose partitions arrive in more than one entry of a fetch
+  response no longer panics a poll or hangs `Close`. Thanks
+  [@gomaja](https://github.com/gomaja) for the report, see
+  [#1592](https://github.com/twmb/franz-go/issues/1592).
+
+* Group and fetch fixes ([#1558](https://github.com/twmb/franz-go/pull/1558)):
+    * A cooperative member that gets UNKNOWN_MEMBER_ID on join, and a KIP-848 commit retried after a revocation, no longer commit an offset for a partition the member lost
+    * A commit waiting on an earlier commit honors its context
+    * `Close` after a canceled `LeaveGroupContext` returns immediately
+    * A partition whose fetch keeps failing is fetched again after a backoff, rather than immediately
+
+* A consumer on Kafka 2.1 through 2.3 no longer stops consuming a partition
+  after a reassignment. Thanks
+  [@JakeChampion](https://github.com/JakeChampion) for the report, see
+  [#1556](https://github.com/twmb/franz-go/issues/1556).
+
+* A consumer fetching from a follower goes back to the leader when the
+  follower fails a fetch or answers OFFSET_OUT_OF_RANGE. Thanks
+  [@FZambia](https://github.com/FZambia) for the report, see
+  [#1566](https://github.com/twmb/franz-go/issues/1566).
+
+* Polls no longer return with nothing after a partial `PollRecords` or when
+  every buffered partition is paused, and no longer return partitions with
+  no records and no error.
+
+* The metadata loop no longer deadlocks with `AllowAutoTopicCreation` and
+  `ConsumeRegex` when the auto-create request fails. `RequestCachedMetadata`
+  reflects the client's own CreateTopics, CreatePartitions, and DeleteTopics
+  immediately.
+
+* The client releases its state for a broker that left the cluster. That
+  state grew for as long as the client ran while brokers were replaced.
+
+* Share consumers: fix a panic on v0 and v1 records. `FlushAcks` no longer
+  blocks on an ack that the broker answered with a retryable error; such an
+  ack is retried until the record's acquisition lock deadline.
+  `Record.AcquisitionDeadline` is the renewed deadline after `AckRenew`.
+
+* sasl: SASL request versions respect `MaxVersions` and `MinVersions`, and a
+  refused reauthentication uses a new connection. OAuth refuses `\x01` in a
+  token, authorization ID, or extension, and escapes the authorization ID.
+
+* `kversion.Tip` returns the newest version of every key, as documented. It
+  returned Kafka 3.9's versions, which were behind `kversion.Stable` for 52
+  keys.
+
+If you're curious about commits / PRs - there's a lot, so I recommend exploring
+what was merged or the commit history if you're interested.
+
 v1.22.3
 ===
 
