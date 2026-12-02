@@ -613,7 +613,9 @@ func TestCreateSchemaWithContext(t *testing.T) {
 	dummySchema := Schema{Schema: `{"type":"string"}`}
 
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		path := r.URL.EscapedPath()
+		// The real registry adds a leading dot to a context name that
+		// has none.
+		path := strings.Replace(r.URL.EscapedPath(), "/contexts/myctx/", "/contexts/.myctx/", 1)
 		var output any
 		switch {
 		case path == "/contexts/.myctx/subjects/foo/versions" && r.Method == http.MethodPost:
@@ -643,39 +645,32 @@ func TestCreateSchemaWithContext(t *testing.T) {
 
 	ctx := context.Background()
 
-	t.Run("InContext", func(t *testing.T) {
-		c, err := NewClient(URLs(ts.URL))
-		if err != nil {
-			t.Fatalf("unable to create client: %s", err)
-		}
-		ss, err := c.CreateSchema(InContext(ctx, ".myctx"), "foo", dummySchema)
-		if err != nil {
-			t.Fatalf("CreateSchema with InContext failed: %s", err)
-		}
-		if ss.Subject != ":.myctx:foo" {
-			t.Errorf("expected subject %q, got %q", ":.myctx:foo", ss.Subject)
-		}
-		if ss.ID != 1 {
-			t.Errorf("expected ID 1, got %d", ss.ID)
-		}
-	})
-
-	t.Run("DefaultSchemaContext", func(t *testing.T) {
-		c, err := NewClient(URLs(ts.URL), DefaultSchemaContext(".myctx"))
-		if err != nil {
-			t.Fatalf("unable to create client: %s", err)
-		}
-		ss, err := c.CreateSchema(ctx, "foo", dummySchema)
-		if err != nil {
-			t.Fatalf("CreateSchema with DefaultSchemaContext failed: %s", err)
-		}
-		if ss.Subject != ":.myctx:foo" {
-			t.Errorf("expected subject %q, got %q", ":.myctx:foo", ss.Subject)
-		}
-		if ss.ID != 1 {
-			t.Errorf("expected ID 1, got %d", ss.ID)
-		}
-	})
+	for _, tt := range []struct {
+		name string
+		opts []ClientOpt
+		ctx  context.Context
+	}{
+		{name: "InContext", ctx: InContext(ctx, ".myctx")},
+		{name: "InContextNoDot", ctx: InContext(ctx, "myctx")},
+		{name: "DefaultSchemaContext", opts: []ClientOpt{DefaultSchemaContext(".myctx")}, ctx: ctx},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			c, err := NewClient(append([]ClientOpt{URLs(ts.URL)}, tt.opts...)...)
+			if err != nil {
+				t.Fatalf("unable to create client: %s", err)
+			}
+			ss, err := c.CreateSchema(tt.ctx, "foo", dummySchema)
+			if err != nil {
+				t.Fatalf("CreateSchema failed: %s", err)
+			}
+			if ss.Subject != ":.myctx:foo" {
+				t.Errorf("expected subject %q, got %q", ":.myctx:foo", ss.Subject)
+			}
+			if ss.ID != 1 {
+				t.Errorf("expected ID 1, got %d", ss.ID)
+			}
+		})
+	}
 }
 
 func TestCommSubjectSchemasDuplicates(t *testing.T) {

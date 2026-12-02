@@ -2553,6 +2553,20 @@ func TestClientIntegration(t *testing.T) {
 				Schema:  userSchema,
 			},
 		},
+		{
+			name: "CreateSchema in a context named with colons",
+			act: func(t *testing.T, cl *sr.Client) (any, error) {
+				ctx := sr.InContext(context.Background(), ":.myctx:")
+				return cl.CreateSchema(ctx, "topic-value", userSchema)
+			},
+			wantResult: sr.SubjectSchema{
+				Subject: ":.myctx:topic-value",
+				Version: 1,
+				ID:      1,
+				GUID:    "5e7f40ce-ba13-8394-ab4a-c4e82c0ededd",
+				Schema:  userSchema,
+			},
+		},
 	}
 
 	for _, tc := range testCases {

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/url"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 )
@@ -480,18 +481,27 @@ func (cl *Client) CreateSchemaWithIDAndVersion(ctx context.Context, subject stri
 		return SubjectSchema{}, err
 	}
 	// When using schema contexts, the registry stores subjects with a
-	// context prefix (e.g. ":.myctx:subject"). We need to match against
-	// both the plain subject and the context-prefixed form.
-	ctxName := cl.schemaContext(ctx)
+	// context prefix (e.g. ":.myctx:subject"), with the context's name
+	// spelled the registry's way. We compare the subjects without their
+	// contexts.
+	_, want := splitSubjectContext(subject)
 	for _, usage := range usages {
-		if usage.Subject == subject {
-			return usage, nil
-		}
-		if ctxName != "" && usage.Subject == fmt.Sprintf(":%s:%s", ctxName, subject) {
+		if _, got := splitSubjectContext(usage.Subject); got == want {
 			return usage, nil
 		}
 	}
 	return SubjectSchema{}, fmt.Errorf("created schema under id %d, but unable to find SubjectSchema", sid)
+}
+
+// Splits a subject that names its context, ":.ctx:subject", into the context
+// and the subject. A subject that names no context has an empty context.
+func splitSubjectContext(subject string) (srContext, unqualified string) {
+	if rest, ok := strings.CutPrefix(subject, ":."); ok {
+		if c, s, ok := strings.Cut(rest, ":"); ok {
+			return "." + c, s
+		}
+	}
+	return "", subject
 }
 
 // LookupSchema checks to see if a schema is already registered and if so,
