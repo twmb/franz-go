@@ -271,6 +271,9 @@ func (cl *Client) LeaveGroup() {
 //
 // LeaveGroupContext is a no-op for direct (non-group) consumers.
 //
+// If you use a GroupTransactSession, a leave waits for a running End to
+// return, to help avoid duplicates.
+//
 // Leaving does not wake a concurrent PollFetches or PollRecords parked on
 // another goroutine: a parked poll returns only for buffered data, its own
 // context, or client close. To unblock a poll loop when leaving, cancel the

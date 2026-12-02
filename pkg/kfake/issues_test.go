@@ -4110,7 +4110,9 @@ func TestApiVersionsSoftwareNameValidation(t *testing.T) {
 // ProducerID fails without reloading. INVALID_TXN_STATE answering the resend is
 // definitive. Another producer that took over the transactional ID fences the
 // retry and keeps its transaction. After a definitive answer to the EndTxn,
-// TryAbort is not refused.
+// TryAbort is not refused. A produce that fails with a recoverable error while
+// the EndTxn is in flight does not hide a PRODUCER_FENCED answer. When the
+// context ends the resends, the error matches the context's error.
 func TestEndTxnUnconfirmedRetry(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
@@ -4127,6 +4129,7 @@ func TestEndTxnUnconfirmedRetry(t *testing.T) {
 		initErr    *kerr.Error // if non-nil, the reload after a healed retry gets this answer
 		purge      bool        // the client purges the topic before the retry
 		failProd   bool        // the transaction's produce fails, so no partition is added
+		lateProd   *kerr.Error // if non-nil, a second produce gets this answer while the EndTxn is in flight
 		// Before the retry: the coordinator committed or aborted at our
 		// epoch, another producer took over, or the client asked for its
 		// producer ID.
@@ -4164,6 +4167,7 @@ func TestEndTxnUnconfirmedRetry(t *testing.T) {
 		{name: "tv1-abortable-resend", tv1: true, commit: true, flip: true, firstErr: kerr.TransactionAbortable, retryErr: kerr.UnknownServerError, resend: true, wantEnds: 2, wantInits: 1},
 		{name: "tv1-abortable-reload-invalid-epoch", tv1: true, commit: true, flip: true, firstErr: kerr.TransactionAbortable, initErr: kerr.InvalidProducerEpoch, wantEnds: 1},
 		{name: "tv1-commit-invalid-epoch", tv1: true, commit: true, flip: true, firstErr: kerr.InvalidProducerEpoch, wantErr: kerr.ProducerFenced},
+		{name: "tv1-fenced-late-produce-error", tv1: true, firstErr: kerr.ProducerFenced, lateProd: kerr.InvalidProducerEpoch, wantErr: kerr.ProducerFenced},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
@@ -4225,8 +4229,47 @@ func TestEndTxnUnconfirmedRetry(t *testing.T) {
 				t.Fatalf("produce: got %v, want an error %v", err, test.failProd)
 			}
 			pid, epoch, _ := cl.ProducerID(ctx)
+			if test.lateProd != nil {
+				// The produce waits in the broker until the EndTxn
+				// arrives, and the EndTxn is answered only once the
+				// client has failed the produce.
+				reached, release, failed := make(chan struct{}), make(chan struct{}), make(chan struct{})
+				c.Fault(Fault{Keys: []kmsg.Key{kmsg.Produce}, Topic: topic, Err: test.lateProd})
+				c.ControlKey(int16(kmsg.Produce), func(kmsg.Request) (kmsg.Response, error, bool) {
+					c.DropControl()
+					close(reached)
+					c.SleepControl(func() {
+						select {
+						case <-release:
+						case <-ctx.Done():
+						}
+					})
+					return nil, nil, false
+				})
+				cl.Produce(ctx, kgo.StringRecord("late"), func(*kgo.Record, error) { close(failed) })
+				select {
+				case <-reached:
+				case <-ctx.Done():
+					t.Fatal("the late produce did not reach the broker")
+				}
+				c.ControlKey(int16(kmsg.EndTxn), func(kmsg.Request) (kmsg.Response, error, bool) {
+					c.DropControl()
+					close(release)
+					c.SleepControl(func() {
+						select {
+						case <-failed:
+						case <-ctx.Done():
+						}
+					})
+					return nil, nil, false
+				})
+			}
 			if err := cl.EndTransaction(firstCtx, kgo.TransactionEndTry(test.commit)); err == nil {
 				t.Fatal("expected an error from the hijacked EndTxn")
+			} else if test.concurrent && (!errors.Is(err, context.Canceled) || !errors.Is(err, kerr.ConcurrentTransactions)) {
+				// The context ended the resends: the error matches the
+				// context's error and the coordinator's last answer.
+				t.Errorf("EndTransaction whose context ended: got %v, want an error matching context.Canceled and CONCURRENT_TRANSACTIONS", err)
 			}
 			firstFault.Remove()
 			if test.purge {

@@ -66,9 +66,10 @@ type GroupTransactSession struct {
 // documented Close/LeaveGroup-from-callback restriction applies here too.)
 //
 // This leaves the risk that ending the transaction itself exceeds the
-// rebalance timeout, but this is just one request with no cpu logic. With a
-// proper rebalance timeout, this single request will not fail and the commit
-// will succeed properly.
+// rebalance timeout. Ending is usually one request with no cpu logic, but End
+// resends the request until the coordinator answers. Before Kafka 2.5, to try
+// to avoid duplicates, End errors if a commit repeatedly fails with retryable
+// errors for the duration of a group timeout.
 //
 // If this client detects you are talking to a pre-2.5 cluster (one too old
 // for KIP-447 stable fetch offsets), the client sleeps for 500ms after a
@@ -445,18 +446,24 @@ func (s *GroupTransactSession) End(ctx context.Context, commit TransactionEndTry
 
 	s.failMu.Lock()
 
-	// If we know the broker supports KIP-447, we can unlock immediately
-	// because RequireStable (always enabled) causes the broker to block
-	// any rebalance's OffsetFetch from outstanding transactions.
+	// Whether the offset commit sent offsets to a broker without KIP-447.
+	// If we sent no offsets, our transaction cannot cause duplicates for
+	// a member taking over our partitions.
+	sentPre447 := sent != nil && len(sent.Topics) > 0 && !kip447
+
+	// If we sent offsets to a broker with KIP-447, or sent no offsets, we
+	// can unlock immediately. With KIP-447, RequireStable (always enabled)
+	// causes the broker to block any rebalance's OffsetFetch from
+	// outstanding transactions.
 	//
-	// If the broker is too old for KIP-447, we spin up a goroutine that
-	// sleeps for 500ms before unlocking to give Kafka a chance to avoid
-	// some odd race that would permit duplicates.
+	// If we sent offsets to a broker too old for KIP-447, we spin up a
+	// goroutine that sleeps for 500ms before unlocking to give Kafka a
+	// chance to avoid some odd race that would permit duplicates.
 	//
 	// This 500ms is not perfect but it should be well enough time on a
 	// stable cluster. On an unstable cluster, I still expect clients to be
 	// slower than intra-cluster communication, but there is a risk.
-	if kip447 {
+	if !sentPre447 {
 		defer s.failMu.Unlock()
 	} else {
 		defer func() {
@@ -495,26 +502,34 @@ func (s *GroupTransactSession) End(ctx context.Context, commit TransactionEndTry
 		"will_try_commit", willTryCommit,
 	)
 
-	// Before KIP-447 (Kafka 2.5, which added RequireStable), a member
-	// taking over our partitions does not wait for our open transaction,
-	// so we stop resending EndTxn once the group could have moved them.
-	// Then End does not learn whether the commit happened, and the
-	// session fails.
-	if sent != nil && !kip447 {
+	// Before KIP-447, to try to avoid duplicates, we stop resending a
+	// commit once the group could have moved our partitions.
+	if willTryCommit && sentPre447 {
 		var cancel func()
-		ctx, cancel = context.WithTimeout(ctx, s.cl.cfg.rebalanceTimeout)
+		ctx, cancel = context.WithTimeout(ctx, min(s.cl.cfg.rebalanceTimeout, s.cl.cfg.sessionTimeout))
 		defer cancel()
 	}
 
-	// We have a few potential retryable errors from EndTransaction.
-	// OperationNotAttempted will be returned at most once.
-	//
-	// UnknownServerError should not be returned, but some brokers do
-	// (e.g. Redpanda in certain versions). After UnknownServerError, we do
-	// not know whether the broker completed the commit or abort. We call
-	// EndTransaction again with the same TransactionEndTry (see the case
-	// below), which resends the same EndTxn, and we report a commit only
-	// if a resent commit succeeds.
+	// Close cancels End. We cannot wait for the client's context to end.
+	// Close ends the client's context only after the leave, the leave
+	// waits for our revoke callback, and our revoke callback waits for
+	// failMu. A leave ends the group's context first, and Close sets
+	// `kill` before leaving, so we cancel when the group's context ends
+	// with `kill` set. A LeaveGroup with no Close waits for us, and so
+	// does a Close that follows the LeaveGroup.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(s.cl.consumer.g.ctx, func() {
+		if s.cl.consumer.kill.Load() {
+			cancel()
+		}
+	})
+	defer stop()
+
+	// We answer OperationNotAttempted and TransactionAbortable with an
+	// abort. A broker can answer the abort with TransactionAbortable
+	// again, so we bound the tries. Any other error ends End: we do not
+	// resend after UnknownServerError, and neither does Java.
 	var tries int
 retry:
 	endTxnErr := s.cl.EndTransaction(ctx, TransactionEndTry(willTryCommit))
@@ -529,13 +544,6 @@ retry:
 		case errors.Is(endTxnErr, kerr.TransactionAbortable):
 			s.cl.cfg.logger.Log(LogLevelInfo, "end transaction returned TransactionAbortable; retrying as abort")
 			willTryCommit = false
-			goto retry
-
-		case errors.Is(endTxnErr, kerr.UnknownServerError) && s.cl.producer.endUnconfirmed.Load() != nil:
-			// We still do not know whether the commit or abort
-			// happened. EndTransaction resends the same EndTxn only for
-			// the same TransactionEndTry, as Java does.
-			s.cl.cfg.logger.Log(LogLevelInfo, "end transaction returned an unknown server error and did not learn whether the commit or abort happened; resending the same EndTxn", "commit", willTryCommit)
 			goto retry
 		}
 	}
@@ -604,8 +612,8 @@ retry:
 // After EndTransaction returns one of these errors, BeginTransaction may
 // recover the producer ID:
 //
-//   - InvalidProducerIDMapping and InvalidProducerEpoch, against Kafka <4.0 or
-//     a cluster that has not enabled transaction.version 2
+//   - InvalidProducerIDMapping, against Kafka <4.0 or a cluster that has not
+//     enabled transaction.version 2
 //   - UnknownProducerID, against Kafka 2.5+
 //   - TransactionAbortable, after the abort
 //
@@ -1030,16 +1038,31 @@ func (cl *Client) EndTransaction(ctx context.Context, commit TransactionEndTry) 
 	// EndTransaction with the same TransactionEndTry resends. Until then,
 	// nothing reloads the producer ID (see producerID).
 	//
-	// failProducerID only swaps over an error-free id, so this cannot clobber
-	// an already-fatal producer state. If we do not know whether the EndTxn
+	// Neither branch replaces a fatal producer ID error: the definitive
+	// branch leaves a fatal error in place, and failProducerID only swaps
+	// over an error-free id. If we do not know whether the EndTxn
 	// happened, we also restore everything this call consumed, so that the
-	// retry re-enters with the transaction state intact. A definitive answer
-	// ends the attempt: only TRANSACTION_ABORTABLE leaves a transaction for the
-	// caller to abort, so only TRANSACTION_ABORTABLE keeps the transaction
-	// state.
+	// retry re-enters with the transaction state intact. A definitive
+	// answer ends the attempt: only TRANSACTION_ABORTABLE leaves a
+	// transaction for the caller to abort, so only TRANSACTION_ABORTABLE
+	// keeps the transaction state.
 	if err != nil {
 		if definitiveTxnErr(err) {
-			cl.failProducerID(id, epoch, err)
+			// We store the answer over a recoverable error as well as
+			// over no error. While we run, a sink can fail the producer
+			// ID with a recoverable error between our producerID call
+			// above and the EndTxn answer. If the sink's error stayed in
+			// place of PRODUCER_FENCED, the reload on the next produce
+			// would abort the transaction of the producer that fenced us.
+			for {
+				cur := cl.producer.id.Load().(*producerID)
+				if cur.id != id || cur.epoch != epoch || cur.err != nil && !cl.recoverableProducerIDErr(cur.err) {
+					break
+				}
+				if cl.producer.id.CompareAndSwap(cur, &producerID{id: id, epoch: epoch, err: err}) {
+					break
+				}
+			}
 			if errors.Is(err, kerr.TransactionAbortable) {
 				restore()
 			}
@@ -1066,7 +1089,7 @@ func definitiveTxnErr(err error) bool {
 // Sends EndTxn until the coordinator answers, and on success stores the
 // producer ID the end leaves us with.
 func (cl *Client) endTxn(ctx context.Context, id int64, epoch int16, commit TransactionEndTry) error {
-	return cl.doWithConcurrentTransactions(ctx, "EndTxn", func() error {
+	err := cl.doWithConcurrentTransactions(ctx, "EndTxn", func() error {
 		req := kmsg.NewPtrEndTxnRequest()
 		req.TransactionalID = *cl.cfg.txnID
 		req.ProducerID = id
@@ -1136,6 +1159,13 @@ func (cl *Client) endTxn(ctx context.Context, id int64, epoch int16, commit Tran
 		}
 		return nil
 	})
+	// If ctx ended the resends, err is the coordinator's last answer,
+	// which does not say why we stopped, so we add ctx's error. We return
+	// a definitive answer alone.
+	if ctxErr := ctx.Err(); ctxErr != nil && err != nil && !definitiveTxnErr(err) && !errors.Is(err, ctxErr) {
+		err = fmt.Errorf("%w, last err: %w", ctxErr, err)
+	}
+	return err
 }
 
 // Clears addedToTxn on every partition and returns the buffers it was set on.

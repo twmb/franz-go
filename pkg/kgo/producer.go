@@ -1211,7 +1211,7 @@ func (cl *Client) failProducerID(id int64, epoch int16, err error) {
 			return
 		}
 		if p.id.CompareAndSwap(current, new) {
-			cl.cfg.logger.Log(LogLevelInfo, "producer ID failed due to a produce error, next produce will reinitialize the producer epoch",
+			cl.cfg.logger.Log(LogLevelInfo, "producer ID failed",
 				"id", id, "epoch", epoch, "err", err,
 			)
 			return
