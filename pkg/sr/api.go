@@ -476,6 +476,13 @@ func (cl *Client) CreateSchemaWithIDAndVersion(ctx context.Context, subject stri
 	if err != nil {
 		return SubjectSchema{}, err
 	}
+	// The registry registers a subject that names a context in that
+	// context, whichever context the request is in, so we look the ID up
+	// in the context the subject names.
+	sctx, want := splitSubjectContext(subject)
+	if sctx != "" {
+		ctx = InContext(ctx, sctx)
+	}
 	usages, err := cl.SchemaUsagesByID(ctx, sid)
 	if err != nil {
 		return SubjectSchema{}, err
@@ -484,7 +491,6 @@ func (cl *Client) CreateSchemaWithIDAndVersion(ctx context.Context, subject stri
 	// context prefix (e.g. ":.myctx:subject"), with the context's name
 	// spelled the registry's way. We compare the subjects without their
 	// contexts.
-	_, want := splitSubjectContext(subject)
 	for _, usage := range usages {
 		if _, got := splitSubjectContext(usage.Subject); got == want {
 			return usage, nil

@@ -2554,6 +2554,20 @@ func TestClientIntegration(t *testing.T) {
 			},
 		},
 		{
+			name: "CreateSchema with a subject in another context",
+			act: func(t *testing.T, cl *sr.Client) (any, error) {
+				ctx := sr.InContext(context.Background(), ".other")
+				return cl.CreateSchema(ctx, ":.myctx:topic-value", userSchema)
+			},
+			wantResult: sr.SubjectSchema{
+				Subject: ":.myctx:topic-value",
+				Version: 1,
+				ID:      1,
+				GUID:    "5e7f40ce-ba13-8394-ab4a-c4e82c0ededd",
+				Schema:  userSchema,
+			},
+		},
+		{
 			name: "CreateSchema in a context named with colons",
 			act: func(t *testing.T, cl *sr.Client) (any, error) {
 				ctx := sr.InContext(context.Background(), ":.myctx:")
