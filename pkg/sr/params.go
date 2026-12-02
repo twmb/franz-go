@@ -35,7 +35,8 @@ type Param struct {
 //
 //	sr.WithParams(ctx, sr.Format("default"), sr.FetchMaxID)
 func WithParams(ctx context.Context, p ...Param) context.Context {
-	return context.WithValue(ctx, &paramsKey, mergeParams(p...))
+	prev, _ := ctx.Value(&paramsKey).(Param)
+	return context.WithValue(ctx, &paramsKey, mergeParams(append([]Param{prev}, p...)...))
 }
 
 func (cl *Client) applyParams(ctx context.Context, req *http.Request) {
@@ -185,8 +186,8 @@ var (
 	// subject does not exist.
 	DefaultToGlobal = Param{defaultToGlobal: true}
 
-	// Force is a Param that updating the mode if you are setting the mode
-	// to IMPORT and schemas currently exist.
+	// Force is a Param that forces updating the mode if you are setting
+	// the mode to IMPORT and schemas currently exist.
 	Force = Param{force: true}
 
 	// LatestOnly is a Param that configures whether or not to return only

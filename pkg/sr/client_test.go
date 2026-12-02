@@ -57,6 +57,18 @@ func TestSchemaRegistryAPI(t *testing.T) {
 				}
 			case "/mode":
 				output = map[string]string{"mode": "READWRITE"}
+			case "/mode/foo":
+				switch r.Method {
+				case http.MethodPut:
+					var body map[string]string
+					json.NewDecoder(r.Body).Decode(&body)
+					output = body
+				case http.MethodDelete:
+					output = map[string]string{"mode": "READWRITE"}
+				default:
+					http.Error(w, "unexpected method "+r.Method, http.StatusMethodNotAllowed)
+					return
+				}
 			case "/subjects":
 				output = []string{dummySchema.Subject, dummySchemaWithRef.Subject}
 			case "/subjects/foo/versions", "/subjects/bar/versions":
@@ -221,7 +233,7 @@ func TestSchemaRegistryAPI(t *testing.T) {
 			expected: `{"subject":"foo","version":1,"id":1,"guid":"11111111-2222-4333-8444-555555555555","schema":"{\"name\":\"foo\", \"type\": \"record\", \"fields\":[{\"name\":\"str\", \"type\": \"string\"}]}"}`,
 		},
 		{
-			name:     "get schema text by ID",
+			name:     "get schema text by version",
 			fn:       func() (any, error) { return c.SchemaTextByVersion(ctx, dummySchema.Subject, dummySchema.Version) },
 			expected: `"\"{\\\"name\\\":\\\"foo\\\", \\\"type\\\": \\\"record\\\", \\\"fields\\\":[{\\\"name\\\":\\\"str\\\", \\\"type\\\": \\\"string\\\"}]}\""`,
 		},
@@ -326,14 +338,14 @@ func TestSchemaRegistryAPI(t *testing.T) {
 			expected: `[{"Subject":"","Mode":"READWRITE","Err":null}]`,
 		},
 		{
-			name:     "get mode",
+			name:     "set subject mode",
 			fn:       func() (any, error) { return c.SetMode(ctx, ModeReadOnly, dummySchema.Subject), nil },
-			expected: `[{"Subject":"foo","Mode":"IMPORT","Err":{"error_code":0,"message":""}}]`,
+			expected: `[{"Subject":"foo","Mode":"READONLY","Err":null}]`,
 		},
 		{
-			name:     "get mode",
+			name:     "reset subject mode",
 			fn:       func() (any, error) { return c.ResetMode(ctx, dummySchema.Subject), nil },
-			expected: `[{"Subject":"foo","Mode":"IMPORT","Err":{"error_code":0,"message":""}}]`,
+			expected: `[{"Subject":"foo","Mode":"READWRITE","Err":null}]`,
 		},
 		{
 			name:     "get contexts",
@@ -344,6 +356,13 @@ func TestSchemaRegistryAPI(t *testing.T) {
 			name: "get contexts with prefix",
 			fn: func() (any, error) {
 				return c.Contexts(WithParams(ctx, ContextPrefix(".my")))
+			},
+			expected: `[".mycontext"]`,
+		},
+		{
+			name: "a second WithParams keeps the first call's params",
+			fn: func() (any, error) {
+				return c.Contexts(WithParams(WithParams(ctx, ContextPrefix(".my")), Verbose))
 			},
 			expected: `[".mycontext"]`,
 		},
@@ -613,7 +632,9 @@ func TestCreateSchemaWithContext(t *testing.T) {
 	dummySchema := Schema{Schema: `{"type":"string"}`}
 
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		path := r.URL.EscapedPath()
+		// The real registry adds a leading dot to a context name that
+		// has none.
+		path := strings.Replace(r.URL.EscapedPath(), "/contexts/myctx/", "/contexts/.myctx/", 1)
 		var output any
 		switch {
 		case path == "/contexts/.myctx/subjects/foo/versions" && r.Method == http.MethodPost:
@@ -643,39 +664,32 @@ func TestCreateSchemaWithContext(t *testing.T) {
 
 	ctx := context.Background()
 
-	t.Run("InContext", func(t *testing.T) {
-		c, err := NewClient(URLs(ts.URL))
-		if err != nil {
-			t.Fatalf("unable to create client: %s", err)
-		}
-		ss, err := c.CreateSchema(InContext(ctx, ".myctx"), "foo", dummySchema)
-		if err != nil {
-			t.Fatalf("CreateSchema with InContext failed: %s", err)
-		}
-		if ss.Subject != ":.myctx:foo" {
-			t.Errorf("expected subject %q, got %q", ":.myctx:foo", ss.Subject)
-		}
-		if ss.ID != 1 {
-			t.Errorf("expected ID 1, got %d", ss.ID)
-		}
-	})
-
-	t.Run("DefaultSchemaContext", func(t *testing.T) {
-		c, err := NewClient(URLs(ts.URL), DefaultSchemaContext(".myctx"))
-		if err != nil {
-			t.Fatalf("unable to create client: %s", err)
-		}
-		ss, err := c.CreateSchema(ctx, "foo", dummySchema)
-		if err != nil {
-			t.Fatalf("CreateSchema with DefaultSchemaContext failed: %s", err)
-		}
-		if ss.Subject != ":.myctx:foo" {
-			t.Errorf("expected subject %q, got %q", ":.myctx:foo", ss.Subject)
-		}
-		if ss.ID != 1 {
-			t.Errorf("expected ID 1, got %d", ss.ID)
-		}
-	})
+	for _, tt := range []struct {
+		name string
+		opts []ClientOpt
+		ctx  context.Context
+	}{
+		{name: "InContext", ctx: InContext(ctx, ".myctx")},
+		{name: "InContextNoDot", ctx: InContext(ctx, "myctx")},
+		{name: "DefaultSchemaContext", opts: []ClientOpt{DefaultSchemaContext(".myctx")}, ctx: ctx},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			c, err := NewClient(append([]ClientOpt{URLs(ts.URL)}, tt.opts...)...)
+			if err != nil {
+				t.Fatalf("unable to create client: %s", err)
+			}
+			ss, err := c.CreateSchema(tt.ctx, "foo", dummySchema)
+			if err != nil {
+				t.Fatalf("CreateSchema failed: %s", err)
+			}
+			if ss.Subject != ":.myctx:foo" {
+				t.Errorf("expected subject %q, got %q", ":.myctx:foo", ss.Subject)
+			}
+			if ss.ID != 1 {
+				t.Errorf("expected ID 1, got %d", ss.ID)
+			}
+		})
+	}
 }
 
 func TestCommSubjectSchemasDuplicates(t *testing.T) {
