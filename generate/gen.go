@@ -205,7 +205,7 @@ func (s Struct) WriteAppend(l *LineWriter) {
 	defer l.Write("}")
 
 	if len(tags) > 0 {
-		defer l.Write("dst = v.UnknownTags.AppendEach(dst)")
+		defer l.Write("dst = v.UnknownTags.appendEach(dst, &over)") // see codec.go
 
 		l.Write("var toEncode []uint32")
 		for i := range len(tags) {
@@ -245,7 +245,7 @@ func (s Struct) WriteAppend(l *LineWriter) {
 		defer l.Write("}")
 	} else {
 		// No defined tags, we add unknown only.
-		l.Write("dst = v.UnknownTags.appendWithCount(dst)")
+		l.Write("dst = v.UnknownTags.appendWithCount(dst, &over)") // see codec.go
 	}
 
 	for i := range len(tags) {

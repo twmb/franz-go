@@ -791,7 +791,7 @@ func (v *OffsetCommitValue) AppendTo(dst []byte) []byte {
 				}
 			}
 		}
-		dst = v.UnknownTags.AppendEach(dst)
+		dst = v.UnknownTags.appendEach(dst, &over)
 	}
 	if over {
 		return nil
@@ -1066,12 +1066,12 @@ func (v *GroupMetadataValue) AppendTo(dst []byte) []byte {
 				dst = appendBytes(dst, v.Assignment, isFlexible, &over)
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -1359,7 +1359,7 @@ func (v *TxnMetadataValue) AppendTo(dst []byte) []byte {
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
@@ -1416,7 +1416,7 @@ func (v *TxnMetadataValue) AppendTo(dst []byte) []byte {
 				}
 			}
 		}
-		dst = v.UnknownTags.AppendEach(dst)
+		dst = v.UnknownTags.appendEach(dst, &over)
 	}
 	if over {
 		return nil
@@ -2299,7 +2299,7 @@ func (v *DefaultPrincipalData) AppendTo(dst []byte) []byte {
 		dst = appendBool(dst, v.TokenAuthenticated)
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -2523,7 +2523,7 @@ func (v *LeaderChangeMessage) AppendTo(dst []byte) []byte {
 				dst = appendUuid(dst, v.VoterDirectoryID)
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
@@ -2539,12 +2539,12 @@ func (v *LeaderChangeMessage) AppendTo(dst []byte) []byte {
 				dst = appendUuid(dst, v.VoterDirectoryID)
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -2805,17 +2805,17 @@ func (v *ProduceRequest) AppendTo(dst []byte) []byte {
 						dst = appendNullableBytes(dst, v.Records, isFlexible, &over)
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -3270,7 +3270,7 @@ func (v *ProduceResponse) AppendTo(dst []byte) []byte {
 								dst = appendNullableString(dst, v.ErrorMessage, isFlexible, &over)
 							}
 							if isFlexible {
-								dst = v.UnknownTags.appendWithCount(dst)
+								dst = v.UnknownTags.appendWithCount(dst, &over)
 							}
 						}
 					}
@@ -3299,7 +3299,7 @@ func (v *ProduceResponse) AppendTo(dst []byte) []byte {
 										dst = appendInt32(dst, v.LeaderEpoch)
 									}
 									if isFlexible {
-										dst = v.UnknownTags.appendWithCount(dst)
+										dst = v.UnknownTags.appendWithCount(dst, &over)
 									}
 									if !sized {
 										dst = appendTagSize(dst, lenAt, &over)
@@ -3309,12 +3309,12 @@ func (v *ProduceResponse) AppendTo(dst []byte) []byte {
 								}
 							}
 						}
-						dst = v.UnknownTags.AppendEach(dst)
+						dst = v.UnknownTags.appendEach(dst, &over)
 					}
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
@@ -3352,7 +3352,7 @@ func (v *ProduceResponse) AppendTo(dst []byte) []byte {
 							dst = appendNullableString(dst, v.Rack, isFlexible, &over)
 						}
 						if isFlexible {
-							dst = v.UnknownTags.appendWithCount(dst)
+							dst = v.UnknownTags.appendWithCount(dst, &over)
 						}
 					}
 					if !sized {
@@ -3363,7 +3363,7 @@ func (v *ProduceResponse) AppendTo(dst []byte) []byte {
 				}
 			}
 		}
-		dst = v.UnknownTags.AppendEach(dst)
+		dst = v.UnknownTags.appendEach(dst, &over)
 	}
 	if over {
 		return nil
@@ -3935,12 +3935,12 @@ func (v *FetchRequest) AppendTo(dst []byte) []byte {
 								}
 							}
 						}
-						dst = v.UnknownTags.AppendEach(dst)
+						dst = v.UnknownTags.appendEach(dst, &over)
 					}
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
@@ -3963,7 +3963,7 @@ func (v *FetchRequest) AppendTo(dst []byte) []byte {
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
@@ -4009,7 +4009,7 @@ func (v *FetchRequest) AppendTo(dst []byte) []byte {
 						dst = appendInt64(dst, v.Epoch)
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 					if !sized {
 						dst = appendTagSize(dst, lenAt, &over)
@@ -4019,7 +4019,7 @@ func (v *FetchRequest) AppendTo(dst []byte) []byte {
 				}
 			}
 		}
-		dst = v.UnknownTags.AppendEach(dst)
+		dst = v.UnknownTags.appendEach(dst, &over)
 	}
 	if over {
 		return nil
@@ -4687,7 +4687,7 @@ func (v *FetchResponse) AppendTo(dst []byte) []byte {
 								dst = appendInt64(dst, v.FirstOffset)
 							}
 							if isFlexible {
-								dst = v.UnknownTags.appendWithCount(dst)
+								dst = v.UnknownTags.appendWithCount(dst, &over)
 							}
 						}
 					}
@@ -4725,7 +4725,7 @@ func (v *FetchResponse) AppendTo(dst []byte) []byte {
 										dst = appendInt64(dst, v.EndOffset)
 									}
 									if isFlexible {
-										dst = v.UnknownTags.appendWithCount(dst)
+										dst = v.UnknownTags.appendWithCount(dst, &over)
 									}
 									if !sized {
 										dst = appendTagSize(dst, lenAt, &over)
@@ -4747,7 +4747,7 @@ func (v *FetchResponse) AppendTo(dst []byte) []byte {
 										dst = appendInt32(dst, v.LeaderEpoch)
 									}
 									if isFlexible {
-										dst = v.UnknownTags.appendWithCount(dst)
+										dst = v.UnknownTags.appendWithCount(dst, &over)
 									}
 									if !sized {
 										dst = appendTagSize(dst, lenAt, &over)
@@ -4769,7 +4769,7 @@ func (v *FetchResponse) AppendTo(dst []byte) []byte {
 										dst = appendInt32(dst, v.Epoch)
 									}
 									if isFlexible {
-										dst = v.UnknownTags.appendWithCount(dst)
+										dst = v.UnknownTags.appendWithCount(dst, &over)
 									}
 									if !sized {
 										dst = appendTagSize(dst, lenAt, &over)
@@ -4779,12 +4779,12 @@ func (v *FetchResponse) AppendTo(dst []byte) []byte {
 								}
 							}
 						}
-						dst = v.UnknownTags.AppendEach(dst)
+						dst = v.UnknownTags.appendEach(dst, &over)
 					}
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
@@ -4819,7 +4819,7 @@ func (v *FetchResponse) AppendTo(dst []byte) []byte {
 							dst = appendNullableString(dst, v.Rack, isFlexible, &over)
 						}
 						if isFlexible {
-							dst = v.UnknownTags.appendWithCount(dst)
+							dst = v.UnknownTags.appendWithCount(dst, &over)
 						}
 					}
 					if !sized {
@@ -4830,7 +4830,7 @@ func (v *FetchResponse) AppendTo(dst []byte) []byte {
 				}
 			}
 		}
-		dst = v.UnknownTags.AppendEach(dst)
+		dst = v.UnknownTags.appendEach(dst, &over)
 	}
 	if over {
 		return nil
@@ -5302,12 +5302,12 @@ func (v *ListOffsetsRequest) AppendTo(dst []byte) []byte {
 						dst = appendInt32(dst, v.MaxNumOffsets)
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
@@ -5315,7 +5315,7 @@ func (v *ListOffsetsRequest) AppendTo(dst []byte) []byte {
 		dst = appendInt32(dst, v.TimeoutMillis)
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -5624,17 +5624,17 @@ func (v *ListOffsetsResponse) AppendTo(dst []byte) []byte {
 						dst = appendInt32(dst, v.LeaderEpoch)
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -5876,7 +5876,7 @@ func (v *MetadataRequest) AppendTo(dst []byte) []byte {
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
@@ -5890,7 +5890,7 @@ func (v *MetadataRequest) AppendTo(dst []byte) []byte {
 		dst = appendBool(dst, v.IncludeTopicAuthorizedOperations)
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -6210,7 +6210,7 @@ func (v *MetadataResponse) AppendTo(dst []byte) []byte {
 				dst = appendNullableString(dst, v.Rack, isFlexible, &over)
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
@@ -6284,7 +6284,7 @@ func (v *MetadataResponse) AppendTo(dst []byte) []byte {
 						}
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
@@ -6292,7 +6292,7 @@ func (v *MetadataResponse) AppendTo(dst []byte) []byte {
 				dst = appendInt32(dst, v.AuthorizedOperations)
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
@@ -6303,7 +6303,7 @@ func (v *MetadataResponse) AppendTo(dst []byte) []byte {
 		dst = appendInt16(dst, v.ErrorCode)
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -6795,7 +6795,7 @@ func (v *LeaderAndISRRequest) AppendTo(dst []byte) []byte {
 				dst = appendInt8(dst, v.LeaderRecoveryState)
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
@@ -6868,12 +6868,12 @@ func (v *LeaderAndISRRequest) AppendTo(dst []byte) []byte {
 						dst = appendInt8(dst, v.LeaderRecoveryState)
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
@@ -6892,12 +6892,12 @@ func (v *LeaderAndISRRequest) AppendTo(dst []byte) []byte {
 				dst = appendInt32(dst, v.Port)
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -7330,7 +7330,7 @@ func (v *LeaderAndISRResponse) AppendTo(dst []byte) []byte {
 				dst = appendInt16(dst, v.ErrorCode)
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
@@ -7357,17 +7357,17 @@ func (v *LeaderAndISRResponse) AppendTo(dst []byte) []byte {
 						dst = appendInt16(dst, v.ErrorCode)
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -7670,17 +7670,17 @@ func (v *StopReplicaRequest) AppendTo(dst []byte) []byte {
 						dst = appendBool(dst, v.Delete)
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -7894,12 +7894,12 @@ func (v *StopReplicaResponse) AppendTo(dst []byte) []byte {
 				dst = appendInt16(dst, v.ErrorCode)
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -8219,7 +8219,7 @@ func (v *UpdateMetadataRequest) AppendTo(dst []byte) []byte {
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
@@ -8279,12 +8279,12 @@ func (v *UpdateMetadataRequest) AppendTo(dst []byte) []byte {
 						}
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
@@ -8320,7 +8320,7 @@ func (v *UpdateMetadataRequest) AppendTo(dst []byte) []byte {
 						dst = appendInt16(dst, v.SecurityProtocol)
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
@@ -8328,12 +8328,12 @@ func (v *UpdateMetadataRequest) AppendTo(dst []byte) []byte {
 				dst = appendNullableString(dst, v.Rack, isFlexible, &over)
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -8714,7 +8714,7 @@ func (v *UpdateMetadataResponse) AppendTo(dst []byte) []byte {
 		dst = appendInt16(dst, v.ErrorCode)
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -8823,7 +8823,7 @@ func (v *ControlledShutdownRequest) AppendTo(dst []byte) []byte {
 		dst = appendInt64(dst, v.BrokerEpoch)
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -8945,12 +8945,12 @@ func (v *ControlledShutdownResponse) AppendTo(dst []byte) []byte {
 				dst = appendInt32(dst, v.Partition)
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -9228,17 +9228,17 @@ func (v *OffsetCommitRequest) AppendTo(dst []byte) []byte {
 						dst = appendNullableString(dst, v.Metadata, isFlexible, &over)
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -9518,17 +9518,17 @@ func (v *OffsetCommitResponse) AppendTo(dst []byte) []byte {
 						dst = appendInt16(dst, v.ErrorCode)
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -9803,7 +9803,7 @@ func (v *OffsetFetchRequest) AppendTo(dst []byte) []byte {
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
@@ -9840,12 +9840,12 @@ func (v *OffsetFetchRequest) AppendTo(dst []byte) []byte {
 						}
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
@@ -9853,7 +9853,7 @@ func (v *OffsetFetchRequest) AppendTo(dst []byte) []byte {
 		dst = appendBool(dst, v.RequireStable)
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -10282,12 +10282,12 @@ func (v *OffsetFetchResponse) AppendTo(dst []byte) []byte {
 						dst = appendInt16(dst, v.ErrorCode)
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
@@ -10334,12 +10334,12 @@ func (v *OffsetFetchResponse) AppendTo(dst []byte) []byte {
 								dst = appendInt16(dst, v.ErrorCode)
 							}
 							if isFlexible {
-								dst = v.UnknownTags.appendWithCount(dst)
+								dst = v.UnknownTags.appendWithCount(dst, &over)
 							}
 						}
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
@@ -10347,12 +10347,12 @@ func (v *OffsetFetchResponse) AppendTo(dst []byte) []byte {
 				dst = appendInt16(dst, v.ErrorCode)
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -10635,7 +10635,7 @@ func (v *FindCoordinatorRequest) AppendTo(dst []byte) []byte {
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -10850,12 +10850,12 @@ func (v *FindCoordinatorResponse) AppendTo(dst []byte) []byte {
 				dst = appendNullableString(dst, v.ErrorMessage, isFlexible, &over)
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -11128,7 +11128,7 @@ func (v *JoinGroupRequest) AppendTo(dst []byte) []byte {
 				dst = appendBytes(dst, v.Metadata, isFlexible, &over)
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
@@ -11136,7 +11136,7 @@ func (v *JoinGroupRequest) AppendTo(dst []byte) []byte {
 		dst = appendNullableString(dst, v.Reason, isFlexible, &over)
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -11412,12 +11412,12 @@ func (v *JoinGroupResponse) AppendTo(dst []byte) []byte {
 				dst = appendBytes(dst, v.ProtocolMetadata, isFlexible, &over)
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -11591,7 +11591,7 @@ func (v *HeartbeatRequest) AppendTo(dst []byte) []byte {
 		dst = appendNullableString(dst, v.InstanceID, isFlexible, &over)
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -11712,7 +11712,7 @@ func (v *HeartbeatResponse) AppendTo(dst []byte) []byte {
 		dst = appendInt16(dst, v.ErrorCode)
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -11864,12 +11864,12 @@ func (v *LeaveGroupRequest) AppendTo(dst []byte) []byte {
 				dst = appendNullableString(dst, v.Reason, isFlexible, &over)
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -12057,12 +12057,12 @@ func (v *LeaveGroupResponse) AppendTo(dst []byte) []byte {
 				dst = appendInt16(dst, v.ErrorCode)
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -12267,12 +12267,12 @@ func (v *SyncGroupRequest) AppendTo(dst []byte) []byte {
 				dst = appendBytes(dst, v.MemberAssignment, isFlexible, &over)
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -12449,7 +12449,7 @@ func (v *SyncGroupResponse) AppendTo(dst []byte) []byte {
 		dst = appendBytes(dst, v.MemberAssignment, isFlexible, &over)
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -12568,7 +12568,7 @@ func (v *DescribeGroupsRequest) AppendTo(dst []byte) []byte {
 		dst = appendBool(dst, v.IncludeAuthorizedOperations)
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -12829,7 +12829,7 @@ func (v *DescribeGroupsResponse) AppendTo(dst []byte) []byte {
 						dst = appendBytes(dst, v.MemberAssignment, isFlexible, &over)
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
@@ -12837,12 +12837,12 @@ func (v *DescribeGroupsResponse) AppendTo(dst []byte) []byte {
 				dst = appendInt32(dst, v.AuthorizedOperations)
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -13042,7 +13042,7 @@ func (v *ListGroupsRequest) AppendTo(dst []byte) []byte {
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -13224,12 +13224,12 @@ func (v *ListGroupsResponse) AppendTo(dst []byte) []byte {
 				dst = appendString(dst, v.GroupType, isFlexible, &over)
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -13597,7 +13597,7 @@ func (v *ApiVersionsRequest) AppendTo(dst []byte) []byte {
 		dst = appendInt32(dst, v.NodeID)
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -13822,7 +13822,7 @@ func (v *ApiVersionsResponse) AppendTo(dst []byte) []byte {
 				dst = appendInt16(dst, v.MaxVersion)
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
@@ -13866,7 +13866,7 @@ func (v *ApiVersionsResponse) AppendTo(dst []byte) []byte {
 							dst = appendInt16(dst, v.MaxVersion)
 						}
 						if isFlexible {
-							dst = v.UnknownTags.appendWithCount(dst)
+							dst = v.UnknownTags.appendWithCount(dst, &over)
 						}
 					}
 					if !sized {
@@ -13902,7 +13902,7 @@ func (v *ApiVersionsResponse) AppendTo(dst []byte) []byte {
 							dst = appendInt16(dst, v.MinVersionLevel)
 						}
 						if isFlexible {
-							dst = v.UnknownTags.appendWithCount(dst)
+							dst = v.UnknownTags.appendWithCount(dst, &over)
 						}
 					}
 					if !sized {
@@ -13920,7 +13920,7 @@ func (v *ApiVersionsResponse) AppendTo(dst []byte) []byte {
 				}
 			}
 		}
-		dst = v.UnknownTags.AppendEach(dst)
+		dst = v.UnknownTags.appendEach(dst, &over)
 	}
 	if over {
 		return nil
@@ -14274,7 +14274,7 @@ func (v *CreateTopicsRequest) AppendTo(dst []byte) []byte {
 						}
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
@@ -14290,12 +14290,12 @@ func (v *CreateTopicsRequest) AppendTo(dst []byte) []byte {
 						dst = appendNullableString(dst, v.Value, isFlexible, &over)
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
@@ -14306,7 +14306,7 @@ func (v *CreateTopicsRequest) AppendTo(dst []byte) []byte {
 		dst = appendBool(dst, v.ValidateOnly)
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -14671,7 +14671,7 @@ func (v *CreateTopicsResponse) AppendTo(dst []byte) []byte {
 						dst = appendBool(dst, v.IsSensitive)
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
@@ -14692,12 +14692,12 @@ func (v *CreateTopicsResponse) AppendTo(dst []byte) []byte {
 						}
 					}
 				}
-				dst = v.UnknownTags.AppendEach(dst)
+				dst = v.UnknownTags.appendEach(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -14936,7 +14936,7 @@ func (v *DeleteTopicsRequest) AppendTo(dst []byte) []byte {
 				dst = appendUuid(dst, v.TopicID)
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
@@ -14944,7 +14944,7 @@ func (v *DeleteTopicsRequest) AppendTo(dst []byte) []byte {
 		dst = appendInt32(dst, v.TimeoutMillis)
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -15162,12 +15162,12 @@ func (v *DeleteTopicsResponse) AppendTo(dst []byte) []byte {
 				dst = appendNullableString(dst, v.ErrorMessage, isFlexible, &over)
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -15392,12 +15392,12 @@ func (v *DeleteRecordsRequest) AppendTo(dst []byte) []byte {
 						dst = appendInt64(dst, v.Offset)
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
@@ -15405,7 +15405,7 @@ func (v *DeleteRecordsRequest) AppendTo(dst []byte) []byte {
 		dst = appendInt32(dst, v.TimeoutMillis)
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -15649,17 +15649,17 @@ func (v *DeleteRecordsResponse) AppendTo(dst []byte) []byte {
 						dst = appendInt16(dst, v.ErrorCode)
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -15846,7 +15846,7 @@ func (v *InitProducerIDRequest) AppendTo(dst []byte) []byte {
 		dst = appendInt16(dst, v.ProducerEpoch)
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -15987,7 +15987,7 @@ func (v *InitProducerIDResponse) AppendTo(dst []byte) []byte {
 		dst = appendInt16(dst, v.ProducerEpoch)
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -16184,17 +16184,17 @@ func (v *OffsetForLeaderEpochRequest) AppendTo(dst []byte) []byte {
 						dst = appendInt32(dst, v.LeaderEpoch)
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -16469,17 +16469,17 @@ func (v *OffsetForLeaderEpochResponse) AppendTo(dst []byte) []byte {
 						dst = appendInt64(dst, v.EndOffset)
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -16761,7 +16761,7 @@ func (v *AddPartitionsToTxnRequest) AppendTo(dst []byte) []byte {
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
@@ -16798,17 +16798,17 @@ func (v *AddPartitionsToTxnRequest) AppendTo(dst []byte) []byte {
 						}
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -17223,17 +17223,17 @@ func (v *AddPartitionsToTxnResponse) AppendTo(dst []byte) []byte {
 								dst = appendInt16(dst, v.ErrorCode)
 							}
 							if isFlexible {
-								dst = v.UnknownTags.appendWithCount(dst)
+								dst = v.UnknownTags.appendWithCount(dst, &over)
 							}
 						}
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
@@ -17257,17 +17257,17 @@ func (v *AddPartitionsToTxnResponse) AppendTo(dst []byte) []byte {
 						dst = appendInt16(dst, v.ErrorCode)
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -17528,7 +17528,7 @@ func (v *AddOffsetsToTxnRequest) AppendTo(dst []byte) []byte {
 		dst = appendString(dst, v.Group, isFlexible, &over)
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -17644,7 +17644,7 @@ func (v *AddOffsetsToTxnResponse) AppendTo(dst []byte) []byte {
 		dst = appendInt16(dst, v.ErrorCode)
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -17763,7 +17763,7 @@ func (v *EndTxnRequest) AppendTo(dst []byte) []byte {
 		dst = appendBool(dst, v.Commit)
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -17904,7 +17904,7 @@ func (v *EndTxnResponse) AppendTo(dst []byte) []byte {
 		dst = appendInt16(dst, v.ProducerEpoch)
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -18103,7 +18103,7 @@ func (v *WriteTxnMarkersRequest) AppendTo(dst []byte) []byte {
 						}
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
@@ -18114,12 +18114,12 @@ func (v *WriteTxnMarkersRequest) AppendTo(dst []byte) []byte {
 				dst = appendInt8(dst, v.TransactionVersion)
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -18395,22 +18395,22 @@ func (v *WriteTxnMarkersResponse) AppendTo(dst []byte) []byte {
 								dst = appendInt16(dst, v.ErrorCode)
 							}
 							if isFlexible {
-								dst = v.UnknownTags.appendWithCount(dst)
+								dst = v.UnknownTags.appendWithCount(dst, &over)
 							}
 						}
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -18726,17 +18726,17 @@ func (v *TxnOffsetCommitRequest) AppendTo(dst []byte) []byte {
 						dst = appendNullableString(dst, v.Metadata, isFlexible, &over)
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -19027,17 +19027,17 @@ func (v *TxnOffsetCommitResponse) AppendTo(dst []byte) []byte {
 						dst = appendInt16(dst, v.ErrorCode)
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -19238,7 +19238,7 @@ func (v *DescribeACLsRequest) AppendTo(dst []byte) []byte {
 		dst = appendInt8(dst, int8(v.PermissionType))
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -19461,17 +19461,17 @@ func (v *DescribeACLsResponse) AppendTo(dst []byte) []byte {
 						dst = appendInt8(dst, int8(v.PermissionType))
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -19716,12 +19716,12 @@ func (v *CreateACLsRequest) AppendTo(dst []byte) []byte {
 				dst = appendInt8(dst, int8(v.PermissionType))
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -19889,12 +19889,12 @@ func (v *CreateACLsResponse) AppendTo(dst []byte) []byte {
 				dst = appendNullableString(dst, v.ErrorMessage, isFlexible, &over)
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -20077,12 +20077,12 @@ func (v *DeleteACLsRequest) AppendTo(dst []byte) []byte {
 				dst = appendInt8(dst, int8(v.PermissionType))
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -20326,17 +20326,17 @@ func (v *DeleteACLsResponse) AppendTo(dst []byte) []byte {
 						dst = appendInt8(dst, int8(v.PermissionType))
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -20569,7 +20569,7 @@ func (v *DescribeConfigsRequest) AppendTo(dst []byte) []byte {
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
@@ -20580,7 +20580,7 @@ func (v *DescribeConfigsRequest) AppendTo(dst []byte) []byte {
 		dst = appendBool(dst, v.IncludeDocumentation)
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -20914,7 +20914,7 @@ func (v *DescribeConfigsResponse) AppendTo(dst []byte) []byte {
 								dst = appendInt8(dst, int8(v.Source))
 							}
 							if isFlexible {
-								dst = v.UnknownTags.appendWithCount(dst)
+								dst = v.UnknownTags.appendWithCount(dst, &over)
 							}
 						}
 					}
@@ -20925,17 +20925,17 @@ func (v *DescribeConfigsResponse) AppendTo(dst []byte) []byte {
 						dst = appendNullableString(dst, v.Documentation, isFlexible, &over)
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -21242,12 +21242,12 @@ func (v *AlterConfigsRequest) AppendTo(dst []byte) []byte {
 						dst = appendNullableString(dst, v.Value, isFlexible, &over)
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
@@ -21255,7 +21255,7 @@ func (v *AlterConfigsRequest) AppendTo(dst []byte) []byte {
 		dst = appendBool(dst, v.ValidateOnly)
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -21466,12 +21466,12 @@ func (v *AlterConfigsResponse) AppendTo(dst []byte) []byte {
 				dst = appendString(dst, v.ResourceName, isFlexible, &over)
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -21674,17 +21674,17 @@ func (v *AlterReplicaLogDirsRequest) AppendTo(dst []byte) []byte {
 						}
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -21929,17 +21929,17 @@ func (v *AlterReplicaLogDirsResponse) AppendTo(dst []byte) []byte {
 						dst = appendInt16(dst, v.ErrorCode)
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -22127,12 +22127,12 @@ func (v *DescribeLogDirsRequest) AppendTo(dst []byte) []byte {
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -22429,12 +22429,12 @@ func (v *DescribeLogDirsResponse) AppendTo(dst []byte) []byte {
 								dst = appendBool(dst, v.IsFuture)
 							}
 							if isFlexible {
-								dst = v.UnknownTags.appendWithCount(dst)
+								dst = v.UnknownTags.appendWithCount(dst, &over)
 							}
 						}
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
@@ -22448,12 +22448,12 @@ func (v *DescribeLogDirsResponse) AppendTo(dst []byte) []byte {
 				dst = appendBool(dst, v.IsCordoned)
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -22654,7 +22654,7 @@ func (v *SASLAuthenticateRequest) AppendTo(dst []byte) []byte {
 		dst = appendBytes(dst, v.SASLAuthBytes, isFlexible, &over)
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -22758,7 +22758,7 @@ func (v *SASLAuthenticateResponse) AppendTo(dst []byte) []byte {
 		dst = appendInt64(dst, v.SessionLifetimeMillis)
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -22957,12 +22957,12 @@ func (v *CreatePartitionsRequest) AppendTo(dst []byte) []byte {
 						}
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
@@ -22973,7 +22973,7 @@ func (v *CreatePartitionsRequest) AppendTo(dst []byte) []byte {
 		dst = appendBool(dst, v.ValidateOnly)
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -23209,12 +23209,12 @@ func (v *CreatePartitionsResponse) AppendTo(dst []byte) []byte {
 				dst = appendNullableString(dst, v.ErrorMessage, isFlexible, &over)
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -23404,7 +23404,7 @@ func (v *CreateDelegationTokenRequest) AppendTo(dst []byte) []byte {
 				dst = appendString(dst, v.PrincipalName, isFlexible, &over)
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
@@ -23412,7 +23412,7 @@ func (v *CreateDelegationTokenRequest) AppendTo(dst []byte) []byte {
 		dst = appendInt64(dst, v.MaxLifetimeMillis)
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -23609,7 +23609,7 @@ func (v *CreateDelegationTokenResponse) AppendTo(dst []byte) []byte {
 		dst = appendInt32(dst, v.ThrottleMillis)
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -23742,7 +23742,7 @@ func (v *RenewDelegationTokenRequest) AppendTo(dst []byte) []byte {
 		dst = appendInt64(dst, v.RenewTimeMillis)
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -23853,7 +23853,7 @@ func (v *RenewDelegationTokenResponse) AppendTo(dst []byte) []byte {
 		dst = appendInt32(dst, v.ThrottleMillis)
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -23964,7 +23964,7 @@ func (v *ExpireDelegationTokenRequest) AppendTo(dst []byte) []byte {
 		dst = appendInt64(dst, v.ExpiryPeriodMillis)
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -24074,7 +24074,7 @@ func (v *ExpireDelegationTokenResponse) AppendTo(dst []byte) []byte {
 		dst = appendInt32(dst, v.ThrottleMillis)
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -24211,12 +24211,12 @@ func (v *DescribeDelegationTokenRequest) AppendTo(dst []byte) []byte {
 				dst = appendString(dst, v.PrincipalName, isFlexible, &over)
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -24462,12 +24462,12 @@ func (v *DescribeDelegationTokenResponse) AppendTo(dst []byte) []byte {
 						dst = appendString(dst, v.PrincipalName, isFlexible, &over)
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
@@ -24475,7 +24475,7 @@ func (v *DescribeDelegationTokenResponse) AppendTo(dst []byte) []byte {
 		dst = appendInt32(dst, v.ThrottleMillis)
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -24658,7 +24658,7 @@ func (v *DeleteGroupsRequest) AppendTo(dst []byte) []byte {
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -24819,12 +24819,12 @@ func (v *DeleteGroupsResponse) AppendTo(dst []byte) []byte {
 				dst = appendNullableString(dst, v.ErrorMessage, isFlexible, &over)
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -25012,7 +25012,7 @@ func (v *ElectLeadersRequest) AppendTo(dst []byte) []byte {
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
@@ -25020,7 +25020,7 @@ func (v *ElectLeadersRequest) AppendTo(dst []byte) []byte {
 		dst = appendInt32(dst, v.TimeoutMillis)
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -25258,17 +25258,17 @@ func (v *ElectLeadersResponse) AppendTo(dst []byte) []byte {
 						dst = appendNullableString(dst, v.ErrorMessage, isFlexible, &over)
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -25533,12 +25533,12 @@ func (v *IncrementalAlterConfigsRequest) AppendTo(dst []byte) []byte {
 						dst = appendNullableString(dst, v.Value, isFlexible, &over)
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
@@ -25546,7 +25546,7 @@ func (v *IncrementalAlterConfigsRequest) AppendTo(dst []byte) []byte {
 		dst = appendBool(dst, v.ValidateOnly)
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -25763,12 +25763,12 @@ func (v *IncrementalAlterConfigsResponse) AppendTo(dst []byte) []byte {
 				dst = appendString(dst, v.ResourceName, isFlexible, &over)
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -25993,17 +25993,17 @@ func (v *AlterPartitionAssignmentsRequest) AppendTo(dst []byte) []byte {
 						}
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -26281,17 +26281,17 @@ func (v *AlterPartitionAssignmentsResponse) AppendTo(dst []byte) []byte {
 						dst = appendNullableString(dst, v.ErrorMessage, isFlexible, &over)
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -26508,12 +26508,12 @@ func (v *ListPartitionReassignmentsRequest) AppendTo(dst []byte) []byte {
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -26764,17 +26764,17 @@ func (v *ListPartitionReassignmentsResponse) AppendTo(dst []byte) []byte {
 						}
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -27440,7 +27440,7 @@ func (v *DescribeClientQuotasRequest) AppendTo(dst []byte) []byte {
 				dst = appendNullableString(dst, v.Match, isFlexible, &over)
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
@@ -27448,7 +27448,7 @@ func (v *DescribeClientQuotasRequest) AppendTo(dst []byte) []byte {
 		dst = appendBool(dst, v.Strict)
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -27676,7 +27676,7 @@ func (v *DescribeClientQuotasResponse) AppendTo(dst []byte) []byte {
 						dst = appendNullableString(dst, v.Name, isFlexible, &over)
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
@@ -27692,17 +27692,17 @@ func (v *DescribeClientQuotasResponse) AppendTo(dst []byte) []byte {
 						dst = kbin.AppendFloat64(dst, v.Value)
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -27982,7 +27982,7 @@ func (v *AlterClientQuotasRequest) AppendTo(dst []byte) []byte {
 						dst = appendNullableString(dst, v.Name, isFlexible, &over)
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
@@ -28001,12 +28001,12 @@ func (v *AlterClientQuotasRequest) AppendTo(dst []byte) []byte {
 						dst = appendBool(dst, v.Remove)
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
@@ -28014,7 +28014,7 @@ func (v *AlterClientQuotasRequest) AppendTo(dst []byte) []byte {
 		dst = appendBool(dst, v.ValidateOnly)
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -28264,17 +28264,17 @@ func (v *AlterClientQuotasResponse) AppendTo(dst []byte) []byte {
 						dst = appendNullableString(dst, v.Name, isFlexible, &over)
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -28457,12 +28457,12 @@ func (v *DescribeUserSCRAMCredentialsRequest) AppendTo(dst []byte) []byte {
 				dst = appendString(dst, v.Name, isFlexible, &over)
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -28679,17 +28679,17 @@ func (v *DescribeUserSCRAMCredentialsResponse) AppendTo(dst []byte) []byte {
 						dst = appendInt32(dst, v.Iterations)
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -28926,7 +28926,7 @@ func (v *AlterUserSCRAMCredentialsRequest) AppendTo(dst []byte) []byte {
 				dst = appendInt8(dst, v.Mechanism)
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
@@ -28951,12 +28951,12 @@ func (v *AlterUserSCRAMCredentialsRequest) AppendTo(dst []byte) []byte {
 				dst = appendBytes(dst, v.SaltedPassword, isFlexible, &over)
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -29154,12 +29154,12 @@ func (v *AlterUserSCRAMCredentialsResponse) AppendTo(dst []byte) []byte {
 				dst = appendNullableString(dst, v.ErrorMessage, isFlexible, &over)
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -29396,17 +29396,17 @@ func (v *VoteRequest) AppendTo(dst []byte) []byte {
 						dst = appendBool(dst, v.PreVote)
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -29671,12 +29671,12 @@ func (v *VoteResponse) AppendTo(dst []byte) []byte {
 						dst = appendBool(dst, v.VoteGranted)
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
@@ -29708,7 +29708,7 @@ func (v *VoteResponse) AppendTo(dst []byte) []byte {
 							dst = appendUint16(dst, v.Port)
 						}
 						if isFlexible {
-							dst = v.UnknownTags.appendWithCount(dst)
+							dst = v.UnknownTags.appendWithCount(dst, &over)
 						}
 					}
 					if !sized {
@@ -29719,7 +29719,7 @@ func (v *VoteResponse) AppendTo(dst []byte) []byte {
 				}
 			}
 		}
-		dst = v.UnknownTags.AppendEach(dst)
+		dst = v.UnknownTags.appendEach(dst, &over)
 	}
 	if over {
 		return nil
@@ -30038,12 +30038,12 @@ func (v *BeginQuorumEpochRequest) AppendTo(dst []byte) []byte {
 						dst = appendInt32(dst, v.LeaderEpoch)
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
@@ -30062,12 +30062,12 @@ func (v *BeginQuorumEpochRequest) AppendTo(dst []byte) []byte {
 				dst = appendUint16(dst, v.Port)
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -30352,12 +30352,12 @@ func (v *BeginQuorumEpochResponse) AppendTo(dst []byte) []byte {
 						dst = appendInt32(dst, v.LeaderEpoch)
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
@@ -30389,7 +30389,7 @@ func (v *BeginQuorumEpochResponse) AppendTo(dst []byte) []byte {
 							dst = appendUint16(dst, v.Port)
 						}
 						if isFlexible {
-							dst = v.UnknownTags.appendWithCount(dst)
+							dst = v.UnknownTags.appendWithCount(dst, &over)
 						}
 					}
 					if !sized {
@@ -30400,7 +30400,7 @@ func (v *BeginQuorumEpochResponse) AppendTo(dst []byte) []byte {
 				}
 			}
 		}
-		dst = v.UnknownTags.AppendEach(dst)
+		dst = v.UnknownTags.appendEach(dst, &over)
 	}
 	if over {
 		return nil
@@ -30749,17 +30749,17 @@ func (v *EndQuorumEpochRequest) AppendTo(dst []byte) []byte {
 								dst = appendUuid(dst, v.CandidateDirectoryID)
 							}
 							if isFlexible {
-								dst = v.UnknownTags.appendWithCount(dst)
+								dst = v.UnknownTags.appendWithCount(dst, &over)
 							}
 						}
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
@@ -30778,12 +30778,12 @@ func (v *EndQuorumEpochRequest) AppendTo(dst []byte) []byte {
 				dst = appendUint16(dst, v.Port)
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -31108,12 +31108,12 @@ func (v *EndQuorumEpochResponse) AppendTo(dst []byte) []byte {
 						dst = appendInt32(dst, v.LeaderEpoch)
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
@@ -31145,7 +31145,7 @@ func (v *EndQuorumEpochResponse) AppendTo(dst []byte) []byte {
 							dst = appendUint16(dst, v.Port)
 						}
 						if isFlexible {
-							dst = v.UnknownTags.appendWithCount(dst)
+							dst = v.UnknownTags.appendWithCount(dst, &over)
 						}
 					}
 					if !sized {
@@ -31156,7 +31156,7 @@ func (v *EndQuorumEpochResponse) AppendTo(dst []byte) []byte {
 				}
 			}
 		}
-		dst = v.UnknownTags.AppendEach(dst)
+		dst = v.UnknownTags.appendEach(dst, &over)
 	}
 	if over {
 		return nil
@@ -31448,17 +31448,17 @@ func (v *DescribeQuorumRequest) AppendTo(dst []byte) []byte {
 						dst = appendInt32(dst, v.Partition)
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -31751,7 +31751,7 @@ func (v *DescribeQuorumResponse) AppendTo(dst []byte) []byte {
 								dst = appendInt64(dst, v.LastCaughtUpTimestamp)
 							}
 							if isFlexible {
-								dst = v.UnknownTags.appendWithCount(dst)
+								dst = v.UnknownTags.appendWithCount(dst, &over)
 							}
 						}
 					}
@@ -31776,17 +31776,17 @@ func (v *DescribeQuorumResponse) AppendTo(dst []byte) []byte {
 								dst = appendInt64(dst, v.LastCaughtUpTimestamp)
 							}
 							if isFlexible {
-								dst = v.UnknownTags.appendWithCount(dst)
+								dst = v.UnknownTags.appendWithCount(dst, &over)
 							}
 						}
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
@@ -31813,17 +31813,17 @@ func (v *DescribeQuorumResponse) AppendTo(dst []byte) []byte {
 						dst = appendUint16(dst, v.Port)
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -32260,7 +32260,7 @@ func (v *AlterPartitionRequest) AppendTo(dst []byte) []byte {
 								dst = appendInt64(dst, v.BrokerEpoch)
 							}
 							if isFlexible {
-								dst = v.UnknownTags.appendWithCount(dst)
+								dst = v.UnknownTags.appendWithCount(dst, &over)
 							}
 						}
 					}
@@ -32271,17 +32271,17 @@ func (v *AlterPartitionRequest) AppendTo(dst []byte) []byte {
 						dst = appendInt32(dst, v.PartitionEpoch)
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -32590,17 +32590,17 @@ func (v *AlterPartitionResponse) AppendTo(dst []byte) []byte {
 						dst = appendInt32(dst, v.PartitionEpoch)
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -32858,7 +32858,7 @@ func (v *UpdateFeaturesRequest) AppendTo(dst []byte) []byte {
 				dst = appendInt8(dst, v.UpgradeType)
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
@@ -32866,7 +32866,7 @@ func (v *UpdateFeaturesRequest) AppendTo(dst []byte) []byte {
 		dst = appendBool(dst, v.ValidateOnly)
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -33045,12 +33045,12 @@ func (v *UpdateFeaturesResponse) AppendTo(dst []byte) []byte {
 				dst = appendNullableString(dst, v.ErrorMessage, isFlexible, &over)
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -33195,7 +33195,7 @@ func (v *EnvelopeRequest) AppendTo(dst []byte) []byte {
 		dst = appendBytes(dst, v.ClientHostAddress, isFlexible, &over)
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -33290,7 +33290,7 @@ func (v *EnvelopeResponse) AppendTo(dst []byte) []byte {
 		dst = appendInt16(dst, v.ErrorCode)
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -33514,7 +33514,7 @@ func (v *FetchSnapshotRequest) AppendTo(dst []byte) []byte {
 							dst = appendInt32(dst, v.Epoch)
 						}
 						if isFlexible {
-							dst = v.UnknownTags.appendWithCount(dst)
+							dst = v.UnknownTags.appendWithCount(dst, &over)
 						}
 					}
 					{
@@ -33537,12 +33537,12 @@ func (v *FetchSnapshotRequest) AppendTo(dst []byte) []byte {
 								}
 							}
 						}
-						dst = v.UnknownTags.AppendEach(dst)
+						dst = v.UnknownTags.appendEach(dst, &over)
 					}
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
@@ -33570,7 +33570,7 @@ func (v *FetchSnapshotRequest) AppendTo(dst []byte) []byte {
 				}
 			}
 		}
-		dst = v.UnknownTags.AppendEach(dst)
+		dst = v.UnknownTags.appendEach(dst, &over)
 	}
 	if over {
 		return nil
@@ -33934,7 +33934,7 @@ func (v *FetchSnapshotResponse) AppendTo(dst []byte) []byte {
 							dst = appendInt32(dst, v.Epoch)
 						}
 						if isFlexible {
-							dst = v.UnknownTags.appendWithCount(dst)
+							dst = v.UnknownTags.appendWithCount(dst, &over)
 						}
 					}
 					{
@@ -33968,7 +33968,7 @@ func (v *FetchSnapshotResponse) AppendTo(dst []byte) []byte {
 										dst = appendInt32(dst, v.LeaderEpoch)
 									}
 									if isFlexible {
-										dst = v.UnknownTags.appendWithCount(dst)
+										dst = v.UnknownTags.appendWithCount(dst, &over)
 									}
 									if !sized {
 										dst = appendTagSize(dst, lenAt, &over)
@@ -33978,12 +33978,12 @@ func (v *FetchSnapshotResponse) AppendTo(dst []byte) []byte {
 								}
 							}
 						}
-						dst = v.UnknownTags.AppendEach(dst)
+						dst = v.UnknownTags.appendEach(dst, &over)
 					}
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
@@ -34015,7 +34015,7 @@ func (v *FetchSnapshotResponse) AppendTo(dst []byte) []byte {
 							dst = appendUint16(dst, v.Port)
 						}
 						if isFlexible {
-							dst = v.UnknownTags.appendWithCount(dst)
+							dst = v.UnknownTags.appendWithCount(dst, &over)
 						}
 					}
 					if !sized {
@@ -34026,7 +34026,7 @@ func (v *FetchSnapshotResponse) AppendTo(dst []byte) []byte {
 				}
 			}
 		}
-		dst = v.UnknownTags.AppendEach(dst)
+		dst = v.UnknownTags.appendEach(dst, &over)
 	}
 	if over {
 		return nil
@@ -34279,7 +34279,7 @@ func (v *DescribeClusterRequest) AppendTo(dst []byte) []byte {
 		dst = appendBool(dst, v.IncludeFencedBrokers)
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -34468,7 +34468,7 @@ func (v *DescribeClusterResponse) AppendTo(dst []byte) []byte {
 				dst = appendBool(dst, v.IsFenced)
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
@@ -34476,7 +34476,7 @@ func (v *DescribeClusterResponse) AppendTo(dst []byte) []byte {
 		dst = appendInt32(dst, v.ClusterAuthorizedOperations)
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -34668,12 +34668,12 @@ func (v *DescribeProducersRequest) AppendTo(dst []byte) []byte {
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -34953,22 +34953,22 @@ func (v *DescribeProducersResponse) AppendTo(dst []byte) []byte {
 								dst = appendInt64(dst, v.CurrentTxnStartOffset)
 							}
 							if isFlexible {
-								dst = v.UnknownTags.appendWithCount(dst)
+								dst = v.UnknownTags.appendWithCount(dst, &over)
 							}
 						}
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -35268,7 +35268,7 @@ func (v *BrokerRegistrationRequest) AppendTo(dst []byte) []byte {
 				dst = appendInt16(dst, v.SecurityProtocol)
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
@@ -35287,7 +35287,7 @@ func (v *BrokerRegistrationRequest) AppendTo(dst []byte) []byte {
 				dst = appendInt16(dst, v.MaxSupportedVersion)
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
@@ -35308,7 +35308,7 @@ func (v *BrokerRegistrationRequest) AppendTo(dst []byte) []byte {
 		dst = appendInt64(dst, v.PreviousBrokerEpoch)
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -35512,7 +35512,7 @@ func (v *BrokerRegistrationResponse) AppendTo(dst []byte) []byte {
 		dst = appendInt64(dst, v.BrokerEpoch)
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -35692,7 +35692,7 @@ func (v *BrokerHeartbeatRequest) AppendTo(dst []byte) []byte {
 				}
 			}
 		}
-		dst = v.UnknownTags.AppendEach(dst)
+		dst = v.UnknownTags.appendEach(dst, &over)
 	}
 	if over {
 		return nil
@@ -35868,7 +35868,7 @@ func (v *BrokerHeartbeatResponse) AppendTo(dst []byte) []byte {
 		dst = appendBool(dst, v.ShouldShutdown)
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -35975,7 +35975,7 @@ func (v *UnregisterBrokerRequest) AppendTo(dst []byte) []byte {
 		dst = appendInt32(dst, v.BrokerID)
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -36074,7 +36074,7 @@ func (v *UnregisterBrokerResponse) AppendTo(dst []byte) []byte {
 		dst = appendNullableString(dst, v.ErrorMessage, isFlexible, &over)
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -36178,7 +36178,7 @@ func (v *DescribeTransactionsRequest) AppendTo(dst []byte) []byte {
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -36405,17 +36405,17 @@ func (v *DescribeTransactionsResponse) AppendTo(dst []byte) []byte {
 						}
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -36635,7 +36635,7 @@ func (v *ListTransactionsRequest) AppendTo(dst []byte) []byte {
 		dst = appendNullableString(dst, v.TransactionalIDPattern, isFlexible, &over)
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -36833,12 +36833,12 @@ func (v *ListTransactionsResponse) AppendTo(dst []byte) []byte {
 				dst = appendString(dst, v.TransactionState, isFlexible, &over)
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -36995,7 +36995,7 @@ func (v *AllocateProducerIDsRequest) AppendTo(dst []byte) []byte {
 		dst = appendInt64(dst, v.BrokerEpoch)
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -37106,7 +37106,7 @@ func (v *AllocateProducerIDsResponse) AppendTo(dst []byte) []byte {
 		dst = appendInt32(dst, v.ProducerIDLen)
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -37309,12 +37309,12 @@ func (v *ConsumerGroupHeartbeatRequest) AppendTo(dst []byte) []byte {
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -37604,17 +37604,17 @@ func (v *ConsumerGroupHeartbeatResponse) AppendTo(dst []byte) []byte {
 						}
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -37814,7 +37814,7 @@ func (v *ConsumerGroupDescribeRequest) AppendTo(dst []byte) []byte {
 		dst = appendBool(dst, v.IncludeAuthorizedOperations)
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -38121,12 +38121,12 @@ func (v *ConsumerGroupDescribeResponse) AppendTo(dst []byte) []byte {
 									}
 								}
 								if isFlexible {
-									dst = v.UnknownTags.appendWithCount(dst)
+									dst = v.UnknownTags.appendWithCount(dst, &over)
 								}
 							}
 						}
 						if isFlexible {
-							dst = v.UnknownTags.appendWithCount(dst)
+							dst = v.UnknownTags.appendWithCount(dst, &over)
 						}
 					}
 					{
@@ -38150,19 +38150,19 @@ func (v *ConsumerGroupDescribeResponse) AppendTo(dst []byte) []byte {
 									}
 								}
 								if isFlexible {
-									dst = v.UnknownTags.appendWithCount(dst)
+									dst = v.UnknownTags.appendWithCount(dst, &over)
 								}
 							}
 						}
 						if isFlexible {
-							dst = v.UnknownTags.appendWithCount(dst)
+							dst = v.UnknownTags.appendWithCount(dst, &over)
 						}
 					}
 					if version >= 1 {
 						dst = appendInt8(dst, v.MemberType)
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
@@ -38170,12 +38170,12 @@ func (v *ConsumerGroupDescribeResponse) AppendTo(dst []byte) []byte {
 				dst = appendInt32(dst, v.AuthorizedOperations)
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -38578,7 +38578,7 @@ func (v *ControllerRegistrationRequest) AppendTo(dst []byte) []byte {
 				dst = appendInt16(dst, v.SecurityProtocol)
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
@@ -38597,12 +38597,12 @@ func (v *ControllerRegistrationRequest) AppendTo(dst []byte) []byte {
 				dst = appendInt16(dst, v.MaxSupportedVersion)
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -38773,7 +38773,7 @@ func (v *ControllerRegistrationResponse) AppendTo(dst []byte) []byte {
 		dst = appendNullableString(dst, v.ErrorMessage, isFlexible, &over)
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -38875,7 +38875,7 @@ func (v *GetTelemetrySubscriptionsRequest) AppendTo(dst []byte) []byte {
 		dst = appendUuid(dst, v.ClientInstanceID)
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -39019,7 +39019,7 @@ func (v *GetTelemetrySubscriptionsResponse) AppendTo(dst []byte) []byte {
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -39190,7 +39190,7 @@ func (v *PushTelemetryRequest) AppendTo(dst []byte) []byte {
 		dst = appendBytes(dst, v.Metrics, isFlexible, &over)
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -39291,7 +39291,7 @@ func (v *PushTelemetryResponse) AppendTo(dst []byte) []byte {
 		dst = appendInt16(dst, v.ErrorCode)
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -39493,22 +39493,22 @@ func (v *AssignReplicasToDirsRequest) AppendTo(dst []byte) []byte {
 								dst = appendInt32(dst, v.Partition)
 							}
 							if isFlexible {
-								dst = v.UnknownTags.appendWithCount(dst)
+								dst = v.UnknownTags.appendWithCount(dst, &over)
 							}
 						}
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -39780,22 +39780,22 @@ func (v *AssignReplicasToDirsResponse) AppendTo(dst []byte) []byte {
 								dst = appendInt16(dst, v.ErrorCode)
 							}
 							if isFlexible {
-								dst = v.UnknownTags.appendWithCount(dst)
+								dst = v.UnknownTags.appendWithCount(dst, &over)
 							}
 						}
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -39980,7 +39980,7 @@ func (v *ListConfigResourcesRequest) AppendTo(dst []byte) []byte {
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -40129,12 +40129,12 @@ func (v *ListConfigResourcesResponse) AppendTo(dst []byte) []byte {
 				dst = appendInt8(dst, v.Type)
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -40321,7 +40321,7 @@ func (v *DescribeTopicPartitionsRequest) AppendTo(dst []byte) []byte {
 				dst = appendString(dst, v.Topic, isFlexible, &over)
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
@@ -40341,12 +40341,12 @@ func (v *DescribeTopicPartitionsRequest) AppendTo(dst []byte) []byte {
 				dst = appendInt32(dst, v.Partition)
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -40667,7 +40667,7 @@ func (v *DescribeTopicPartitionsResponse) AppendTo(dst []byte) []byte {
 						}
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
@@ -40675,7 +40675,7 @@ func (v *DescribeTopicPartitionsResponse) AppendTo(dst []byte) []byte {
 				dst = appendInt32(dst, v.AuthorizedOperations)
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
@@ -40692,12 +40692,12 @@ func (v *DescribeTopicPartitionsResponse) AppendTo(dst []byte) []byte {
 				dst = appendInt32(dst, v.Partition)
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -41013,7 +41013,7 @@ func (v *ShareGroupHeartbeatRequest) AppendTo(dst []byte) []byte {
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -41245,17 +41245,17 @@ func (v *ShareGroupHeartbeatResponse) AppendTo(dst []byte) []byte {
 						}
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -41438,7 +41438,7 @@ func (v *ShareGroupDescribeRequest) AppendTo(dst []byte) []byte {
 		dst = appendBool(dst, v.IncludeAuthorizedOperations)
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -41771,16 +41771,16 @@ func (v *ShareGroupDescribeResponse) AppendTo(dst []byte) []byte {
 									}
 								}
 								if isFlexible {
-									dst = v.UnknownTags.appendWithCount(dst)
+									dst = v.UnknownTags.appendWithCount(dst, &over)
 								}
 							}
 						}
 						if isFlexible {
-							dst = v.UnknownTags.appendWithCount(dst)
+							dst = v.UnknownTags.appendWithCount(dst, &over)
 						}
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
@@ -41788,12 +41788,12 @@ func (v *ShareGroupDescribeResponse) AppendTo(dst []byte) []byte {
 				dst = appendInt32(dst, v.AuthorizedOperations)
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -42264,17 +42264,17 @@ func (v *ShareFetchRequest) AppendTo(dst []byte) []byte {
 								}
 							}
 							if isFlexible {
-								dst = v.UnknownTags.appendWithCount(dst)
+								dst = v.UnknownTags.appendWithCount(dst, &over)
 							}
 						}
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
@@ -42294,12 +42294,12 @@ func (v *ShareFetchRequest) AppendTo(dst []byte) []byte {
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -42791,7 +42791,7 @@ func (v *ShareFetchResponse) AppendTo(dst []byte) []byte {
 							dst = appendInt32(dst, v.LeaderEpoch)
 						}
 						if isFlexible {
-							dst = v.UnknownTags.appendWithCount(dst)
+							dst = v.UnknownTags.appendWithCount(dst, &over)
 						}
 					}
 					{
@@ -42812,17 +42812,17 @@ func (v *ShareFetchResponse) AppendTo(dst []byte) []byte {
 								dst = appendInt16(dst, v.DeliveryCount)
 							}
 							if isFlexible {
-								dst = v.UnknownTags.appendWithCount(dst)
+								dst = v.UnknownTags.appendWithCount(dst, &over)
 							}
 						}
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
@@ -42844,12 +42844,12 @@ func (v *ShareFetchResponse) AppendTo(dst []byte) []byte {
 				dst = appendNullableString(dst, v.Rack, isFlexible, &over)
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -43241,22 +43241,22 @@ func (v *ShareAcknowledgeRequest) AppendTo(dst []byte) []byte {
 								}
 							}
 							if isFlexible {
-								dst = v.UnknownTags.appendWithCount(dst)
+								dst = v.UnknownTags.appendWithCount(dst, &over)
 							}
 						}
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -43635,16 +43635,16 @@ func (v *ShareAcknowledgeResponse) AppendTo(dst []byte) []byte {
 							dst = appendInt32(dst, v.LeaderEpoch)
 						}
 						if isFlexible {
-							dst = v.UnknownTags.appendWithCount(dst)
+							dst = v.UnknownTags.appendWithCount(dst, &over)
 						}
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
@@ -43666,12 +43666,12 @@ func (v *ShareAcknowledgeResponse) AppendTo(dst []byte) []byte {
 				dst = appendNullableString(dst, v.Rack, isFlexible, &over)
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -43957,7 +43957,7 @@ func (v *AddRaftVoterRequest) AppendTo(dst []byte) []byte {
 				dst = appendUint16(dst, v.Port)
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
@@ -43965,7 +43965,7 @@ func (v *AddRaftVoterRequest) AppendTo(dst []byte) []byte {
 		dst = appendBool(dst, v.AckWhenCommitted)
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -44103,7 +44103,7 @@ func (v *AddRaftVoterResponse) AppendTo(dst []byte) []byte {
 		dst = appendNullableString(dst, v.ErrorMessage, isFlexible, &over)
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -44215,7 +44215,7 @@ func (v *RemoveRaftVoterRequest) AppendTo(dst []byte) []byte {
 		dst = appendUuid(dst, v.VoterDirectoryID)
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -44317,7 +44317,7 @@ func (v *RemoveRaftVoterResponse) AppendTo(dst []byte) []byte {
 		dst = appendNullableString(dst, v.ErrorMessage, isFlexible, &over)
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -44506,7 +44506,7 @@ func (v *UpdateRaftVoterRequest) AppendTo(dst []byte) []byte {
 				dst = appendUint16(dst, v.Port)
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
@@ -44519,11 +44519,11 @@ func (v *UpdateRaftVoterRequest) AppendTo(dst []byte) []byte {
 			dst = appendInt16(dst, v.MaxSupportedVersion)
 		}
 		if isFlexible {
-			dst = v.UnknownTags.appendWithCount(dst)
+			dst = v.UnknownTags.appendWithCount(dst, &over)
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -44739,7 +44739,7 @@ func (v *UpdateRaftVoterResponse) AppendTo(dst []byte) []byte {
 						dst = appendInt32(dst, v.Port)
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 					if !sized {
 						dst = appendTagSize(dst, lenAt, &over)
@@ -44749,7 +44749,7 @@ func (v *UpdateRaftVoterResponse) AppendTo(dst []byte) []byte {
 				}
 			}
 		}
-		dst = v.UnknownTags.AppendEach(dst)
+		dst = v.UnknownTags.appendEach(dst, &over)
 	}
 	if over {
 		return nil
@@ -44957,17 +44957,17 @@ func (v *InitializeShareGroupStateRequest) AppendTo(dst []byte) []byte {
 						dst = appendInt64(dst, v.StartOffset)
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -45184,17 +45184,17 @@ func (v *InitializeShareGroupStateResponse) AppendTo(dst []byte) []byte {
 						dst = appendNullableString(dst, v.ErrorMessage, isFlexible, &over)
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -45413,17 +45413,17 @@ func (v *ReadShareGroupStateRequest) AppendTo(dst []byte) []byte {
 						dst = appendInt32(dst, v.LeaderEpoch)
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -45703,22 +45703,22 @@ func (v *ReadShareGroupStateResponse) AppendTo(dst []byte) []byte {
 								dst = appendInt16(dst, v.DeliveryCount)
 							}
 							if isFlexible {
-								dst = v.UnknownTags.appendWithCount(dst)
+								dst = v.UnknownTags.appendWithCount(dst, &over)
 							}
 						}
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -46053,22 +46053,22 @@ func (v *WriteShareGroupStateRequest) AppendTo(dst []byte) []byte {
 								dst = appendInt16(dst, v.DeliveryCount)
 							}
 							if isFlexible {
-								dst = v.UnknownTags.appendWithCount(dst)
+								dst = v.UnknownTags.appendWithCount(dst, &over)
 							}
 						}
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -46329,17 +46329,17 @@ func (v *WriteShareGroupStateResponse) AppendTo(dst []byte) []byte {
 						dst = appendNullableString(dst, v.ErrorMessage, isFlexible, &over)
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -46552,17 +46552,17 @@ func (v *DeleteShareGroupStateRequest) AppendTo(dst []byte) []byte {
 						dst = appendInt32(dst, v.Partition)
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -46775,17 +46775,17 @@ func (v *DeleteShareGroupStateResponse) AppendTo(dst []byte) []byte {
 						dst = appendNullableString(dst, v.ErrorMessage, isFlexible, &over)
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -47006,17 +47006,17 @@ func (v *ReadShareGroupStateSummaryRequest) AppendTo(dst []byte) []byte {
 						dst = appendInt32(dst, v.LeaderEpoch)
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -47260,17 +47260,17 @@ func (v *ReadShareGroupStateSummaryResponse) AppendTo(dst []byte) []byte {
 						dst = appendInt32(dst, v.DeliveryCompleteCount)
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -47830,12 +47830,12 @@ func (v *StreamsGroupHeartbeatRequest) AppendTo(dst []byte) []byte {
 										dst = appendString(dst, v.Value, isFlexible, &over)
 									}
 									if isFlexible {
-										dst = v.UnknownTags.appendWithCount(dst)
+										dst = v.UnknownTags.appendWithCount(dst, &over)
 									}
 								}
 							}
 							if isFlexible {
-								dst = v.UnknownTags.appendWithCount(dst)
+								dst = v.UnknownTags.appendWithCount(dst, &over)
 							}
 						}
 					}
@@ -47872,12 +47872,12 @@ func (v *StreamsGroupHeartbeatRequest) AppendTo(dst []byte) []byte {
 										dst = appendString(dst, v.Value, isFlexible, &over)
 									}
 									if isFlexible {
-										dst = v.UnknownTags.appendWithCount(dst)
+										dst = v.UnknownTags.appendWithCount(dst, &over)
 									}
 								}
 							}
 							if isFlexible {
-								dst = v.UnknownTags.appendWithCount(dst)
+								dst = v.UnknownTags.appendWithCount(dst, &over)
 							}
 						}
 					}
@@ -47908,17 +47908,17 @@ func (v *StreamsGroupHeartbeatRequest) AppendTo(dst []byte) []byte {
 								}
 							}
 							if isFlexible {
-								dst = v.UnknownTags.appendWithCount(dst)
+								dst = v.UnknownTags.appendWithCount(dst, &over)
 							}
 						}
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
@@ -47938,7 +47938,7 @@ func (v *StreamsGroupHeartbeatRequest) AppendTo(dst []byte) []byte {
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
@@ -47958,7 +47958,7 @@ func (v *StreamsGroupHeartbeatRequest) AppendTo(dst []byte) []byte {
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
@@ -47978,7 +47978,7 @@ func (v *StreamsGroupHeartbeatRequest) AppendTo(dst []byte) []byte {
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
@@ -47998,7 +47998,7 @@ func (v *StreamsGroupHeartbeatRequest) AppendTo(dst []byte) []byte {
 				dst = appendUint16(dst, v.Port)
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
@@ -48014,7 +48014,7 @@ func (v *StreamsGroupHeartbeatRequest) AppendTo(dst []byte) []byte {
 				dst = appendString(dst, v.Value, isFlexible, &over)
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
@@ -48033,7 +48033,7 @@ func (v *StreamsGroupHeartbeatRequest) AppendTo(dst []byte) []byte {
 				dst = appendInt64(dst, v.Offset)
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
@@ -48052,7 +48052,7 @@ func (v *StreamsGroupHeartbeatRequest) AppendTo(dst []byte) []byte {
 				dst = appendInt64(dst, v.Offset)
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
@@ -48060,7 +48060,7 @@ func (v *StreamsGroupHeartbeatRequest) AppendTo(dst []byte) []byte {
 		dst = appendBool(dst, v.ShutdownApplication)
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -48937,7 +48937,7 @@ func (v *StreamsGroupHeartbeatResponse) AppendTo(dst []byte) []byte {
 				dst = appendString(dst, v.StatusDetail, isFlexible, &over)
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
@@ -48957,7 +48957,7 @@ func (v *StreamsGroupHeartbeatResponse) AppendTo(dst []byte) []byte {
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
@@ -48977,7 +48977,7 @@ func (v *StreamsGroupHeartbeatResponse) AppendTo(dst []byte) []byte {
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
@@ -48997,7 +48997,7 @@ func (v *StreamsGroupHeartbeatResponse) AppendTo(dst []byte) []byte {
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
@@ -49021,7 +49021,7 @@ func (v *StreamsGroupHeartbeatResponse) AppendTo(dst []byte) []byte {
 					dst = appendUint16(dst, v.Port)
 				}
 				if isFlexible {
-					dst = v.UnknownTags.appendWithCount(dst)
+					dst = v.UnknownTags.appendWithCount(dst, &over)
 				}
 			}
 			{
@@ -49040,7 +49040,7 @@ func (v *StreamsGroupHeartbeatResponse) AppendTo(dst []byte) []byte {
 						}
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
@@ -49060,17 +49060,17 @@ func (v *StreamsGroupHeartbeatResponse) AppendTo(dst []byte) []byte {
 						}
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -49602,7 +49602,7 @@ func (v *StreamsGroupDescribeRequest) AppendTo(dst []byte) []byte {
 		dst = appendBool(dst, v.IncludeTopologyDescription)
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -50079,12 +50079,12 @@ func (v *StreamsGroupDescribeResponse) AppendTo(dst []byte) []byte {
 												dst = appendString(dst, v.Value, isFlexible, &over)
 											}
 											if isFlexible {
-												dst = v.UnknownTags.appendWithCount(dst)
+												dst = v.UnknownTags.appendWithCount(dst, &over)
 											}
 										}
 									}
 									if isFlexible {
-										dst = v.UnknownTags.appendWithCount(dst)
+										dst = v.UnknownTags.appendWithCount(dst, &over)
 									}
 								}
 							}
@@ -50114,22 +50114,22 @@ func (v *StreamsGroupDescribeResponse) AppendTo(dst []byte) []byte {
 												dst = appendString(dst, v.Value, isFlexible, &over)
 											}
 											if isFlexible {
-												dst = v.UnknownTags.appendWithCount(dst)
+												dst = v.UnknownTags.appendWithCount(dst, &over)
 											}
 										}
 									}
 									if isFlexible {
-										dst = v.UnknownTags.appendWithCount(dst)
+										dst = v.UnknownTags.appendWithCount(dst, &over)
 									}
 								}
 							}
 							if isFlexible {
-								dst = v.UnknownTags.appendWithCount(dst)
+								dst = v.UnknownTags.appendWithCount(dst, &over)
 							}
 						}
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
@@ -50175,7 +50175,7 @@ func (v *StreamsGroupDescribeResponse) AppendTo(dst []byte) []byte {
 								dst = appendUint16(dst, v.Port)
 							}
 							if isFlexible {
-								dst = v.UnknownTags.appendWithCount(dst)
+								dst = v.UnknownTags.appendWithCount(dst, &over)
 							}
 						}
 					}
@@ -50191,7 +50191,7 @@ func (v *StreamsGroupDescribeResponse) AppendTo(dst []byte) []byte {
 								dst = appendString(dst, v.Value, isFlexible, &over)
 							}
 							if isFlexible {
-								dst = v.UnknownTags.appendWithCount(dst)
+								dst = v.UnknownTags.appendWithCount(dst, &over)
 							}
 						}
 					}
@@ -50210,7 +50210,7 @@ func (v *StreamsGroupDescribeResponse) AppendTo(dst []byte) []byte {
 								dst = appendInt64(dst, v.Offset)
 							}
 							if isFlexible {
-								dst = v.UnknownTags.appendWithCount(dst)
+								dst = v.UnknownTags.appendWithCount(dst, &over)
 							}
 						}
 					}
@@ -50229,7 +50229,7 @@ func (v *StreamsGroupDescribeResponse) AppendTo(dst []byte) []byte {
 								dst = appendInt64(dst, v.Offset)
 							}
 							if isFlexible {
-								dst = v.UnknownTags.appendWithCount(dst)
+								dst = v.UnknownTags.appendWithCount(dst, &over)
 							}
 						}
 					}
@@ -50251,7 +50251,7 @@ func (v *StreamsGroupDescribeResponse) AppendTo(dst []byte) []byte {
 									}
 								}
 								if isFlexible {
-									dst = v.UnknownTags.appendWithCount(dst)
+									dst = v.UnknownTags.appendWithCount(dst, &over)
 								}
 							}
 						}
@@ -50271,7 +50271,7 @@ func (v *StreamsGroupDescribeResponse) AppendTo(dst []byte) []byte {
 									}
 								}
 								if isFlexible {
-									dst = v.UnknownTags.appendWithCount(dst)
+									dst = v.UnknownTags.appendWithCount(dst, &over)
 								}
 							}
 						}
@@ -50291,12 +50291,12 @@ func (v *StreamsGroupDescribeResponse) AppendTo(dst []byte) []byte {
 									}
 								}
 								if isFlexible {
-									dst = v.UnknownTags.appendWithCount(dst)
+									dst = v.UnknownTags.appendWithCount(dst, &over)
 								}
 							}
 						}
 						if isFlexible {
-							dst = v.UnknownTags.appendWithCount(dst)
+							dst = v.UnknownTags.appendWithCount(dst, &over)
 						}
 					}
 					{
@@ -50317,7 +50317,7 @@ func (v *StreamsGroupDescribeResponse) AppendTo(dst []byte) []byte {
 									}
 								}
 								if isFlexible {
-									dst = v.UnknownTags.appendWithCount(dst)
+									dst = v.UnknownTags.appendWithCount(dst, &over)
 								}
 							}
 						}
@@ -50337,7 +50337,7 @@ func (v *StreamsGroupDescribeResponse) AppendTo(dst []byte) []byte {
 									}
 								}
 								if isFlexible {
-									dst = v.UnknownTags.appendWithCount(dst)
+									dst = v.UnknownTags.appendWithCount(dst, &over)
 								}
 							}
 						}
@@ -50357,19 +50357,19 @@ func (v *StreamsGroupDescribeResponse) AppendTo(dst []byte) []byte {
 									}
 								}
 								if isFlexible {
-									dst = v.UnknownTags.appendWithCount(dst)
+									dst = v.UnknownTags.appendWithCount(dst, &over)
 								}
 							}
 						}
 						if isFlexible {
-							dst = v.UnknownTags.appendWithCount(dst)
+							dst = v.UnknownTags.appendWithCount(dst, &over)
 						}
 					}
 					{
 						dst = appendBool(dst, v.IsClassic)
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
@@ -50426,12 +50426,12 @@ func (v *StreamsGroupDescribeResponse) AppendTo(dst []byte) []byte {
 										}
 									}
 									if isFlexible {
-										dst = v.UnknownTags.appendWithCount(dst)
+										dst = v.UnknownTags.appendWithCount(dst, &over)
 									}
 								}
 							}
 							if isFlexible {
-								dst = v.UnknownTags.appendWithCount(dst)
+								dst = v.UnknownTags.appendWithCount(dst, &over)
 							}
 						}
 					}
@@ -50473,7 +50473,7 @@ func (v *StreamsGroupDescribeResponse) AppendTo(dst []byte) []byte {
 									}
 								}
 								if isFlexible {
-									dst = v.UnknownTags.appendWithCount(dst)
+									dst = v.UnknownTags.appendWithCount(dst, &over)
 								}
 							}
 							{
@@ -50509,16 +50509,16 @@ func (v *StreamsGroupDescribeResponse) AppendTo(dst []byte) []byte {
 									}
 								}
 								if isFlexible {
-									dst = v.UnknownTags.appendWithCount(dst)
+									dst = v.UnknownTags.appendWithCount(dst, &over)
 								}
 							}
 							if isFlexible {
-								dst = v.UnknownTags.appendWithCount(dst)
+								dst = v.UnknownTags.appendWithCount(dst, &over)
 							}
 						}
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
@@ -50529,12 +50529,12 @@ func (v *StreamsGroupDescribeResponse) AppendTo(dst []byte) []byte {
 				dst = appendNullableString(dst, v.AssignorName, isFlexible, &over)
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -51677,17 +51677,17 @@ func (v *DescribeShareGroupOffsetsRequest) AppendTo(dst []byte) []byte {
 						}
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -52000,12 +52000,12 @@ func (v *DescribeShareGroupOffsetsResponse) AppendTo(dst []byte) []byte {
 								dst = appendNullableString(dst, v.ErrorMessage, isFlexible, &over)
 							}
 							if isFlexible {
-								dst = v.UnknownTags.appendWithCount(dst)
+								dst = v.UnknownTags.appendWithCount(dst, &over)
 							}
 						}
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
@@ -52016,12 +52016,12 @@ func (v *DescribeShareGroupOffsetsResponse) AppendTo(dst []byte) []byte {
 				dst = appendNullableString(dst, v.ErrorMessage, isFlexible, &over)
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -52287,17 +52287,17 @@ func (v *AlterShareGroupOffsetsRequest) AppendTo(dst []byte) []byte {
 						dst = appendInt64(dst, v.StartOffset)
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -52548,17 +52548,17 @@ func (v *AlterShareGroupOffsetsResponse) AppendTo(dst []byte) []byte {
 						dst = appendNullableString(dst, v.ErrorMessage, isFlexible, &over)
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -52751,12 +52751,12 @@ func (v *DeleteShareGroupOffsetsRequest) AppendTo(dst []byte) []byte {
 				dst = appendString(dst, v.Topic, isFlexible, &over)
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -52948,12 +52948,12 @@ func (v *DeleteShareGroupOffsetsResponse) AppendTo(dst []byte) []byte {
 				dst = appendNullableString(dst, v.ErrorMessage, isFlexible, &over)
 			}
 			if isFlexible {
-				dst = v.UnknownTags.appendWithCount(dst)
+				dst = v.UnknownTags.appendWithCount(dst, &over)
 			}
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -53176,12 +53176,12 @@ func (v *StreamsGroupTopologyDescriptionUpdateRequest) AppendTo(dst []byte) []by
 							}
 						}
 						if isFlexible {
-							dst = v.UnknownTags.appendWithCount(dst)
+							dst = v.UnknownTags.appendWithCount(dst, &over)
 						}
 					}
 				}
 				if isFlexible {
-					dst = v.UnknownTags.appendWithCount(dst)
+					dst = v.UnknownTags.appendWithCount(dst, &over)
 				}
 			}
 		}
@@ -53223,7 +53223,7 @@ func (v *StreamsGroupTopologyDescriptionUpdateRequest) AppendTo(dst []byte) []by
 						}
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 				{
@@ -53259,20 +53259,20 @@ func (v *StreamsGroupTopologyDescriptionUpdateRequest) AppendTo(dst []byte) []by
 						}
 					}
 					if isFlexible {
-						dst = v.UnknownTags.appendWithCount(dst)
+						dst = v.UnknownTags.appendWithCount(dst, &over)
 					}
 				}
 				if isFlexible {
-					dst = v.UnknownTags.appendWithCount(dst)
+					dst = v.UnknownTags.appendWithCount(dst, &over)
 				}
 			}
 		}
 		if isFlexible {
-			dst = v.UnknownTags.appendWithCount(dst)
+			dst = v.UnknownTags.appendWithCount(dst, &over)
 		}
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -53671,7 +53671,7 @@ func (v *StreamsGroupTopologyDescriptionUpdateResponse) AppendTo(dst []byte) []b
 		dst = appendNullableString(dst, v.ErrorMessage, isFlexible, &over)
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -53772,7 +53772,7 @@ func (v *UnregisterControllerRequest) AppendTo(dst []byte) []byte {
 		dst = appendInt32(dst, v.ControllerID)
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
@@ -53873,7 +53873,7 @@ func (v *UnregisterControllerResponse) AppendTo(dst []byte) []byte {
 		dst = appendNullableString(dst, v.ErrorMessage, isFlexible, &over)
 	}
 	if isFlexible {
-		dst = v.UnknownTags.appendWithCount(dst)
+		dst = v.UnknownTags.appendWithCount(dst, &over)
 	}
 	if over {
 		return nil
