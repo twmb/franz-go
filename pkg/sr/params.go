@@ -35,7 +35,8 @@ type Param struct {
 //
 //	sr.WithParams(ctx, sr.Format("default"), sr.FetchMaxID)
 func WithParams(ctx context.Context, p ...Param) context.Context {
-	return context.WithValue(ctx, &paramsKey, mergeParams(p...))
+	prev, _ := ctx.Value(&paramsKey).(Param)
+	return context.WithValue(ctx, &paramsKey, mergeParams(append([]Param{prev}, p...)...))
 }
 
 func (cl *Client) applyParams(ctx context.Context, req *http.Request) {

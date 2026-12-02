@@ -348,6 +348,13 @@ func TestSchemaRegistryAPI(t *testing.T) {
 			expected: `[".mycontext"]`,
 		},
 		{
+			name: "a second WithParams keeps the first call's params",
+			fn: func() (any, error) {
+				return c.Contexts(WithParams(WithParams(ctx, ContextPrefix(".my")), Verbose))
+			},
+			expected: `[".mycontext"]`,
+		},
+		{
 			name:     "get contexts in schema context",
 			fn:       func() (any, error) { return c.Contexts(InContext(ctx, ".mycontext")) },
 			expected: `[".mycontext",".other"]`,
