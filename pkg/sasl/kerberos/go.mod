@@ -4,7 +4,7 @@ go 1.26.0
 
 require (
 	github.com/jcmturner/gokrb5/v8 v8.4.4
-	github.com/twmb/franz-go v1.22.3
+	github.com/twmb/franz-go v1.22.4
 )
 
 require (

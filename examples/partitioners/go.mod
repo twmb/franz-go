@@ -2,7 +2,7 @@ module partitioners
 
 go 1.27.0
 
-require github.com/twmb/franz-go v1.22.3
+require github.com/twmb/franz-go v1.22.4
 
 require (
 	github.com/klauspost/compress v1.20.5 // indirect

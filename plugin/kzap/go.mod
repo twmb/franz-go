@@ -3,7 +3,7 @@ module github.com/twmb/franz-go/plugin/kzap
 go 1.26.0
 
 require (
-	github.com/twmb/franz-go v1.22.3
+	github.com/twmb/franz-go v1.22.4
 	go.uber.org/zap v1.28.0
 )
 
