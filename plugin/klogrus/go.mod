@@ -5,7 +5,7 @@ go 1.26.0
 require (
 	github.com/sirupsen/logrus v1.10.2
 	github.com/stretchr/testify v1.12.1
-	github.com/twmb/franz-go v1.22.3
+	github.com/twmb/franz-go v1.22.4
 )
 
 require (

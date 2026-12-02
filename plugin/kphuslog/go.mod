@@ -4,7 +4,7 @@ go 1.26.0
 
 require (
 	github.com/phuslu/log v1.0.138
-	github.com/twmb/franz-go v1.22.3
+	github.com/twmb/franz-go v1.22.4
 )
 
 require (
