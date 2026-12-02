@@ -786,6 +786,7 @@ type batchPromise struct {
 	beforeBuf  bool
 	recs       []promisedRec
 	err        error
+	recErrs    []error
 }
 
 // promiseBatch finishes a batch of records. This never parks on the ring's
@@ -836,7 +837,11 @@ func (p *producer) finishPromises(b batchPromise) {
 start:
 	for i, pr := range b.recs {
 		pr.LeaderEpoch = -1
-		if b.err != nil {
+		err := b.err
+		if b.recErrs != nil && b.recErrs[i] != nil {
+			err = b.recErrs[i]
+		}
+		if err != nil {
 			// Failed records carry unknown-sentinels, not the
 			// batchPromise zero values: without this, a failed
 			// record's offset was its index within the failed
@@ -857,7 +862,7 @@ start:
 			pr.ProducerEpoch = b.epoch
 			pr.Attrs = b.attrs
 		}
-		recBroadcast := cl.finishRecordPromise(pr, b.err, b.beforeBuf)
+		recBroadcast := cl.finishRecordPromise(pr, err, b.beforeBuf)
 		broadcast = broadcast || recBroadcast
 	}
 	clear(b.recs) // drop references so the pooled slice does not retain them
