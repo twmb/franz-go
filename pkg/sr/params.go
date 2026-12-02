@@ -186,8 +186,8 @@ var (
 	// subject does not exist.
 	DefaultToGlobal = Param{defaultToGlobal: true}
 
-	// Force is a Param that updating the mode if you are setting the mode
-	// to IMPORT and schemas currently exist.
+	// Force is a Param that forces updating the mode if you are setting
+	// the mode to IMPORT and schemas currently exist.
 	Force = Param{force: true}
 
 	// LatestOnly is a Param that configures whether or not to return only

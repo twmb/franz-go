@@ -513,7 +513,7 @@ func splitSubjectContext(subject string) (srContext, unqualified string) {
 // LookupSchema checks to see if a schema is already registered and if so,
 // returns its ID and version in the SubjectSchema.
 //
-// This supports params Normalize and Deleted.
+// This supports params Normalize and ShowDeleted.
 func (cl *Client) LookupSchema(ctx context.Context, subject string, s Schema) (SubjectSchema, error) {
 	// POST /subjects/{subject}/
 	var ss SubjectSchema
