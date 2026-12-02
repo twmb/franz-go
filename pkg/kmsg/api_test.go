@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"math"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -128,6 +129,39 @@ func TestAppendTooLong(t *testing.T) {
 	sticky := StickyMemberMetadata{CurrentAssignment: []StickyMemberMetadataCurrentAssignment{{Topic: over}}}
 	if got := sticky.AppendTo([]byte{0}); got != nil {
 		t.Error("StickyMemberMetadata with a topic over the max encoded, want nil")
+	}
+
+	// An unknown tag's val over math.MaxInt32 bytes is refused as well, in
+	// a struct that has no tags of its own and in a struct that has tags.
+	// We stop at the first failure: an AppendTo that does not refuse val
+	// copies all of val.
+	if strconv.IntSize < 64 {
+		return // a val cannot be over math.MaxInt32 bytes
+	}
+	valLen := int64(math.MaxInt32)
+	valLen++
+	// Nothing reads or writes val, so val is 2GiB of address space and no
+	// memory.
+	val := make([]byte, int(valLen))
+	shutdown := NewPtrControlledShutdownRequest()
+	shutdown.Version = 3
+	shutdown.UnknownTags.Set(100, val)
+	fetch := NewPtrFetchRequest()
+	fetch.Version = 12
+	fetch.UnknownTags.Set(100, val)
+	for _, r := range []Request{shutdown, fetch} {
+		if got := r.AppendTo([]byte{0}); got != nil {
+			t.Fatalf("%T with an unknown tag over the max encoded, want nil", r)
+		}
+	}
+	var tags Tags
+	tags.Set(100, val)
+	if got := tags.AppendEach([]byte{0}); got != nil {
+		t.Fatal("AppendEach with a val over the max appended, want nil")
+	}
+	tags.Set(100, []byte("val"))
+	if got := tags.AppendEach([]byte{0}); len(got) != 1+1+1+3 {
+		t.Errorf("AppendEach with a 3 byte val appended %d bytes, want the key, the length, and the val", len(got)-1)
 	}
 }
 

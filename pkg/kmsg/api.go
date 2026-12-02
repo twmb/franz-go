@@ -466,7 +466,7 @@ func (t *Tags) Each(fn func(uint32, []byte)) {
 // Note that serializing tags does NOT check if the set key overlaps with an
 // existing used key. It is invalid to set a key used by Kafka itself. A val
 // longer than math.MaxInt32 bytes is invalid as well: Kafka cannot read it,
-// and we do not check for it.
+// and AppendTo returns nil for a message that has one.
 func (t *Tags) Set(key uint32, val []byte) {
 	if t.keyvals == nil {
 		t.keyvals = make(map[uint32][]byte)
@@ -475,25 +475,50 @@ func (t *Tags) Set(key uint32, val []byte) {
 }
 
 // AppendEach appends each keyval in tags to dst and returns the updated dst.
+// As with a message's AppendTo, we return nil if a val is longer than
+// math.MaxInt32 bytes.
 func (t *Tags) AppendEach(dst []byte) []byte {
-	if len(t.keyvals) == 0 {
-		return dst
+	var over bool
+	if dst = t.appendEach(dst, &over); over {
+		return nil
 	}
-	return t.appendEach(dst)
+	return dst
 }
 
 // appendWithCount appends the number of tags and then each tag, for a struct
-// that has no tags of its own.
-func (t *Tags) appendWithCount(dst []byte) []byte {
+// that has no tags of its own. We do not split appendWithCount as we split
+// appendEach: inlining the append into every generated AppendTo grows the
+// AppendTo functions by about 30%.
+func (t *Tags) appendWithCount(dst []byte, over *bool) []byte {
 	if len(t.keyvals) == 0 {
 		return append(dst, 0)
 	}
 	dst = kbin.AppendUvarint(dst, uint32(len(t.keyvals)))
-	return t.appendEach(dst)
+	return t.appendEachSlow(dst, over)
 }
 
-func (t *Tags) appendEach(dst []byte) []byte {
+// A struct that has tags of its own writes the number of tags and then calls
+// appendEach. Nearly every struct has no unknown tags, and for those,
+// appendEach inlines to one compare.
+func (t *Tags) appendEach(dst []byte, over *bool) []byte {
+	if len(t.keyvals) == 0 {
+		return dst
+	}
+	return t.appendEachSlow(dst, over)
+}
+
+// We set `over` (see codec.go) for a val longer than math.MaxInt32 bytes and
+// for more tags than math.MaxInt32.
+func (t *Tags) appendEachSlow(dst []byte, over *bool) []byte {
+	if len(t.keyvals) > math.MaxInt32 {
+		*over = true
+		return dst
+	}
 	t.Each(func(key uint32, val []byte) {
+		if len(val) > math.MaxInt32 {
+			*over = true
+			return
+		}
 		dst = kbin.AppendUvarint(dst, key)
 		dst = kbin.AppendUvarint(dst, uint32(len(val)))
 		dst = append(dst, val...)
