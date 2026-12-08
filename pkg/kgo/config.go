@@ -1195,7 +1195,7 @@ func DefaultProduceTopicAlways() ProducerOpt {
 // This controls the durability of written records and corresponds to "acks" in
 // Kafka's Producer Configuration documentation.
 //
-// The default is AllISRAcks.
+// The struct default is LeaderAck, while the client internally defaults [RequiredAcks] to AllISRAcks.
 type Acks struct {
 	val int16
 }
