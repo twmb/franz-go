@@ -21,7 +21,8 @@ import (
 // Version notes:
 // * v1: ConfigSynonyms in response
 // * v2: ThrottleMillis
-// * v3: ConfigType and ConfigDocumentation in response
+// * v3: ConfigType in response, and with IncludeDocumentation, a short
+//   Documentation for each config we know
 // * v4: Flexible versions
 
 func init() { regKey(32, 0, 4) }
@@ -57,6 +58,9 @@ func (c *Cluster) handleDescribeConfigs(creq *clientReq) (kmsg.Response, error) 
 			rc.IsDefault = rc.Source == kmsg.ConfigSourceDefaultConfig || rc.Source == kmsg.ConfigSourceStaticBrokerConfig
 			rc.IsSensitive = sensitive
 			rc.ConfigType = configTypes[k] // v3+: defaults to 0 (UNKNOWN) if not in map
+			if d, ok := configDocs[k]; ok && req.IncludeDocumentation {
+				rc.Documentation = &d
+			}
 
 			// We walk configs from static to default to dynamic. As
 			// in Kafka, the value in effect is the first synonym; a
