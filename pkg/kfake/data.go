@@ -1216,7 +1216,6 @@ var configTypes = map[string]kmsg.ConfigType{
 	"group.share.max.share.sessions":            kmsg.ConfigTypeInt,
 	"group.share.max.size":                      kmsg.ConfigTypeInt,
 	"state.log.compact.bytes":                   kmsg.ConfigTypeLong,
-	"super.users":                               kmsg.ConfigTypeList,
 	"transaction.max.timeout.ms":                kmsg.ConfigTypeInt,
 	"transactional.id.expiration.ms":            kmsg.ConfigTypeInt,
 	"producer.id.expiration.ms":                 kmsg.ConfigTypeInt,
