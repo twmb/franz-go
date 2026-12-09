@@ -1455,6 +1455,19 @@ func TestIncrementalAlterConfigsOperations(t *testing.T) {
 			t.Errorf("group %s: got %q (%v) %q, want %q (%v) %q", k, v, rc.Source, syns, want.value, want.source, want.synonyms)
 		}
 	}
+	// Documentation comes back only when asked for.
+	for _, docs := range []bool{false, true} {
+		dreq.IncludeDocumentation = docs
+		dresp, err := dreq.RequestWith(ctx, cl)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, rc := range dresp.Resources[0].Configs {
+			if (rc.Documentation != nil) != docs {
+				t.Errorf("group %s with IncludeDocumentation %v: documentation %v", rc.Name, docs, rc.Documentation)
+			}
+		}
+	}
 	if !listsGroup() {
 		t.Error("configured group is not listed")
 	}

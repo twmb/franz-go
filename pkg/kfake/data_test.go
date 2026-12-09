@@ -21,6 +21,29 @@ func TestConfigDefaults(t *testing.T) {
 			}
 		}
 	}
+
+	// Every config we know is documented, except super.users, which Kafka
+	// does not document either.
+	noDocs := map[string]bool{"super.users": true}
+	known := make(map[string]bool)
+	for _, m := range []map[string]string{validTopicConfigs, validBrokerConfigs, validClientMetricsConfigs} {
+		for k := range m {
+			known[k] = true
+		}
+	}
+	for k := range validGroupConfigs {
+		known[k] = true
+	}
+	for k := range known {
+		if _, ok := configDocs[k]; ok == noDocs[k] {
+			t.Errorf("configDocs: %q documented %v, want %v", k, ok, !noDocs[k])
+		}
+	}
+	for k := range configDocs {
+		if !known[k] {
+			t.Errorf("configDocs documents %q, which we do not know", k)
+		}
+	}
 }
 
 func TestValidServerAssignor(t *testing.T) {
