@@ -325,7 +325,7 @@ start:
 		}
 		return fmt.Errorf("unable to parse URL to join with %q: %w", path, err)
 	}
-	u := base.JoinPath(path)
+	u := base.JoinPath(path) //nolint:gosec // doOwn refuses "." and ".." names; a path given to Do is the caller's
 	// Logs and errors use logURL, which replaces a password in the URL with
 	// "xxxxx".
 	logURL := u.Redacted()

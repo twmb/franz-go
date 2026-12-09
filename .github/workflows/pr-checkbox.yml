@@ -2,8 +2,12 @@ name: pr-checkbox
 
 # Closes a pull request from an outside contributor whose description lacks
 # the checked evaluation box from the pull request template, and reopens it
-# once the box is checked. This reads only the pull request's metadata and
-# never checks out its code, so pull_request_target is safe here.
+# once the box is checked.
+#
+# This runs on pull_request_target with a token that can write to pull
+# requests, which a repository Actions policy allows for this file only. Never
+# check out or run the pull request's code here, and pass event text to the
+# script only through env, never as ${{ }} inside run.
 on:
   pull_request_target:
     types: [opened, edited, reopened]
