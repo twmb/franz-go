@@ -1665,7 +1665,7 @@ func TestTxnInitProducerIDMaxTimeout(t *testing.T) {
 // compacted topic are INVALID_RECORD, and the topic's timestamp type, not the
 // client's, decides the batch's type and the LogAppendTime we answer. Like
 // Kafka, we answer a corrupt batch or a failed append with no log start
-// offset.
+// offset, and send an error message only for the records without a key.
 func TestProduceBatch(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -1676,12 +1676,19 @@ func TestProduceBatch(t *testing.T) {
 		mod            func([]byte) []byte // changes the sealed batch
 		want           error
 		wantRecErrs    int
+		wantMsg        string
 		wantAppendTime bool
 		failWrite      bool // the append fails
 	}{
 		// Attributes 0x0030 is transactional plus the control bit.
 		{name: "control", attrs: 0x0030, rec: kmsg.Record{Key: []byte{0, 0, 0, 1}, Value: []byte{}}, want: kerr.InvalidRecord},
-		{name: "keyless-compacted", configs: map[string]string{"cleanup.policy": "compact"}, rec: kmsg.Record{Value: []byte("v")}, want: kerr.InvalidRecord, wantRecErrs: 1},
+		// Bytes 26 and 60 end the last offset delta and the record
+		// count, and byte 61 starts the record: four records, of which
+		// the message shows three.
+		{name: "keyless-compacted", configs: map[string]string{"cleanup.policy": "compact"}, rec: kmsg.Record{Value: []byte("v")}, mod: func(b []byte) []byte {
+			b[26], b[60] = 3, 4
+			return sealBatch(append(b, slices.Repeat(b[61:], 3)...))
+		}, want: kerr.InvalidRecord, wantRecErrs: 4, wantMsg: "One or more records have been rejected due to 4 record errors in total, and only showing the first three errors at most: [RecordError(batchIndex=0, message='Compacted topic cannot accept message without key in topic partition t-produce-validate-keyless-compacted-0'), RecordError(batchIndex=1, message='Compacted topic cannot accept message without key in topic partition t-produce-validate-keyless-compacted-0'), RecordError(batchIndex=2, message='Compacted topic cannot accept message without key in topic partition t-produce-validate-keyless-compacted-0')]"},
 		{name: "keyed-compacted", configs: map[string]string{"cleanup.policy": "compact,delete"}, rec: kvRecord()},
 		{name: "log-append-time", configs: map[string]string{"message.timestamp.type": "LogAppendTime"}, rec: kmsg.Record{Key: []byte("k"), Value: []byte("v"), TimestampDelta: 5}, wantAppendTime: true},
 		// 0x0008 is the client asking for LogAppendTime on a
@@ -1739,6 +1746,13 @@ func TestProduceBatch(t *testing.T) {
 			}
 			if len(p.ErrorRecords) != tc.wantRecErrs {
 				t.Errorf("got %d record errors, want %d", len(p.ErrorRecords), tc.wantRecErrs)
+			}
+			var msg string
+			if p.ErrorMessage != nil {
+				msg = *p.ErrorMessage
+			}
+			if msg != tc.wantMsg {
+				t.Errorf("got error message %q, want %q", msg, tc.wantMsg)
 			}
 			if tc.want != nil {
 				return
