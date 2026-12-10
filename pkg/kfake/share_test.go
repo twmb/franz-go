@@ -861,6 +861,8 @@ func TestShareGroupPollRecordsBuffering(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+	canceled, cancelNow := context.WithCancel(ctx)
+	cancelNow()
 
 	// Poll 10 records at a time. The first PollRecords should fetch
 	// from the broker and buffer the rest; subsequent calls should
@@ -881,6 +883,12 @@ func TestShareGroupPollRecordsBuffering(t *testing.T) {
 		}
 		got += len(records)
 		polls++
+
+		// A poll with a canceled context returns only the context's
+		// error, and leaves what is buffered for the next poll.
+		if fs := cl.PollRecords(canceled, 10); fs.NumRecords() != 0 || !errors.Is(fs.Err0(), context.Canceled) {
+			t.Fatalf("poll %d with a canceled context: got %d records and err %v, want 0 and %v", polls, fs.NumRecords(), fs.Err0(), context.Canceled)
+		}
 		if ctx.Err() != nil {
 			break
 		}
