@@ -9,6 +9,7 @@ import (
 	"math"
 	"math/rand"
 	"net"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -4617,6 +4618,81 @@ func TestKadmUpdateFeaturesDefaultUpgradeType(t *testing.T) {
 	}
 	if err := res["transaction.version"].Err; err != nil {
 		t.Errorf("UpdateFeatures with an unset upgrade type: %v", err)
+	}
+}
+
+// TestKadmDescribeQuorum verifies that DescribeQuorum asks for the metadata
+// log partition, reads the leader, voters, and observers back, and returns a
+// partition error. kfake has no KRaft quorum, so the control functions
+// advertise and answer DescribeQuorum.
+func TestKadmDescribeQuorum(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, NumBrokers(1))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	c.ControlKey(int16(kmsg.ApiVersions), func(kreq kmsg.Request) (kmsg.Response, error, bool) {
+		c.KeepControl()
+		resp := kreq.ResponseKind().(*kmsg.ApiVersionsResponse)
+		for _, k := range apiVersionsKeys {
+			resp.ApiKeys = append(resp.ApiKeys, k)
+		}
+		k := kmsg.NewApiVersionsResponseApiKey()
+		k.ApiKey, k.MaxVersion = int16(kmsg.DescribeQuorum), 2
+		resp.ApiKeys = append(resp.ApiKeys, k)
+		return resp, nil, true
+	})
+	var partErr atomic.Int32
+	c.ControlKey(int16(kmsg.DescribeQuorum), func(kreq kmsg.Request) (kmsg.Response, error, bool) {
+		c.KeepControl()
+		req := kreq.(*kmsg.DescribeQuorumRequest)
+		resp := req.ResponseKind().(*kmsg.DescribeQuorumResponse)
+		replica := func(id int32, leo, fetch, caughtUp int64) kmsg.DescribeQuorumResponseTopicPartitionReplicaState {
+			r := kmsg.NewDescribeQuorumResponseTopicPartitionReplicaState()
+			r.ReplicaID, r.ReplicaDirectoryID, r.LogEndOffset, r.LastFetchTimestamp, r.LastCaughtUpTimestamp = id, [16]byte{byte(id)}, leo, fetch, caughtUp
+			return r
+		}
+		if len(req.Topics) != 1 || req.Topics[0].Topic != "__cluster_metadata" ||
+			len(req.Topics[0].Partitions) != 1 || req.Topics[0].Partitions[0].Partition != 0 {
+			resp.ErrorCode = kerr.InvalidRequest.Code
+			return resp, nil, true
+		}
+		t := kmsg.NewDescribeQuorumResponseTopic()
+		t.Topic = "__cluster_metadata"
+		p := kmsg.NewDescribeQuorumResponseTopicPartition()
+		p.ErrorCode = int16(partErr.Load())
+		p.LeaderID, p.LeaderEpoch, p.HighWatermark = 1, 2, 10
+		p.CurrentVoters = append(p.CurrentVoters, replica(1, 10, 100, 100), replica(2, 8, 90, 80))
+		p.Observers = append(p.Observers, replica(3, 9, 95, 85))
+		t.Partitions = append(t.Partitions, p)
+		resp.Topics = append(resp.Topics, t)
+		return resp, nil, true
+	})
+
+	adm := kadm.NewClient(newPlainClient(t, c))
+	q, err := adm.DescribeQuorum(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exp := kadm.DescribedQuorum{
+		LeaderID:      1,
+		LeaderEpoch:   2,
+		HighWatermark: 10,
+		Voters: []kadm.QuorumReplica{
+			{NodeID: 1, DirectoryID: [16]byte{1}, LogEndOffset: 10, LastFetchTimestamp: 100, LastCaughtUpTimestamp: 100},
+			{NodeID: 2, DirectoryID: [16]byte{2}, LogEndOffset: 8, LastFetchTimestamp: 90, LastCaughtUpTimestamp: 80},
+		},
+		Observers: []kadm.QuorumReplica{
+			{NodeID: 3, DirectoryID: [16]byte{3}, LogEndOffset: 9, LastFetchTimestamp: 95, LastCaughtUpTimestamp: 85},
+		},
+	}
+	if !reflect.DeepEqual(q, exp) {
+		t.Errorf("got %+v, want %+v", q, exp)
+	}
+
+	partErr.Store(int32(kerr.NotLeaderForPartition.Code))
+	if _, err := adm.DescribeQuorum(ctx); !errors.Is(err, kerr.NotLeaderForPartition) {
+		t.Errorf("with a partition error: got %v, want NOT_LEADER_FOR_PARTITION", err)
 	}
 }
 

@@ -1118,3 +1118,88 @@ func (cl *Client) UpdateFeatures(ctx context.Context, validateOnly bool, updates
 
 	return updated, nil
 }
+
+/////////////////////
+// DESCRIBE QUORUM //
+/////////////////////
+
+// QuorumReplica is a voter or an observer of the KRaft metadata log.
+type QuorumReplica struct {
+	NodeID                int32    // NodeID is the node this replica is on.
+	DirectoryID           [16]byte // DirectoryID is the replica's metadata log directory ID, if talking to Kafka 3.9+.
+	LogEndOffset          int64    // LogEndOffset is the replica's last known log end offset, or -1 if unknown.
+	LastFetchTimestamp    int64    // LastFetchTimestamp is the leader's time in millis when the replica last fetched, the current time for the leader, or -1 if unknown.
+	LastCaughtUpTimestamp int64    // LastCaughtUpTimestamp is the leader's time in millis when the replica last caught up to the leader's log end offset, the current time for the leader, or -1 if unknown.
+}
+
+// DescribedQuorum is the state of the KRaft metadata quorum, as reported by
+// the quorum leader.
+type DescribedQuorum struct {
+	LeaderID      int32           // LeaderID is the node ID of the active controller, or -1 if unknown.
+	LeaderEpoch   int32           // LeaderEpoch is the latest known leader epoch.
+	HighWatermark int64           // HighWatermark is the metadata log's high watermark, or -1 if unknown.
+	Voters        []QuorumReplica // Voters are the controllers that vote in leader elections, the leader included.
+	Observers     []QuorumReplica // Observers are the nodes that replicate the metadata log without voting, such as brokers.
+}
+
+// DescribeQuorum describes the KRaft metadata quorum (KIP-595, KIP-836). A
+// ZooKeeper cluster does not support this request, and the client returns an
+// error without sending the request. To tell a ZooKeeper cluster from a KRaft
+// cluster before calling DescribeQuorum, call ApiVersions and check
+// KeyMaxVersion(int16(kmsg.DescribeQuorum)).
+//
+// This may return *AuthError or *ErrAndMessage.
+func (cl *Client) DescribeQuorum(ctx context.Context) (DescribedQuorum, error) {
+	const metaTopic = "__cluster_metadata"
+	req := kmsg.NewPtrDescribeQuorumRequest()
+	rt := kmsg.NewDescribeQuorumRequestTopic()
+	rt.Topic = metaTopic
+	rt.Partitions = append(rt.Partitions, kmsg.NewDescribeQuorumRequestTopicPartition()) // partition 0
+	req.Topics = append(req.Topics, rt)
+
+	resp, err := req.RequestWith(ctx, cl.cl)
+	if err != nil {
+		return DescribedQuorum{}, err
+	}
+	if err := maybeAuthErr(resp.ErrorCode); err != nil {
+		return DescribedQuorum{}, err
+	}
+	if err := kerr.ErrorForCode(resp.ErrorCode); err != nil {
+		return DescribedQuorum{}, &ErrAndMessage{err, unptrStr(resp.ErrorMessage)}
+	}
+
+	replicas := func(rs []kmsg.DescribeQuorumResponseTopicPartitionReplicaState) []QuorumReplica {
+		qs := make([]QuorumReplica, 0, len(rs))
+		for _, r := range rs {
+			qs = append(qs, QuorumReplica{
+				NodeID:                r.ReplicaID,
+				DirectoryID:           r.ReplicaDirectoryID,
+				LogEndOffset:          r.LogEndOffset,
+				LastFetchTimestamp:    r.LastFetchTimestamp,
+				LastCaughtUpTimestamp: r.LastCaughtUpTimestamp,
+			})
+		}
+		return qs
+	}
+	for _, t := range resp.Topics {
+		if t.Topic != metaTopic {
+			continue
+		}
+		for _, p := range t.Partitions {
+			if p.Partition != 0 {
+				continue
+			}
+			if err := kerr.ErrorForCode(p.ErrorCode); err != nil {
+				return DescribedQuorum{}, &ErrAndMessage{err, unptrStr(p.ErrorMessage)}
+			}
+			return DescribedQuorum{
+				LeaderID:      p.LeaderID,
+				LeaderEpoch:   p.LeaderEpoch,
+				HighWatermark: p.HighWatermark,
+				Voters:        replicas(p.CurrentVoters),
+				Observers:     replicas(p.Observers),
+			}, nil
+		}
+	}
+	return DescribedQuorum{}, errors.New("describe quorum response is missing the metadata log partition")
+}
