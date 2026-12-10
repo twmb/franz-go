@@ -1993,7 +1993,9 @@ func TestTxnProduceAndCommit(t *testing.T) {
 
 // TestListTransactionsFindsOngoing verifies that ListTransactions finds
 // ongoing transactions by state filter, that only the coordinator lists a
-// transactional ID, and that a pattern matches the whole ID.
+// transactional ID, that a pattern matches the whole ID, and that
+// ListTransactionsFilter with MinDuration lists only transactions that started
+// more than MinDuration ago, and reports a state Kafka does not know.
 func TestListTransactionsFindsOngoing(t *testing.T) {
 	t.Parallel()
 	topic := "list-txn-ongoing"
@@ -2064,6 +2066,24 @@ func TestListTransactionsFindsOngoing(t *testing.T) {
 		if _, ok := listed[txnID]; ok != want {
 			t.Errorf("pattern %q: listed %v, want %v", pattern, ok, want)
 		}
+	}
+
+	time.Sleep(10 * time.Millisecond) // kfake compares wall clock times, so the transaction is now more than 1ms old
+	for d, want := range map[time.Duration]bool{time.Millisecond: true, time.Hour: false} {
+		listed, err := adm.ListTransactionsFilter(ctx, kadm.TransactionsFilter{States: []string{"Ongoing"}, MinDuration: d})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := listed.Transactions[txnID]; ok != want {
+			t.Errorf("min duration %v: listed %v, want %v", d, ok, want)
+		}
+	}
+	ft, err := adm.ListTransactionsFilter(ctx, kadm.TransactionsFilter{States: []string{"Ongoing", "ongoing"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := ft.Transactions[txnID]; !ok || !slices.Equal(ft.UnknownStates, []string{"ongoing"}) {
+		t.Errorf("states Ongoing and ongoing: listed %v, unknown %v; want listed, unknown [ongoing]", ok, ft.UnknownStates)
 	}
 
 	if err := producer.EndTransaction(ctx, kgo.TryAbort); err != nil {

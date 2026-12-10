@@ -9,6 +9,7 @@ import (
 	"math"
 	"math/rand"
 	"net"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -4617,6 +4618,237 @@ func TestKadmUpdateFeaturesDefaultUpgradeType(t *testing.T) {
 	}
 	if err := res["transaction.version"].Err; err != nil {
 		t.Errorf("UpdateFeatures with an unset upgrade type: %v", err)
+	}
+}
+
+// TestKadmConfigResourceTypes verifies that DescribeConfigs, AlterConfigs, and
+// ValidateAlterConfigs send resources of every type in one call, that
+// WithConfigDocs asks for documentation, that kadm reads each resource's type
+// and each config's type and documentation from the response, and that a
+// resource with no type is refused before anything is sent.
+func TestKadmConfigResourceTypes(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, NumBrokers(1))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	adm := kadm.NewClient(newPlainClient(t, c))
+
+	type sent struct {
+		typ      kmsg.ConfigResourceType
+		name     string
+		validate bool
+		docs     bool
+	}
+	var (
+		mu  sync.Mutex
+		got []sent
+	)
+	c.ControlKey(int16(kmsg.DescribeConfigs), func(kreq kmsg.Request) (kmsg.Response, error, bool) {
+		c.KeepControl()
+		req := kreq.(*kmsg.DescribeConfigsRequest)
+		resp := req.ResponseKind().(*kmsg.DescribeConfigsResponse)
+		mu.Lock()
+		defer mu.Unlock()
+		for _, rr := range req.Resources {
+			got = append(got, sent{rr.ResourceType, rr.ResourceName, false, req.IncludeDocumentation})
+			r := kmsg.NewDescribeConfigsResponseResource()
+			r.ResourceType, r.ResourceName = rr.ResourceType, rr.ResourceName
+			rc := kmsg.NewDescribeConfigsResponseResourceConfig()
+			rc.Name, rc.ConfigType = "k", kmsg.ConfigTypeBoolean
+			if req.IncludeDocumentation {
+				rc.Documentation = kmsg.StringPtr("doc")
+			}
+			r.Configs = append(r.Configs, rc)
+			resp.Resources = append(resp.Resources, r)
+		}
+		return resp, nil, true
+	})
+	c.ControlKey(int16(kmsg.IncrementalAlterConfigs), func(kreq kmsg.Request) (kmsg.Response, error, bool) {
+		c.KeepControl()
+		req := kreq.(*kmsg.IncrementalAlterConfigsRequest)
+		resp := req.ResponseKind().(*kmsg.IncrementalAlterConfigsResponse)
+		mu.Lock()
+		defer mu.Unlock()
+		for _, rr := range req.Resources {
+			got = append(got, sent{rr.ResourceType, rr.ResourceName, req.ValidateOnly, false})
+			r := kmsg.NewIncrementalAlterConfigsResponseResource()
+			r.ResourceType, r.ResourceName = rr.ResourceType, rr.ResourceName
+			resp.Resources = append(resp.Resources, r)
+		}
+		return resp, nil, true
+	})
+
+	resources := []kadm.ConfigResource{
+		{Name: "t", Type: kadm.ConfigResourceTopic},
+		{Name: "0", Type: kadm.ConfigResourceBrokerLogger},
+		{Name: "m", Type: kadm.ConfigResourceClientMetrics},
+		{Name: "g", Type: kadm.ConfigResourceGroupConfig},
+	}
+	var alters kadm.AlterConfigsReq
+	for _, r := range resources {
+		alters.Set(r, "k", "v")
+	}
+	for _, test := range []struct {
+		name           string
+		call           func() (kadm.DescribedConfigs, kadm.AlterConfigsResponses, error)
+		validate, docs bool
+	}{
+		{"DescribeConfigs", func() (kadm.DescribedConfigs, kadm.AlterConfigsResponses, error) {
+			rcs, err := adm.DescribeConfigs(ctx, resources...)
+			return rcs, nil, err
+		}, false, false},
+		{"DescribeConfigs with docs", func() (kadm.DescribedConfigs, kadm.AlterConfigsResponses, error) {
+			rcs, err := adm.DescribeConfigs(kadm.WithConfigDocs(ctx), resources...)
+			return rcs, nil, err
+		}, false, true},
+		{"AlterConfigs", func() (kadm.DescribedConfigs, kadm.AlterConfigsResponses, error) {
+			rs, err := adm.AlterConfigs(ctx, alters)
+			return nil, rs, err
+		}, false, false},
+		{"ValidateAlterConfigs", func() (kadm.DescribedConfigs, kadm.AlterConfigsResponses, error) {
+			rs, err := adm.ValidateAlterConfigs(ctx, alters)
+			return nil, rs, err
+		}, true, false},
+	} {
+		mu.Lock()
+		got = nil
+		mu.Unlock()
+		rcs, rs, err := test.call()
+		if err != nil {
+			t.Fatalf("%s: %v", test.name, err)
+		}
+		// kgo sends a broker logger to its own broker, so the resources
+		// arrive in more than one request, in any order.
+		want := make(map[sent]bool)
+		for _, r := range resources {
+			want[sent{r.Type, r.Name, test.validate, test.docs}] = true
+		}
+		mu.Lock()
+		sentSet := make(map[sent]bool)
+		for _, s := range got {
+			sentSet[s] = true
+		}
+		if len(got) != len(resources) || !maps.Equal(sentSet, want) {
+			t.Errorf("%s: sent %+v, want %+v", test.name, got, want)
+		}
+		mu.Unlock()
+
+		types := make(map[string]kadm.ConfigResourceType)
+		for _, r := range rs {
+			types[r.Name] = r.Type
+		}
+		var wantDoc string
+		if test.docs {
+			wantDoc = "doc"
+		}
+		for _, rc := range rcs {
+			types[rc.Name] = rc.Type
+			if len(rc.Configs) != 1 {
+				t.Errorf("%s: %s has %d configs, want 1", test.name, rc.Name, len(rc.Configs))
+			}
+			for _, c := range rc.Configs {
+				if c.Type != kmsg.ConfigTypeBoolean || c.Documentation != wantDoc {
+					t.Errorf("%s: read type %v and documentation %q, want BOOLEAN and %q", test.name, c.Type, c.Documentation, wantDoc)
+				}
+			}
+		}
+		for _, r := range resources {
+			if typ, ok := types[r.Name]; !ok || typ != r.Type {
+				t.Errorf("%s: %s answered with type %v (found %v), want %v", test.name, r.Name, typ, ok, r.Type)
+			}
+		}
+	}
+
+	// A resource with no type is refused before anything is sent.
+	mu.Lock()
+	got = nil
+	mu.Unlock()
+	noType := kadm.ConfigResource{Name: "x"}
+	if _, err := adm.DescribeConfigs(ctx, resources[0], noType); err == nil {
+		t.Error("DescribeConfigs with a resource with no type: got no error")
+	}
+	if _, err := adm.AlterConfigs(ctx, kadm.AlterConfigsReq{resources[0]: nil, noType: nil}); err == nil {
+		t.Error("AlterConfigs with a resource with no type: got no error")
+	}
+	mu.Lock()
+	if len(got) != 0 {
+		t.Errorf("sent %+v for calls with a resource with no type", got)
+	}
+	mu.Unlock()
+}
+
+// TestKadmDescribeQuorum verifies that DescribeQuorum asks for the metadata
+// log partition, reads the leader, voters, and observers back, and returns a
+// partition error. kfake has no KRaft quorum, so the control functions
+// advertise and answer DescribeQuorum.
+func TestKadmDescribeQuorum(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, NumBrokers(1))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	c.ControlKey(int16(kmsg.ApiVersions), func(kreq kmsg.Request) (kmsg.Response, error, bool) {
+		c.KeepControl()
+		resp := kreq.ResponseKind().(*kmsg.ApiVersionsResponse)
+		for _, k := range apiVersionsKeys {
+			resp.ApiKeys = append(resp.ApiKeys, k)
+		}
+		k := kmsg.NewApiVersionsResponseApiKey()
+		k.ApiKey, k.MaxVersion = int16(kmsg.DescribeQuorum), 2
+		resp.ApiKeys = append(resp.ApiKeys, k)
+		return resp, nil, true
+	})
+	var partErr atomic.Int32
+	c.ControlKey(int16(kmsg.DescribeQuorum), func(kreq kmsg.Request) (kmsg.Response, error, bool) {
+		c.KeepControl()
+		req := kreq.(*kmsg.DescribeQuorumRequest)
+		resp := req.ResponseKind().(*kmsg.DescribeQuorumResponse)
+		replica := func(id int32, leo, fetch, caughtUp int64) kmsg.DescribeQuorumResponseTopicPartitionReplicaState {
+			r := kmsg.NewDescribeQuorumResponseTopicPartitionReplicaState()
+			r.ReplicaID, r.ReplicaDirectoryID, r.LogEndOffset, r.LastFetchTimestamp, r.LastCaughtUpTimestamp = id, [16]byte{byte(id)}, leo, fetch, caughtUp
+			return r
+		}
+		if len(req.Topics) != 1 || req.Topics[0].Topic != "__cluster_metadata" ||
+			len(req.Topics[0].Partitions) != 1 || req.Topics[0].Partitions[0].Partition != 0 {
+			resp.ErrorCode = kerr.InvalidRequest.Code
+			return resp, nil, true
+		}
+		t := kmsg.NewDescribeQuorumResponseTopic()
+		t.Topic = "__cluster_metadata"
+		p := kmsg.NewDescribeQuorumResponseTopicPartition()
+		p.ErrorCode = int16(partErr.Load())
+		p.LeaderID, p.LeaderEpoch, p.HighWatermark = 1, 2, 10
+		p.CurrentVoters = append(p.CurrentVoters, replica(1, 10, 100, 100), replica(2, 8, 90, 80))
+		p.Observers = append(p.Observers, replica(3, 9, 95, 85))
+		t.Partitions = append(t.Partitions, p)
+		resp.Topics = append(resp.Topics, t)
+		return resp, nil, true
+	})
+
+	adm := kadm.NewClient(newPlainClient(t, c))
+	q, err := adm.DescribeQuorum(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exp := kadm.DescribedQuorum{
+		LeaderID:      1,
+		LeaderEpoch:   2,
+		HighWatermark: 10,
+		Voters: []kadm.QuorumReplica{
+			{NodeID: 1, DirectoryID: [16]byte{1}, LogEndOffset: 10, LastFetchTimestamp: 100, LastCaughtUpTimestamp: 100},
+			{NodeID: 2, DirectoryID: [16]byte{2}, LogEndOffset: 8, LastFetchTimestamp: 90, LastCaughtUpTimestamp: 80},
+		},
+		Observers: []kadm.QuorumReplica{
+			{NodeID: 3, DirectoryID: [16]byte{3}, LogEndOffset: 9, LastFetchTimestamp: 95, LastCaughtUpTimestamp: 85},
+		},
+	}
+	if !reflect.DeepEqual(q, exp) {
+		t.Errorf("got %+v, want %+v", q, exp)
+	}
+
+	partErr.Store(int32(kerr.NotLeaderForPartition.Code))
+	if _, err := adm.DescribeQuorum(ctx); !errors.Is(err, kerr.NotLeaderForPartition) {
+		t.Errorf("with a partition error: got %v, want NOT_LEADER_FOR_PARTITION", err)
 	}
 }
 
