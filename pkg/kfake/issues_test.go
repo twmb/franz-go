@@ -6313,3 +6313,53 @@ func TestPausedTopicSplitAcrossFetchEntries(t *testing.T) {
 		t.Errorf("second poll got %v, want one record from a/1", fs.Records())
 	}
 }
+
+// A record produced with an already canceled context is failed rather than
+// buffered, even while an earlier batch for its partition is in flight.
+func TestIssue1632(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, NumBrokers(1), SeedTopics(1, "foo"))
+	cl := newPlainClient(t, c, kgo.DefaultProduceTopic("foo"), kgo.ProducerLinger(0))
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	canceled, cancelNow := context.WithCancel(ctx)
+	cancelNow()
+
+	// We send a second batch behind an unanswered one only after the
+	// partition's first success.
+	produceSync(t, cl, kgo.StringRecord("warm"))
+
+	inflight, release := make(chan struct{}), make(chan struct{})
+	c.ControlKey(int16(kmsg.Produce), func(kmsg.Request) (kmsg.Response, error, bool) {
+		c.DropControl()
+		close(inflight)
+		c.SleepControl(func() { <-release })
+		return nil, nil, false
+	})
+
+	cl.Produce(ctx, kgo.StringRecord("first"), nil)
+	select {
+	case <-inflight:
+	case <-ctx.Done():
+		t.Fatal("the first record did not reach the broker")
+	}
+
+	var canceledErr error
+	cl.Produce(canceled, kgo.StringRecord("canceled"), func(_ *kgo.Record, err error) { canceledErr = err })
+	if n := cl.BufferedProduceRecords(); n != 1 {
+		t.Errorf("%d records are buffered after the canceled Produce, want only the first", n)
+	}
+	live := kgo.StringRecord("live")
+	cl.Produce(ctx, live, nil)
+
+	close(release)
+	if err := cl.Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(canceledErr, context.Canceled) {
+		t.Errorf("canceled record: got err %v, want %v", canceledErr, context.Canceled)
+	}
+	if live.Offset != 2 {
+		t.Errorf("live record: got offset %d, want 2", live.Offset)
+	}
+}
