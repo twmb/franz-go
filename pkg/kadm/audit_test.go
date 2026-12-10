@@ -2,6 +2,7 @@ package kadm
 
 import (
 	"errors"
+	"reflect"
 	"testing"
 
 	"github.com/twmb/franz-go/pkg/kerr"
@@ -237,5 +238,27 @@ func TestCalculateGroupLagEndOffsetErr(t *testing.T) {
 		if got.Lag != test.lag || got.Err != test.err {
 			t.Errorf("partition %d: got lag %d err %v, want lag %d err %v", test.p, got.Lag, got.Err, test.lag, test.err)
 		}
+	}
+}
+
+// Set, Delete, Append, and Subtract add their op to a resource's alterations,
+// after what Add added.
+func TestAlterConfigsReq(t *testing.T) {
+	g := ConfigResource{Name: "g", Type: ConfigResourceGroupConfig}
+	var req AlterConfigsReq
+	req.Add(g, AlterConfig{Op: DeleteConfig, Name: "a"})
+	req.Set(g, "b", "2")
+	req.Delete(g, "c")
+	req.Append(g, "d", "3")
+	req.Subtract(g, "e", "4")
+	exp := AlterConfigsReq{g: {
+		{Op: DeleteConfig, Name: "a"},
+		{Op: SetConfig, Name: "b", Value: StringPtr("2")},
+		{Op: DeleteConfig, Name: "c"},
+		{Op: AppendConfig, Name: "d", Value: StringPtr("3")},
+		{Op: SubtractConfig, Name: "e", Value: StringPtr("4")},
+	}}
+	if !reflect.DeepEqual(req, exp) {
+		t.Errorf("got %v, want %v", req, exp)
 	}
 }
