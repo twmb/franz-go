@@ -1018,9 +1018,16 @@ func (cl *Client) OffsetForLeaderEpoch(ctx context.Context, r OffsetForLeaderEpo
 // FeatureUpdate represents a request to update a single feature.
 type FeatureUpdate struct {
 	Feature         string // Feature is the name of the finalized feature to update.
-	MaxVersionLevel int16  // MaxVersionLevel is the new maximum version level for the feature. A value of 0 deletes the feature, which Kafka 3.3+ allows only with UpgradeType 2 or 3.
-	UpgradeType     int8   // UpgradeType determines which type of upgrade: 1 = upgrade only (default), 2 = safe downgrades only (lossless), 3 = unsafe downgrades (lossy). Only used in v1+.
+	MaxVersionLevel int16  // MaxVersionLevel is the new maximum version level for the feature. A value of 0 deletes the feature, which Kafka 3.3+ allows only with FeatureSafeDowngrade or FeatureUnsafeDowngrade.
+	UpgradeType     int8   // UpgradeType is FeatureUpgrade (the default if 0), FeatureSafeDowngrade, or FeatureUnsafeDowngrade. Kafka before 3.3 treats FeatureSafeDowngrade and FeatureUnsafeDowngrade the same.
 }
+
+// The values for FeatureUpdate.UpgradeType.
+const (
+	FeatureUpgrade         int8 = 1 // FeatureUpgrade allows only upgrades.
+	FeatureSafeDowngrade   int8 = 2 // FeatureSafeDowngrade allows only downgrades that lose no metadata.
+	FeatureUnsafeDowngrade int8 = 3 // FeatureUnsafeDowngrade allows downgrades that may lose metadata.
+)
 
 // FeatureUpdateResult contains the result of updating a single feature.
 type FeatureUpdateResult struct {
@@ -1051,10 +1058,10 @@ func (u UpdatedFeatures) Error() error {
 	return nil
 }
 
-// UpdateFeatures updates broker-wide finalized features (KIP-584, Kafka 2.7+).
-//
-// UpgradeType values: 1 = upgrade only (default), 2 = safe downgrades only (lossless),
-// 3 = unsafe downgrades (lossy).
+// UpdateFeatures updates cluster-wide finalized features (KIP-584, Kafka
+// 2.7+). To read the current finalized levels, call ApiVersions, pass Raw() of
+// a broker whose Err is nil to kversion.FromApiVersionsResponse, and call
+// EachFinalizedFeature on the result.
 //
 // If validateOnly is true, the request is validated but not performed.
 // validateOnly is sent only to Kafka 3.3+; older brokers apply the update.
@@ -1074,12 +1081,12 @@ func (cl *Client) UpdateFeatures(ctx context.Context, validateOnly bool, updates
 		reqUpdate.MaxVersionLevel = u.MaxVersionLevel
 		reqUpdate.UpgradeType = u.UpgradeType
 		if reqUpdate.UpgradeType == 0 {
-			reqUpdate.UpgradeType = 1 // Kafka rejects 0
+			reqUpdate.UpgradeType = FeatureUpgrade // Kafka rejects 0
 		}
 		// v0 of UpdateFeatures predates UpgradeType and uses
 		// AllowDowngrade instead. Set it so v0 brokers honor a
 		// requested downgrade/delete.
-		reqUpdate.AllowDowngrade = u.UpgradeType >= 2 || u.MaxVersionLevel < 1
+		reqUpdate.AllowDowngrade = u.UpgradeType >= FeatureSafeDowngrade || u.MaxVersionLevel < 1
 		req.FeatureUpdates = append(req.FeatureUpdates, reqUpdate)
 	}
 
