@@ -1641,6 +1641,17 @@ type appendedReq struct {
 func (cxn *brokerCxn) appendReq(req kmsg.Request) (appendedReq, error) {
 	key := req.Key()
 	pooled := cxn.cl.bufPool.get()
+	// The pool can give us a buffer much smaller than a produce request,
+	// and appending the request would then regrow the buffer many times.
+	// We reserve what the request needs: all that we counted if we do not
+	// compress, and otherwise only what compressing cannot shrink.
+	if p, ok := req.(*produceRequest); ok {
+		n := int(p.wireLength)
+		if p.compressor != nil {
+			n = int(cxn.cl.baseProduceRequestLength()) + int(max(p.mergedLength, p.maxBatchLength))
+		}
+		pooled = slices.Grow(pooled, n)
+	}
 	buf := cxn.cl.reqFormatter.AppendRequest(pooled[:0], req, cxn.corrID)
 	if buf == nil {
 		cxn.cl.bufPool.put(pooled)

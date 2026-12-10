@@ -2275,6 +2275,16 @@ type produceRequest struct {
 	// tryAddBatch counts for each batch.
 	wireLength      int32
 	wireLengthLimit int32
+
+	// When we compress, appendReq reserves the request with no topics
+	// plus the larger of these two counts, because nothing more is known
+	// before the batches compress. mergedLength is the count of the
+	// batches whose records are already compressed, which AppendTo
+	// appends as they are. maxBatchLength is the largest count of any
+	// other batch, which AppendTo appends uncompressed and then
+	// compresses in place.
+	mergedLength   int32
+	maxBatchLength int32
 }
 
 type produceMetrics map[string]map[int32]ProduceBatchMetrics
@@ -2386,6 +2396,11 @@ func (p *produceRequest) tryAddBatch(produceVersion int32, recBuf *recBuf, batch
 
 	batch.frozen = true
 	p.wireLength += batchWireLength
+	if batch.stream != nil {
+		p.mergedLength += batchWireLength
+	} else {
+		p.maxBatchLength = max(p.maxBatchLength, batchWireLength)
+	}
 	p.batches.addBatch(
 		recBuf.topic,
 		recBuf.topicID,
