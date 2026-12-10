@@ -44,7 +44,7 @@ type FindCoordinatorResponse struct {
 	Host       string // Host is the host of the coordinator for this key.
 	Port       int32  // Port is the port of the coordinator for this key.
 	Err        error  // Err is any error encountered when requesting the coordinator.
-	ErrMessage string // ErrMessage a potential extra message describing any error.
+	ErrMessage string // ErrMessage is a potential extra message describing any error.
 }
 
 // FindCoordinatorResponses contains responses to finding coordinators for
@@ -555,7 +555,7 @@ type DescribedUserSCRAM struct {
 	User       string     // User is the user this described user credential is for.
 	CredInfos  []CredInfo // CredInfos contains SCRAM mechanisms the user has passwords for.
 	Err        error      // Err is any error encountered when describing the user.
-	ErrMessage string     // ErrMessage a potential extra message describing any error.
+	ErrMessage string     // ErrMessage is a potential extra message describing any error.
 }
 
 // DescribedUserSCRAMs contains described user SCRAM credentials keyed by user.
@@ -673,7 +673,7 @@ type UpsertSCRAM struct {
 type AlteredUserSCRAM struct {
 	User       string // User is the username that was altered.
 	Err        error  // Err is any error encountered when altering the user.
-	ErrMessage string // ErrMessage a potential extra message describing any error.
+	ErrMessage string // ErrMessage is a potential extra message describing any error.
 }
 
 // AlteredUserSCRAMs contains altered user SCRAM credentials keyed by user.
@@ -836,7 +836,7 @@ type ElectLeadersResult struct {
 	Partition  int32           // Partition is the partition this result is for.
 	How        ElectLeadersHow // How is the type of election that was performed.
 	Err        error           // Err is non-nil if electing this partition's leader failed, such as the partition not existing or the preferred leader is not available and you used ElectPreferredReplica.
-	ErrMessage string          // ErrMessage a potential extra message describing any error.
+	ErrMessage string          // ErrMessage is a potential extra message describing any error.
 }
 
 // ElectLeadersResults contains per-topic, per-partition results for an elect

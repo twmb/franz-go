@@ -91,17 +91,17 @@ func (ds DescribedProducers) Each(fn func(DescribedProducer)) {
 	}
 }
 
-// DescribedProducersPartition is a partition whose producer's were described.
+// DescribedProducersPartition is a partition whose producers were described.
 type DescribedProducersPartition struct {
 	Leader          int32              // Leader is the leader broker for this topic / partition.
-	Topic           string             // Topic is the topic whose producer's were described.
-	Partition       int32              // Partition is the partition whose producer's were described.
-	ActiveProducers DescribedProducers // ActiveProducers are producer's actively transactionally producing to this partition.
+	Topic           string             // Topic is the topic whose producers were described.
+	Partition       int32              // Partition is the partition whose producers were described.
+	ActiveProducers DescribedProducers // ActiveProducers are producers actively transactionally producing to this partition.
 	Err             error              // Err is non-nil if describing this partition failed.
-	ErrMessage      string             // ErrMessage a potential extra message describing any error.
+	ErrMessage      string             // ErrMessage is a potential extra message describing any error.
 }
 
-// DescribedProducersPartitions contains partitions whose producer's were described.
+// DescribedProducersPartitions contains partitions whose producers were described.
 type DescribedProducersPartitions map[int32]DescribedProducersPartition
 
 // Sorted returns the described partitions sorted by topic and partition.
@@ -146,13 +146,13 @@ func (ds DescribedProducersPartitions) EachProducer(fn func(DescribedProducer)) 
 	}
 }
 
-// DescribedProducersTopic contains topic partitions whose producer's were described.
+// DescribedProducersTopic contains topic partitions whose producers were described.
 type DescribedProducersTopic struct {
-	Topic      string                       // Topic is the topic whose producer's were described.
-	Partitions DescribedProducersPartitions // Partitions are partitions whose producer's were described.
+	Topic      string                       // Topic is the topic whose producers were described.
+	Partitions DescribedProducersPartitions // Partitions are partitions whose producers were described.
 }
 
-// DescribedProducersTopics contains topics whose producer's were described.
+// DescribedProducersTopics contains topics whose producers were described.
 type DescribedProducersTopics map[string]DescribedProducersTopic
 
 // Sorted returns the described topics sorted by topic.

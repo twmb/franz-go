@@ -51,7 +51,7 @@ type DescribedConfig struct {
 	Type       ConfigResourceType // Type is the resource type, which matters only when one DescribeConfigs call describes resources of different types with the same name.
 	Configs    []Config           // Configs are the configs for this resource.
 	Err        error              // Err is any error preventing configs from loading (such as an unknown topic).
-	ErrMessage string             // ErrMessage a potential extra message describing any error.
+	ErrMessage string             // ErrMessage is a potential extra message describing any error.
 }
 
 // DescribedConfigs contains the configuration values for many resources.
@@ -220,7 +220,7 @@ type AlterConfigsResponse struct {
 	Name       string             // Name is the name of this resource (a topic, a broker number, a client metrics resource, or a group).
 	Type       ConfigResourceType // Type is the resource type, which matters only when one AlterConfigs call alters resources of different types with the same name.
 	Err        error              // Err is non-nil if the config could not be altered.
-	ErrMessage string             // ErrMessage a potential extra message describing any error.
+	ErrMessage string             // ErrMessage is a potential extra message describing any error.
 }
 
 // AlterConfigsResponses contains responses for many alterations.
@@ -471,7 +471,7 @@ func (cl *Client) AlterBrokerConfigsState(ctx context.Context, configs []AlterCo
 	return cl.alterConfigsState(ctx, false, configs, kmsg.ConfigResourceTypeBroker, brokerNames(brokers))
 }
 
-// ValidateAlterBrokerConfigsState validates an AlterBrokerconfigsState for the
+// ValidateAlterBrokerConfigsState validates an AlterBrokerConfigsState for the
 // given brokers.
 //
 // This returns exactly what AlterBrokerConfigsState returns, but does not actually
