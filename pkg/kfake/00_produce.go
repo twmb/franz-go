@@ -3,7 +3,9 @@ package kfake
 import (
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"hash/crc32"
+	"strings"
 	"time"
 
 	"github.com/twmb/franz-go/pkg/kerr"
@@ -63,6 +65,9 @@ func (c *Cluster) handleProduce(creq *clientReq) (kmsg.Response, error) {
 		p int32
 	}
 	answered := make(map[tpidp]int)
+	// donep answers a partition. errMsg is "" wherever Kafka sends only the
+	// error code, except that an ACL denial or a Fault passes the name of
+	// its error, such as TOPIC_AUTHORIZATION_FAILED.
 	donep := func(t kmsg.ProduceRequestTopic, p kmsg.ProduceRequestTopicPartition, errCode int16, errMsg string) *kmsg.ProduceResponseTopicPartition {
 		ps := tdone[id(t)]
 		if i, ok := answered[tpidp{id(t), p.Partition}]; ok {
@@ -165,7 +170,7 @@ func (c *Cluster) handleProduce(creq *clientReq) (kmsg.Response, error) {
 	switch req.Acks {
 	case -1, 0, 1:
 	default:
-		donets(kerr.InvalidRequiredAcks.Code, "Invalid required acks.")
+		donets(kerr.InvalidRequiredAcks.Code, "")
 		return toresp()
 	}
 
@@ -179,7 +184,7 @@ func (c *Cluster) handleProduce(creq *clientReq) (kmsg.Response, error) {
 						donep(rt, rp, e.Code, e.Message)
 						continue
 					}
-					donep(rt, rp, kerr.UnknownTopicID.Code, "Unknown topic ID.")
+					donep(rt, rp, kerr.UnknownTopicID.Code, "")
 				}
 				continue
 			}
@@ -200,7 +205,7 @@ func (c *Cluster) handleProduce(creq *clientReq) (kmsg.Response, error) {
 				}
 			}
 			if !ok {
-				donep(rt, rp, kerr.UnknownTopicOrPartition.Code, "Unknown topic or partition.")
+				donep(rt, rp, kerr.UnknownTopicOrPartition.Code, "")
 				continue
 			}
 			// Kafka answers INVALID_RECORD for empty records before it
@@ -212,7 +217,7 @@ func (c *Cluster) handleProduce(creq *clientReq) (kmsg.Response, error) {
 				continue
 			}
 			if pd.leader != b {
-				p := donep(rt, rp, kerr.NotLeaderForPartition.Code, "Not leader for partition.")
+				p := donep(rt, rp, kerr.NotLeaderForPartition.Code, "")
 				p.CurrentLeader.LeaderID = pd.leader.node
 				p.CurrentLeader.LeaderEpoch = pd.epoch
 				includeBrokers = true
@@ -221,21 +226,21 @@ func (c *Cluster) handleProduce(creq *clientReq) (kmsg.Response, error) {
 
 			// Check message size before parsing
 			if len(rp.Records) > maxMessageBytes {
-				fail(rt, rp, pd, kerr.MessageTooLarge.Code, "The message is too large.")
+				fail(rt, rp, pd, kerr.MessageTooLarge.Code, "")
 				continue
 			}
 
 			var b kmsg.RecordBatch
 			if err := b.ReadFrom(rp.Records); err != nil {
-				fail(rt, rp, pd, kerr.CorruptMessage.Code, "Corrupt message.")
+				fail(rt, rp, pd, kerr.CorruptMessage.Code, "")
 				continue
 			}
 			if b.FirstOffset != 0 {
-				fail(rt, rp, pd, kerr.InvalidRecord.Code, "First offset in batch must be zero.")
+				fail(rt, rp, pd, kerr.InvalidRecord.Code, "")
 				continue
 			}
 			if int(b.Length) != len(rp.Records)-12 {
-				fail(rt, rp, pd, kerr.CorruptMessage.Code, "Batch length mismatch.")
+				fail(rt, rp, pd, kerr.CorruptMessage.Code, "")
 				continue
 			}
 			// PartitionLeaderEpoch is not validated: real Kafka brokers
@@ -243,32 +248,32 @@ func (c *Cluster) handleProduce(creq *clientReq) (kmsg.Response, error) {
 			// send different values (franz-go sends -1, Sarama sends 0).
 
 			if b.Magic != 2 {
-				fail(rt, rp, pd, kerr.CorruptMessage.Code, "Unsupported message format version.")
+				fail(rt, rp, pd, kerr.CorruptMessage.Code, "")
 				continue
 			}
 			if b.CRC != int32(crc32.Checksum(rp.Records[21:], crc32c)) { // crc starts at byte 21
-				fail(rt, rp, pd, kerr.CorruptMessage.Code, "CRC mismatch.")
+				fail(rt, rp, pd, kerr.CorruptMessage.Code, "")
 				continue
 			}
 			attrs := uint16(b.Attributes)
 			if attrs&0x0020 != 0 {
-				fail(rt, rp, pd, kerr.InvalidRecord.Code, "Client cannot send control batches.")
+				fail(rt, rp, pd, kerr.InvalidRecord.Code, "")
 				continue
 			}
 			if attrs&0x0007 > 4 {
-				fail(rt, rp, pd, kerr.CorruptMessage.Code, "Invalid compression type.")
+				fail(rt, rp, pd, kerr.CorruptMessage.Code, "")
 				continue
 			}
 			if b.LastOffsetDelta != b.NumRecords-1 {
-				fail(rt, rp, pd, kerr.InvalidRecord.Code, "Last offset delta mismatch.")
+				fail(rt, rp, pd, kerr.InvalidRecord.Code, "")
 				continue
 			}
 
 			// Compaction keeps the last record for each key, so
 			// Kafka rejects a record with no key on a compacted
-			// topic.
+			// topic. Both messages below are Kafka's exact text.
 			if compacted {
-				const msg = "Compacted topic cannot accept message without key."
+				msg := fmt.Sprintf("Compacted topic cannot accept message without key in topic partition %s-%d", rt.Topic, rp.Partition)
 				var recErrs []kmsg.ProduceResponseTopicPartitionErrorRecord
 				var i int32
 				if err := forEachBatchRecord(b, func(rec kmsg.Record) bool {
@@ -284,11 +289,16 @@ func (c *Cluster) handleProduce(creq *clientReq) (kmsg.Response, error) {
 					fail(rt, rp, pd, kerr.InvalidRecord.Code, "") // as Kafka answers a record it cannot read
 					continue
 				} else if err != nil {
-					fail(rt, rp, pd, kerr.CorruptMessage.Code, "Corrupt message.")
+					fail(rt, rp, pd, kerr.CorruptMessage.Code, "")
 					continue
 				}
 				if len(recErrs) > 0 {
-					sp := fail(rt, rp, pd, kerr.InvalidRecord.Code, msg)
+					var shown []string
+					for _, re := range recErrs[:min(len(recErrs), 3)] {
+						shown = append(shown, fmt.Sprintf("RecordError(batchIndex=%d, message='%s')", re.RelativeOffset, msg))
+					}
+					batchMsg := fmt.Sprintf("One or more records have been rejected due to %d record errors in total, and only showing the first three errors at most: [%s]", len(recErrs), strings.Join(shown, ", "))
+					sp := fail(rt, rp, pd, kerr.InvalidRecord.Code, batchMsg)
 					if req.Version >= 8 {
 						sp.ErrorRecords = recErrs
 					}
@@ -304,7 +314,7 @@ func (c *Cluster) handleProduce(creq *clientReq) (kmsg.Response, error) {
 			// already.
 			if !compacted {
 				if n, err := batchRecordCount(b); err != nil && !errors.Is(err, errCorruptRecord) {
-					fail(rt, rp, pd, kerr.CorruptMessage.Code, "Corrupt message.")
+					fail(rt, rp, pd, kerr.CorruptMessage.Code, "")
 					continue
 				} else if err != nil || n != int(b.NumRecords) {
 					fail(rt, rp, pd, kerr.InvalidRecord.Code, "") // as Kafka answers a record it cannot read
@@ -332,7 +342,7 @@ func (c *Cluster) handleProduce(creq *clientReq) (kmsg.Response, error) {
 
 			// Transactional batches must have a valid producer ID
 			if txnal && b.ProducerID < 0 {
-				fail(rt, rp, pd, kerr.InvalidProducerIDMapping.Code, "Invalid producer ID mapping for transactional batch.")
+				fail(rt, rp, pd, kerr.InvalidProducerIDMapping.Code, "")
 				continue
 			}
 
