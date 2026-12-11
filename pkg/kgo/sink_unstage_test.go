@@ -66,7 +66,7 @@ func bufferOne(t *testing.T, r *recBuf) *recBatch {
 
 func stageOne(t *testing.T, s *sink) *produceRequest {
 	t.Helper()
-	req, _, _ := s.createReq(5, 0)
+	req, _, _ := s.createReq(5, 0, nil)
 	if n := len(req.batches.bs); n != 1 {
 		t.Fatalf("createReq staged %d topics, expected 1", n)
 	}
@@ -154,7 +154,7 @@ func TestCanceledProduceRequestNotFailing(t *testing.T) {
 	}
 }
 
-func TestCreateReqSkipsPendingSeqResetWithInflight(t *testing.T) {
+func TestCreateReqSkipsWhileInflight(t *testing.T) {
 	t.Parallel()
 
 	cl, s, r := sinkHarness(t)
@@ -164,13 +164,19 @@ func TestCreateReqSkipsPendingSeqResetWithInflight(t *testing.T) {
 	r.okOnSink = true
 	bufferOne(t, r)
 
+	// b0 went to the nil broker; a replaced broker must wait b0 out, or
+	// Kafka could read b1 on the new connection first, out of sequence.
+	if req, _, _ := s.createReq(5, 0, new(broker)); len(req.batches.bs) != 0 {
+		t.Fatal("createReq staged a batch for another broker while a batch was inflight")
+	}
+
 	// A sequence reset lands (resetAllProducerSequences) while b0 is still
 	// inflight. Staging b1 now would ship a nonzero sequence under the new
 	// producer id, so createReq must skip the recBuf entirely.
 	r.mu.Lock()
 	r.needSeqReset = true
 	r.mu.Unlock()
-	req, _, _ := s.createReq(5, 0)
+	req, _, _ := s.createReq(5, 0, nil)
 	if len(req.batches.bs) != 0 {
 		t.Fatal("createReq staged a batch while a seq reset was pending with inflight batches")
 	}

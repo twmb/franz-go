@@ -286,7 +286,7 @@ func TestMergeStagesOnFreshSink(t *testing.T) {
 	r.sink = fresh
 	r.mu.Unlock()
 	fresh.addRecBuf(r)
-	req, _, _ := fresh.createReq(5, 0)
+	req, _, _ := fresh.createReq(5, 0, nil)
 	if len(req.batches.bs) != 1 {
 		t.Fatalf("fresh sink staged %d topics, want the merged batch", len(req.batches.bs))
 	}
@@ -320,14 +320,14 @@ func TestMergeUnsupportedWaitsForInflight(t *testing.T) {
 		t.Fatal("backlog behind the inflight batch did not merge")
 	}
 	s.produceVersion.Store(5) // as after a move to a broker below zstd's v7
-	if req, _, _ := s.createReq(5, 0); len(req.batches.bs) != 0 || r.batches == nil {
+	if req, _, _ := s.createReq(5, 0, nil); len(req.batches.bs) != 0 || r.batches == nil {
 		t.Fatal("createReq staged or failed the merged batch behind an inflight batch")
 	}
 	r.mu.Lock()
 	r.cl.finishBatch(b0, 5, 0, 0, nil)
 	b0.decInflight()
 	r.mu.Unlock()
-	if req, _, _ := s.createReq(5, 0); len(req.batches.bs) != 0 || r.batches != nil {
+	if req, _, _ := s.createReq(5, 0, nil); len(req.batches.bs) != 0 || r.batches != nil {
 		t.Fatal("createReq did not fail the merged batch once it was the head")
 	}
 }
