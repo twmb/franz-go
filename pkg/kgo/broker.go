@@ -1078,13 +1078,27 @@ func (b *broker) shouldRetryImmediateEOF() bool {
 	if b.cl.cfg.alwaysRetryEOF {
 		return true
 	}
+	return startedUnderMinuteAgo(&b.firstReadEOFAt) && b.cl.brokerAnswered.Load()
+}
+
+// Until a broker has answered, an Authenticate error more likely means bad
+// SASL config than a token service failing briefly. A credential source
+// failing for longer than a minute likely has a problem the user should see,
+// such as revoked credentials.
+func (cl *Client) shouldRetryAuthenticateErr() bool {
+	return startedUnderMinuteAgo(&cl.authenticateFailedAt) && cl.brokerAnswered.Load()
+}
+
+// Sets start to now if it is 0, and returns whether start (unix nanos) is
+// less than a minute ago.
+func startedUnderMinuteAgo(start *atomic.Int64) bool {
 	now := time.Now().UnixNano()
-	at := b.firstReadEOFAt.Load()
+	at := start.Load()
 	if at == 0 {
-		b.firstReadEOFAt.CompareAndSwap(0, now)
+		start.CompareAndSwap(0, now)
 		at = now
 	}
-	return b.cl.brokerAnswered.Load() && now-at < int64(time.Minute)
+	return now-at < int64(time.Minute)
 }
 
 // A retried EOF is likely a restarting broker; a TLS or SASL warning would
@@ -1255,7 +1269,8 @@ func (cxn *brokerCxn) init(isProduceCxn bool, tries int) error {
 	}
 
 	if err := cxn.sasl(); err != nil {
-		if !errors.Is(err, ErrClientClosed) && !errors.Is(err, errSASLFallback) && !isRetryableBrokerErr(err) {
+		_, authErr := errors.AsType[*errSASLAuthenticate](err) // retryable, but still worth an error log
+		if !errors.Is(err, ErrClientClosed) && !errors.Is(err, errSASLFallback) && (authErr || !isRetryableBrokerErr(err)) {
 			cxn.cl.cfg.logger.Log(LogLevelError, "unable to initialize sasl", "broker", logID(cxn.b.meta.NodeID), "err", err)
 		}
 		return err
@@ -1487,8 +1502,12 @@ func (cxn *brokerCxn) sasl() error {
 func (cxn *brokerCxn) doSasl(authenticate bool) error {
 	session, clientWrite, err := cxn.mechanism.Authenticate(cxn.cl.ctx, cxn.addr)
 	if err != nil {
+		if cxn.cl.shouldRetryAuthenticateErr() {
+			return &errSASLAuthenticate{err}
+		}
 		return err
 	}
+	cxn.cl.authenticateFailedAt.Store(0)
 	if len(clientWrite) == 0 {
 		return fmt.Errorf("unexpected server-write sasl with mechanism %s", cxn.mechanism.Name())
 	}

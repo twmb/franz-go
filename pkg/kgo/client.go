@@ -91,10 +91,13 @@ type Client struct {
 	sawPreferredReplica atomic.Bool
 
 	// Until a broker answers something other than ApiVersions, we do not
-	// retry first-read EOFs. This is on the client, not a broker: one
-	// broker's answer shows the client's config works for every broker,
-	// including brokers we have not talked to yet.
+	// retry first-read EOFs or SASL Authenticate errors. This is on the
+	// client, not a broker: one broker's answer shows the client's config
+	// works for every broker, including brokers we have not talked to yet.
 	brokerAnswered atomic.Bool
+
+	// When Authenticate errors began (unix nanos), or 0.
+	authenticateFailedAt atomic.Int64
 
 	metrics metrics
 
