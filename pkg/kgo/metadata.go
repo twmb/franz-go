@@ -251,12 +251,25 @@ func (cl *Client) blockingMetadataFn(fn func()) {
 	}
 }
 
+// How long metadata requests must keep failing with a fatal error before
+// records fail and polls get the error, since one failure can pass on its
+// own (a broker shutting down, a connection rate limit). A little under the
+// 5s default MetadataMinAge, so a misconfigured client fails at its second
+// try.
+const fatalMetadataErrAfter = 4500 * time.Millisecond
+
+func isFatalMetadataErr(err error) bool {
+	netErr, retryableErr := classifyLoadErr(err)
+	return err != nil && !netErr && !retryableErr
+}
+
 // updateMetadataLoop updates metadata whenever the update ticker ticks,
 // or whenever deliberately triggered.
 func (cl *Client) updateMetadataLoop() {
 	defer close(cl.metadone)
 	var consecutiveErrors int
 	var lastAt time.Time
+	var fatalSince time.Time // when requests began failing fatally
 
 	ticker := time.NewTicker(cl.cfg.metadataMaxAge)
 	defer ticker.Stop()
@@ -319,6 +332,11 @@ loop:
 
 		retryWhy, err := cl.updateMetadata()
 		lastAt = time.Now()
+		if !isFatalMetadataErr(err) {
+			fatalSince = time.Time{}
+		} else if fatalSince.IsZero() {
+			fatalSince = lastAt
+		}
 		if err == nil {
 			cl.pruneSinksAndSources()
 		}
@@ -373,6 +391,11 @@ loop:
 		}
 
 		consecutiveErrors++
+		if !fatalSince.IsZero() && lastAt.Sub(fatalSince) >= fatalMetadataErrAfter {
+			cl.bumpMetadataFailForTopics(cl.producer.topics.load(), err)
+			cl.failUnknownTopics(err)
+			cl.consumer.addMetadataErr(err)
+		}
 		// We sleep a bit in case the max metadata age is very small;
 		// typically this sleep is inconsequential.
 		after := time.NewTimer(cl.cfg.retryBackoff(consecutiveErrors))
@@ -406,14 +429,9 @@ func (cl *Client) updateMetadata() (retryWhy multiUpdateWhy, err error) {
 		reqTopics       []string
 	)
 	c := &cl.consumer
-	switch {
-	case c.g != nil:
-		tpsConsumer = c.g.tps
+	tpsConsumer = c.tps()
+	if c.g != nil {
 		groupExternal = c.g.loadExternal()
-	case c.s != nil:
-		tpsConsumer = c.s.tps
-	case c.d != nil:
-		tpsConsumer = c.d.tps
 	}
 
 	if !all {
@@ -435,13 +453,12 @@ func (cl *Client) updateMetadata() (retryWhy multiUpdateWhy, err error) {
 		}
 	}
 
-	// If the user has auto topic creation while producing AND is consuming
-	// via regex, we need to send a separate metadata request with unknown
-	// produce topics before our standard metadata request. The standard
-	// metadata request is sent with a nil Topics field (requesting all),
-	// which prevents us from ever creating the topics.
-	var unknownCreateResp map[string]*metadataTopic
-	if all && cl.cfg.allowAutoTopicCreation {
+	// If we are consuming via regex, we request all topics, which never
+	// creates a topic and leaves out a topic that does not exist or that
+	// we may not describe, so we first name the unknown produce topics to
+	// get the broker's answer for each.
+	var unknownResp map[string]*metadataTopic
+	if all {
 		// We must not issue the request with unknownTopicsMu locked:
 		// on failure, bumpMetadataFailForTopics locks it.
 		cl.producer.unknownTopicsMu.Lock()
@@ -449,36 +466,28 @@ func (cl *Client) updateMetadata() (retryWhy multiUpdateWhy, err error) {
 		cl.producer.unknownTopicsMu.Unlock()
 
 		if len(unknownTopics) > 0 {
-			var err error
-			unknownCreateResp, err = cl.fetchTopicMetadata(false, unknownTopics, false) // prune: no; unknown produce topics only, the fetch below covers the rest
-			if err != nil {
-				// We bump all produce topics even though we
-				// only explicitly requested unknown ones; this
-				// is a general request failure and we want to
-				// note it (also this is simpler...).
-				cl.bumpMetadataFailForTopics(
-					tpsProducerLoad,
-					err,
-				)
-			}
+			// The fetch below bumps on a failure, so we do not
+			// count one failed update twice.
+			unknownResp, _ = cl.fetchTopicMetadata(false, unknownTopics, false) // prune: no; unknown produce topics only, the fetch below covers the rest
 		}
 	}
 
 	latest, err := cl.fetchTopicMetadata(all, reqTopics, true) // prune: yes; everything we track, so anything else is unwanted
 	if err != nil {
-		cl.bumpMetadataFailForTopics( // bump load failures for all topics
-			tpsProducerLoad,
-			err,
-		)
+		// Loaded topics' records fail on a fatal error only once the
+		// error lasts (updateMetadataLoop); records waiting on a new
+		// topic still count the error as a try.
+		requested := tpsProducerLoad
+		if isFatalMetadataErr(err) {
+			requested = nil
+		}
+		cl.bumpMetadataFailForTopics(requested, err)
 		return nil, err
 	}
 	groupExternal.updateLatest(latest)
 
-	// If regex consuming AND we issued a metadata request to forcefully
-	// create topics, we merge any topics missing into the all-request from
-	// the create-request. It is possible we want to keep failed creation
-	// errors.
-	for t, mt := range unknownCreateResp {
+	// The all-topics response left out the topics we named above.
+	for t, mt := range unknownResp {
 		if _, ok := latest[t]; !ok {
 			latest[t] = mt
 		}
@@ -558,7 +567,7 @@ func (cl *Client) updateMetadata() (retryWhy multiUpdateWhy, err error) {
 	if cl.consumer.s != nil {
 		consumerKind = partitionKindShare
 	}
-	var missingProduceTopics []*topicPartitions
+	var missingProduceTopics []string
 	for _, m := range []struct {
 		priors map[string]*topicPartitions
 		kind   partitionKind
@@ -570,7 +579,7 @@ func (cl *Client) updateMetadata() (retryWhy multiUpdateWhy, err error) {
 			newParts, exists := latest[topic]
 			if !exists {
 				if m.kind == partitionKindProduce {
-					missingProduceTopics = append(missingProduceTopics, priorParts)
+					missingProduceTopics = append(missingProduceTopics, topic)
 				}
 				continue
 			}
@@ -590,18 +599,21 @@ func (cl *Client) updateMetadata() (retryWhy multiUpdateWhy, err error) {
 	// then it is possible in a rare scenario for the broker to not return
 	// a topic that actually does exist and that we previously received a
 	// metadata response for. This is handled above for consuming, we now
-	// handle it the same way for consuming.
+	// handle it the same way for producing. A topic we have never loaded
+	// has no name in its data, so we use the map key.
 	if len(missingProduceTopics) > 0 {
 		var bumpFail []string
-		for _, tps := range missingProduceTopics {
+		for _, topic := range missingProduceTopics {
 			if all {
-				if td := tps.load(); td.when != 0 && time.Since(time.Unix(td.when, 0)) > cl.cfg.missingTopicDelete {
-					bumpFail = append(bumpFail, td.topic)
-				} else {
-					retryWhy.add(td.topic, -1, errMissingTopic)
+				td := tpsProducerLoad[topic].load()
+				switch {
+				case td.when != 0 && time.Since(time.Unix(td.when, 0)) > cl.cfg.missingTopicDelete:
+					bumpFail = append(bumpFail, topic)
+				case len(td.partitions) > 0 || cl.producer.waitingOn(topic): // a topic that never loaded and has no records waiting needs no retry
+					retryWhy.add(topic, -1, errMissingTopic)
 				}
 			} else {
-				bumpFail = append(bumpFail, tps.load().topic)
+				bumpFail = append(bumpFail, topic)
 			}
 		}
 		if len(bumpFail) > 0 {
@@ -898,7 +910,11 @@ func (cl *Client) mergeTopicPartitions(
 		} else if !kerr.IsRetriable(r.loadErr) || cl.cfg.keepRetryableFetchErrors {
 			cl.consumer.addFakeReadyForDraining(topic, -1, r.loadErr, "metadata refresh has a load error on this entire topic")
 		}
-		retryWhy.add(topic, -1, r.loadErr)
+		// A new produce to a never-loaded topic triggers an update, so
+		// such a topic with nothing waiting needs no retry.
+		if !isProduce || len(lv.partitions) > 0 || cl.producer.waitingOn(topic) {
+			retryWhy.add(topic, -1, r.loadErr)
+		}
 		return
 	}
 

@@ -487,52 +487,112 @@ func TestIssue906(t *testing.T) {
 	}
 }
 
-// With AllowAutoTopicCreation and a regex consumer, the metadata loop first
-// sends a request naming the unknown produce topics, so the broker creates
-// them. If that request fails, the loop must keep running and the produce
-// must still succeed. One failure is enough: the request is the first on its
-// connection, and kgo does not retry an EOF on a connection's first read.
-func TestAutoCreateRegexMetadataFailure(t *testing.T) {
+// A produce to a topic that does not exist. A regex consumer names unknown
+// produce topics in a separate request: with auto creation, a failure of that
+// request must not stop the produce; without, the produce fails with
+// UNKNOWN_TOPIC_OR_PARTITION. Once nothing waits on the topic, the client
+// stops requesting it, and a later produce must trigger a request itself.
+func TestProduceToUnknownTopic(t *testing.T) {
 	t.Parallel()
 	const testTopic = "bar"
 
-	c := newCluster(t, NumBrokers(1), AllowAutoTopicCreation())
+	for _, tc := range []struct {
+		name         string
+		regex        bool
+		autoCreate   bool
+		produceAgain bool // create the topic and produce again, within MetadataMinAge of the last update
+	}{
+		{"regex, auto create", true, true, false},
+		{"regex", true, false, false},
+		{"no regex", false, false, false},
+		{"no regex, produce again", false, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			minAge := 50 * time.Millisecond // requests that do not stop come this often
+			if tc.produceAgain {
+				minAge = 2 * time.Second
+			}
+			opts := []kgo.Opt{kgo.MetadataMinAge(minAge)}
+			if tc.regex {
+				opts = append(opts, kgo.ConsumeTopics("^foo.*"), kgo.ConsumeRegex())
+			}
+			autoCreate := tc.autoCreate
+			var c *Cluster
+			if autoCreate {
+				c = newCluster(t, NumBrokers(1), AllowAutoTopicCreation())
+				c.ControlKey(int16(kmsg.Metadata), func(kreq kmsg.Request) (kmsg.Response, error, bool) {
+					c.KeepControl()
+					req := kreq.(*kmsg.MetadataRequest)
+					if len(req.Topics) != 1 || req.Topics[0].Topic == nil || *req.Topics[0].Topic != testTopic {
+						return nil, nil, false
+					}
+					c.DropControl()
+					return nil, errors.New("closing the connection"), true
+				})
+				opts = append(opts, kgo.AllowAutoTopicCreation())
+			} else {
+				c = newCluster(t, NumBrokers(1))
+			}
+			var metadataReqs atomic.Int64
+			c.ControlKey(int16(kmsg.Metadata), func(kmsg.Request) (kmsg.Response, error, bool) {
+				c.KeepControl()
+				metadataReqs.Add(1)
+				return nil, nil, false
+			})
 
-	c.ControlKey(int16(kmsg.Metadata), func(kreq kmsg.Request) (kmsg.Response, error, bool) {
-		c.KeepControl()
-		req := kreq.(*kmsg.MetadataRequest)
-		if len(req.Topics) != 1 || req.Topics[0].Topic == nil || *req.Topics[0].Topic != testTopic {
-			return nil, nil, false
-		}
-		c.DropControl()
-		return nil, errors.New("closing the connection"), true
-	})
+			client, err := kgo.NewClient(append(opts, kgo.SeedBrokers(c.ListenAddrs()...))...)
+			if err != nil {
+				t.Fatal(err)
+			}
 
-	client, err := kgo.NewClient(
-		kgo.SeedBrokers(c.ListenAddrs()...),
-		kgo.ConsumeTopics("^foo.*"),
-		kgo.ConsumeRegex(),
-		kgo.AllowAutoTopicCreation(),
-	)
-	if err != nil {
-		t.Fatal(err)
+			// If the metadata loop deadlocks, Produce and Close never
+			// return, so we produce in a goroutine and close only once
+			// the produce returns.
+			produced := make(chan error, 1)
+			go func() {
+				produced <- client.ProduceSync(context.Background(), &kgo.Record{Topic: testTopic, Value: []byte("v")}).FirstErr()
+			}()
+			select {
+			case err := <-produced:
+				if autoCreate && err != nil {
+					t.Fatalf("unable to produce: %v", err)
+				}
+				if !autoCreate && !errors.Is(err, kerr.UnknownTopicOrPartition) {
+					t.Fatalf("produce error = %v, want %v", err, kerr.UnknownTopicOrPartition)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("produce did not return")
+			}
+			if !autoCreate {
+				// Retries after the failed produce come at most 250ms
+				// apart, so 400ms with no request means requests stopped.
+				for prev, deadline := int64(-1), time.Now().Add(5*time.Second); ; {
+					n := metadataReqs.Load()
+					if n == prev {
+						break
+					}
+					if time.Now().After(deadline) {
+						t.Fatal("metadata requests did not stop after the produce failed")
+					}
+					prev = n
+					time.Sleep(400 * time.Millisecond)
+				}
+			}
+			if tc.produceAgain {
+				if err := c.CreateTopic(testTopic, 1, nil); err != nil {
+					t.Fatal(err)
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				err := client.ProduceSync(ctx, &kgo.Record{Topic: testTopic, Value: []byte("v")}).FirstErr()
+				cancel()
+				if err != nil {
+					t.Errorf("produce after creating the topic: %v", err)
+				}
+			}
+			client.Close()
+		})
 	}
-
-	// If the metadata loop deadlocks, Produce and Close never return, so
-	// we produce in a goroutine and close only on success.
-	produced := make(chan error, 1)
-	go func() {
-		produced <- client.ProduceSync(context.Background(), &kgo.Record{Topic: testTopic, Value: []byte("v")}).FirstErr()
-	}()
-	select {
-	case err := <-produced:
-		if err != nil {
-			t.Fatalf("unable to produce: %v", err)
-		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("produce hung: the metadata loop is deadlocked")
-	}
-	client.Close()
 }
 
 func TestIssueTimestampInclusivity(t *testing.T) {
@@ -6130,7 +6190,8 @@ func TestKadmLogDirsRetriedShard(t *testing.T) {
 		}
 	}
 	s := kadm.TopicsSet{"t": {0: {}, 1: {}}}
-	// Open the connection to broker 0 first: kgo does not retry an EOF on a connection's first read.
+	// Open the connection to broker 0 first, so the EOF from the close
+	// below is not on that connection's first read.
 	dirs, err := adm.DescribeAllLogDirs(ctx, s)
 	if err != nil {
 		t.Fatal(err)

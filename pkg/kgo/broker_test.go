@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -32,6 +33,21 @@ func (c *readSignalConn) Read(p []byte) (int, error) {
 	return c.Conn.Read(p)
 }
 
+// Returns a connection to b over conn, for tests that drive handleResp.
+func pipeCxn(cl *Client, b *broker, conn net.Conn) *brokerCxn {
+	cxn := &brokerCxn{
+		conn:   conn,
+		cl:     cl,
+		b:      b,
+		addr:   b.addr,
+		deadCh: make(chan struct{}),
+
+		unwatchClientCtx: func() bool { return true },
+	}
+	cxn.br = bufio.NewReader(conn)
+	return cxn
+}
+
 func TestRetiredBrokerConnectionClassifiedAsDead(t *testing.T) {
 	t.Parallel()
 
@@ -46,19 +62,7 @@ func TestRetiredBrokerConnectionClassifiedAsDead(t *testing.T) {
 	cfg.logger = logger
 	cl := &Client{cfg: cfg, ctx: ctx}
 	b := cl.newBroker(1, "127.0.0.1", 9092, nil)
-	cxn := &brokerCxn{
-		conn: &readSignalConn{
-			Conn:        clientConn,
-			readStarted: make(chan struct{}),
-		},
-		cl:     cl,
-		b:      b,
-		addr:   b.addr,
-		deadCh: make(chan struct{}),
-
-		unwatchClientCtx: func() bool { return true },
-	}
-	cxn.br = bufio.NewReader(cxn.conn)
+	cxn := pipeCxn(cl, b, &readSignalConn{Conn: clientConn, readStarted: make(chan struct{})})
 	b.cxnFetch = cxn
 
 	errCh := make(chan error, 1)
@@ -99,16 +103,7 @@ func TestRetiredBrokerDoesNotMaskResponseError(t *testing.T) {
 	cfg := defaultCfg()
 	cl := &Client{cfg: cfg, ctx: ctx}
 	b := cl.newBroker(1, "127.0.0.1", 9092, nil)
-	cxn := &brokerCxn{
-		conn:   clientConn,
-		cl:     cl,
-		b:      b,
-		addr:   b.addr,
-		deadCh: make(chan struct{}),
-
-		unwatchClientCtx: func() bool { return true },
-	}
-	cxn.br = bufio.NewReader(cxn.conn)
+	cxn := pipeCxn(cl, b, clientConn)
 	cl.cfg.hooks = hooks{brokerReadHook(cxn.die)}
 
 	writeErrCh := make(chan error, 1)
@@ -146,57 +141,196 @@ func TestRetiredBrokerDoesNotMaskResponseError(t *testing.T) {
 	}
 }
 
-func TestUnexpectedFirstReadStillWarns(t *testing.T) {
+// A first-read EOF is retried once a discovered broker has answered, for at
+// most firstReadEOFRetryLimit per broker, and logged at INFO when retried.
+func TestFirstReadEOFRetry(t *testing.T) {
 	t.Parallel()
 
-	clientConn, serverConn := net.Pipe()
-	t.Cleanup(func() { serverConn.Close() })
+	for _, tc := range []struct {
+		name      string
+		answered  bool          // a discovered broker answered us
+		eofAgo    time.Duration // how long ago this broker's EOFs began; 0 if this EOF is the first
+		always    bool          // AlwaysRetryEOF
+		wantRetry bool
+	}{
+		{"new client", false, 0, false, false},
+		{"discovered broker answered", true, 0, false, true},
+		{"EOFs under the limit", true, firstReadEOFRetryLimit / 2, false, true},
+		{"EOFs over the limit", true, firstReadEOFRetryLimit + time.Second, false, false},
+		{"EOFs over the limit, never answered", false, firstReadEOFRetryLimit + time.Second, false, false},
+		{"AlwaysRetryEOF", false, 0, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clientConn, serverConn := net.Pipe()
+			t.Cleanup(func() { serverConn.Close() })
 
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
+			ctx, cancel := context.WithCancel(context.Background())
+			t.Cleanup(cancel)
 
-	logger := newRingLogger(new(nopLogger), 10)
-	cfg := defaultCfg()
-	cfg.logger = logger
-	cl := &Client{cfg: cfg, ctx: ctx}
-	b := cl.newBroker(1, "127.0.0.1", 9092, nil)
-	cxn := &brokerCxn{
-		conn: &readSignalConn{
-			Conn:        clientConn,
-			readStarted: make(chan struct{}),
-		},
-		cl:     cl,
-		b:      b,
-		addr:   b.addr,
-		deadCh: make(chan struct{}),
+			logger := newRingLogger(new(nopLogger), 10)
+			cfg := defaultCfg()
+			cfg.logger = logger
+			cfg.alwaysRetryEOF = tc.always
+			cl := &Client{cfg: cfg, ctx: ctx}
+			cl.brokerAnswered.Store(tc.answered)
+			b := cl.newBroker(1, "127.0.0.1", 9092, nil)
+			if tc.eofAgo > 0 {
+				b.firstReadEOFAt.Store(time.Now().Add(-tc.eofAgo).UnixNano())
+			}
+			cxn := pipeCxn(cl, b, &readSignalConn{Conn: clientConn, readStarted: make(chan struct{})})
 
-		unwatchClientCtx: func() bool { return true },
+			errCh := make(chan error, 1)
+			go cxn.handleResp(promisedResp{
+				ctx:         ctx,
+				resp:        kmsg.NewPtrFetchResponse(),
+				readEnqueue: time.Now(),
+				promise: func(_ kmsg.Response, err error) {
+					errCh <- err
+				},
+			})
+
+			<-cxn.conn.(*readSignalConn).readStarted
+			serverConn.Close()
+
+			err := <-errCh
+			if _, ok := errors.AsType[*ErrFirstReadEOF](err); !ok {
+				t.Fatalf("unexpected first read error = %v, want *ErrFirstReadEOF", err)
+			}
+			if got := isRetryableBrokerErr(err); got != tc.wantRetry {
+				t.Errorf("retryable = %v, want %v", got, tc.wantRetry)
+			}
+			if got := strings.HasSuffix(err.Error(), "(or the broker is restarting)"); got != tc.wantRetry {
+				t.Errorf("error %q mentions a restarting broker = %v, want %v", err, got, tc.wantRetry)
+			}
+			if !tc.always && b.firstReadEOFAt.Load() == 0 {
+				t.Error("first read EOF did not record when the broker's EOFs began")
+			}
+			wantLevel := LogLevelWarn
+			if tc.wantRetry {
+				wantLevel = LogLevelInfo
+			}
+			for _, entry := range logger.buf {
+				if entry.level == wantLevel && entry.msg == "read from broker errored, killing connection after 0 successful responses (is SASL missing?)" {
+					return
+				}
+			}
+			t.Fatalf("first read EOF did not log the SASL message at level %v", wantLevel)
+		})
 	}
-	cxn.br = bufio.NewReader(cxn.conn)
 
-	errCh := make(chan error, 1)
-	go cxn.handleResp(promisedResp{
-		ctx:         ctx,
-		resp:        kmsg.NewPtrFetchResponse(),
-		readEnqueue: time.Now(),
-		promise: func(_ kmsg.Response, err error) {
-			errCh <- err
-		},
-	})
-
-	<-cxn.conn.(*readSignalConn).readStarted
-	serverConn.Close()
-
-	err := <-errCh
-	if _, ok := errors.AsType[*ErrFirstReadEOF](err); !ok {
-		t.Fatalf("unexpected first read error = %v, want *ErrFirstReadEOF", err)
-	}
-	for _, entry := range logger.buf {
-		if entry.level == LogLevelWarn && entry.msg == "read from broker errored, killing connection after 0 successful responses (is SASL missing?)" {
-			return
+	// connect and requestAPIVersions build the error with the same rule.
+	// A Dialer returning io.EOF stands in for a TLS handshake the broker
+	// closes. With RequestRetries(0), Request returns the first error.
+	addr := closingListener(t)
+	for _, site := range []struct {
+		name string
+		opts []Opt
+		kind uint8
+	}{
+		{"dial", []Opt{SeedBrokers("127.0.0.1:1"), Dialer(func(context.Context, string, string) (net.Conn, error) { return nil, io.EOF })}, firstReadDial},
+		{"api versions", []Opt{SeedBrokers(addr)}, firstReadTLS},
+	} {
+		for _, answered := range []bool{false, true} {
+			cl, err := NewClient(append(site.opts, RequestRetries(0))...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cl.brokerAnswered.Store(answered)
+			_, err = cl.Request(context.Background(), kmsg.NewPtrMetadataRequest())
+			cl.Close()
+			if ee, ok := errors.AsType[*ErrFirstReadEOF](err); !ok || ee.kind != site.kind {
+				t.Errorf("%s, answered %v: error = %v, want *ErrFirstReadEOF of kind %d", site.name, answered, err, site.kind)
+			}
+			if got := isRetryableBrokerErr(err); got != answered {
+				t.Errorf("%s, answered %v: retryable = %v, want %v", site.name, answered, got, answered)
+			}
 		}
 	}
-	t.Fatal("unexpected first read did not log the SASL warning")
+}
+
+// Returns the address of a listener that reads one request on each connection
+// and then closes the connection; reading first makes the close a FIN (EOF),
+// not an RST.
+func closingListener(t *testing.T) string {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				_, _, _ = readReq(c)
+				c.Close()
+			}()
+		}
+	}()
+	return ln.Addr().String()
+}
+
+// A connection's first response other than ApiVersions clears the broker's
+// first-read EOF time, and marks the config working if the broker is not a
+// seed.
+func TestFirstResponseShowsConfigWorks(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name         string
+		nodeID       int32
+		resp         func() kmsg.Response
+		wantAnswered bool
+		wantCleared  bool
+	}{
+		{"discovered broker, Metadata", 1, func() kmsg.Response { return kmsg.NewPtrMetadataResponse() }, true, true},
+		{"seed, Metadata", unknownSeedID(0), func() kmsg.Response { return kmsg.NewPtrMetadataResponse() }, false, true},
+		{"discovered broker, ApiVersions", 1, func() kmsg.Response { return kmsg.NewPtrApiVersionsResponse() }, false, false},
+		{"seed, ApiVersions", unknownSeedID(0), func() kmsg.Response { return kmsg.NewPtrApiVersionsResponse() }, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clientConn, serverConn := net.Pipe()
+			t.Cleanup(func() { serverConn.Close() })
+
+			cl := &Client{cfg: defaultCfg(), ctx: context.Background()}
+			b := cl.newBroker(tc.nodeID, "127.0.0.1", 9092, nil)
+			b.firstReadEOFAt.Store(time.Now().UnixNano())
+			cxn := pipeCxn(cl, b, clientConn)
+
+			respond := func(corr int32) {
+				go func() { _ = writeResp(serverConn, corr, tc.resp()) }()
+				errCh := make(chan error, 1)
+				cxn.handleResp(promisedResp{
+					ctx:         context.Background(),
+					resp:        tc.resp(),
+					corrID:      corr,
+					readEnqueue: time.Now(),
+					promise: func(_ kmsg.Response, err error) {
+						errCh <- err
+					},
+				})
+				if err := <-errCh; err != nil {
+					t.Fatalf("response %d error: %v", corr, err)
+				}
+			}
+
+			respond(1)
+			if got := cl.brokerAnswered.Load(); got != tc.wantAnswered {
+				t.Errorf("brokerAnswered = %v, want %v", got, tc.wantAnswered)
+			}
+			if got := b.firstReadEOFAt.Load() == 0; got != tc.wantCleared {
+				t.Errorf("first read EOF time cleared = %v, want %v", got, tc.wantCleared)
+			}
+
+			b.firstReadEOFAt.Store(time.Now().UnixNano())
+			respond(2)
+			if b.firstReadEOFAt.Load() == 0 {
+				t.Error("a second response on the same connection cleared the first read EOF time")
+			}
+		})
+	}
 }
 
 // resetThenServeListener implements just enough of the wire protocol to

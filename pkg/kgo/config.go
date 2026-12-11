@@ -1036,6 +1036,10 @@ func MetadataMinAge(age time.Duration) Opt {
 // connections will use that mechanism. If the first mechanism fails, the
 // client will pick the first supported mechanism. If the broker does not
 // support any client mechanisms, connections will fail.
+//
+// Once a broker the client discovered through metadata has answered, a
+// request whose connection fails Authenticate is retried, because the error
+// more likely comes from a token or credentials service failing briefly.
 func SASL(sasls ...sasl.Mechanism) Opt {
 	return clientOpt{func(cfg *cfg) { cfg.sasls = append(cfg.sasls, sasls...) }}
 }
@@ -1153,7 +1157,8 @@ func UserMetricsFn(fn func() iter.Seq[Metric]) Opt {
 // AlwaysRetryEOF switches the client to *always* retry EOF.
 //
 // By default, if an EOF is experienced on the FIRST request being written to
-// or read from a connection, the client does not retry on the error. EOFs are
+// or read from a connection, the client does not retry on the error until a
+// discovered broker has answered a request other than ApiVersions. EOFs are
 // encountered for many reasons, and the client has no information available as
 // to what exact reason the EOF was encountered. If your configuration is
 // correct, then EOF is usually experienced during timeouts, or when you have
@@ -1162,7 +1167,12 @@ func UserMetricsFn(fn func() iter.Seq[Metric]) Opt {
 // be experienced due to some TLS settings mismatch or missing SASL
 // credentials, and it's very hard to debug EOF in this case. Thus, after much
 // feedback, the client was changed to assume an EOF experienced immediately
-// means invalid configuration. If you *know* your configuration is correct,
+// means invalid configuration until the client has seen its configuration
+// work. Once a discovered broker has answered, the client retries immediate
+// EOFs from a broker for up to a minute, starting again once a new connection
+// to that broker answers; a broker that still closes new connections after
+// that minute likely has a configuration problem you should see, such as a
+// listener that now requires TLS. If you *know* your configuration is correct,
 // this option opts into always retrying EOF, allowing requests to retry and
 // succeed as they normally should on very busy systems.
 func AlwaysRetryEOF() Opt {

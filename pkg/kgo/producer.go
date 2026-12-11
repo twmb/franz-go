@@ -32,7 +32,10 @@ type producer struct {
 	cl *Client
 
 	topicsMu xsync.Mutex // locked to prevent concurrent updates; reads are always atomic
-	topics   *topicsPartitions
+	// Only the metadata goroutine removes topics: an update writes through
+	// the topics it read before its request, and a topic removed and added
+	// back in between would get a second set of record buffers.
+	topics *topicsPartitions
 
 	// Hooks exist behind a pointer because likely they are not used.
 	// We only take up one byte vs. 6.
@@ -220,7 +223,7 @@ func (cl *Client) EnsureProduceConnectionIsOpen(ctx context.Context, brokers ...
 
 type unknownTopicProduces struct {
 	buffered []promisedRec
-	wait     chan error // retryable errors
+	wait     chan error // load errors
 	fatal    chan error // must-signal quit errors; capacity 1
 }
 
@@ -791,8 +794,8 @@ type batchPromise struct {
 // promiseBatch finishes a batch of records. This never parks on the ring's
 // maxLen: every caller either carries records already admitted under the
 // max-buffered accounting (sink responses, fail/purge paths) or holds a
-// client lock (purgeTopics and failBufferedRecords under topicsMu and
-// unknownTopicsMu, storePartitionsUpdate under unknownTopicsMu, recBuf
+// client lock (purgeTopics under topicsMu and unknownTopicsMu,
+// failBufferedRecords and storePartitionsUpdate under unknownTopicsMu, recBuf
 // failure paths under recBuf.mu). A parked lock-holder can deadlock: the
 // promise worker is the only goroutine that frees ring space, and a user
 // promise may re-enter the client (TryProduce) and need the very lock the
@@ -1363,7 +1366,8 @@ func (cl *Client) partitionsForTopicProduce(pr promisedRec) (*topicPartitions, *
 			return parts, v
 		}
 		cl.addUnknownTopicRecord(pr)
-		cl.triggerUpdateMetadata(false, "reload trigger due to produce topic still not known")
+		// must: the loop does not retry a topic nothing waits on.
+		cl.triggerUpdateMetadata(true, "reload trigger due to produce topic still not known")
 		p.unknownTopicsMu.Unlock()
 
 		return nil, nil // our record is buffered waiting for metadata update; nothing to return
@@ -1389,10 +1393,10 @@ func (cl *Client) addUnknownTopicRecord(pr promisedRec) {
 }
 
 // waitUnknownTopic waits for the topic to be resolved by a metadata update
-// (the wait channel is closed, or receives retryable load errors that count
-// toward the retry limits), or for the record/produce contexts, the client,
-// the record timeout, or an abort (the fatal channel) to end the wait and
-// fail all buffered records.
+// (the wait channel is closed, or receives load errors that count toward the
+// retry limits), or for the record/produce contexts, the client, the record
+// timeout, an abort, or a lasting fatal metadata error (the fatal channel) to
+// end the wait and fail all buffered records.
 func (cl *Client) waitUnknownTopic(
 	pctx context.Context, // context passed to Produce
 	rctx context.Context, // context on the record itself
@@ -1584,19 +1588,35 @@ func (cl *Client) bumpRepeatedLoadErr(err error) {
 	}
 }
 
+func (p *producer) waitingOn(topic string) bool {
+	p.unknownTopicsMu.Lock()
+	defer p.unknownTopicsMu.Unlock()
+	_, ok := p.unknownTopics[topic]
+	return ok
+}
+
+func (cl *Client) failUnknownTopics(err error) {
+	p := &cl.producer
+	p.unknownTopicsMu.Lock()
+	defer p.unknownTopicsMu.Unlock()
+	for _, unknown := range p.unknownTopics {
+		select {
+		case unknown.fatal <- err:
+		default:
+		}
+	}
+}
+
 // Clears all buffered records in the client with the given error.
 //
 // - closing client
-// - aborting transaction
-// - fatal AddPartitionsToTxn
+// - unsafely aborting buffered records
+// - a fatal InitProducerID error or an unconfirmed EndTransaction
 //
-// Because the error fails everything, we also empty our unknown topics and
-// delete any topics that were still unknown from the producer's topics.
+// Because the error fails everything, we also empty our unknown topics.
 func (cl *Client) failBufferedRecords(err error) {
 	p := &cl.producer
 
-	p.topicsMu.Lock()
-	defer p.topicsMu.Unlock()
 	p.unknownTopicsMu.Lock()
 	defer p.unknownTopicsMu.Unlock()
 
@@ -1609,12 +1629,8 @@ func (cl *Client) failBufferedRecords(err error) {
 		}
 	}
 
-	toStore := p.topics.clone()
-	defer p.topics.storeData(toStore)
-
 	var toFail [][]promisedRec
 	for topic, unknown := range p.unknownTopics {
-		delete(toStore, topic)
 		delete(p.unknownTopics, topic)
 		close(unknown.wait)
 		toFail = append(toFail, unknown.buffered)

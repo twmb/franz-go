@@ -90,6 +90,11 @@ type Client struct {
 	// replica, which only a rack aware replica selector does; see BalanceRacks.
 	sawPreferredReplica atomic.Bool
 
+	// Until a discovered broker (not a seed, which can be a proxy) answers
+	// something other than ApiVersions, we do not retry first-read EOFs or
+	// SASL Authenticate errors.
+	brokerAnswered atomic.Bool
+
 	metrics metrics
 
 	coordinatorsMu xsync.Mutex
