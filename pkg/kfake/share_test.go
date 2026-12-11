@@ -1606,7 +1606,19 @@ func TestShareGroupInvalidShareSessionReset(t *testing.T) {
 // should drive the subscription change, not just locally drop state).
 func TestShareGroupSubscriptionPurge(t *testing.T) {
 	t.Parallel()
+	// Each subtest takes the fetch buffered at the purge through a
+	// different strip.
+	t.Run("PollFetches", func(t *testing.T) {
+		t.Parallel()
+		testShareGroupSubscriptionPurge(t, func(cl *kgo.Client, ctx context.Context) kgo.Fetches { return cl.PollFetches(ctx) })
+	})
+	t.Run("PollRecords", func(t *testing.T) {
+		t.Parallel()
+		testShareGroupSubscriptionPurge(t, func(cl *kgo.Client, ctx context.Context) kgo.Fetches { return cl.PollRecords(ctx, 5) })
+	})
+}
 
+func testShareGroupSubscriptionPurge(t *testing.T, poll func(*kgo.Client, context.Context) kgo.Fetches) {
 	const topicA = "share-purge-a"
 	const topicB = "share-purge-b"
 	const group = "share-test-purge"
@@ -1665,8 +1677,10 @@ func TestShareGroupSubscriptionPurge(t *testing.T) {
 	var heldA []*kgo.Record
 	deadline := time.Now().Add(10 * time.Second)
 	for len(heldA) == 0 && time.Now().Before(deadline) && ctx.Err() == nil {
+		// Taking 5 records leaves the rest of a fetch buffered when
+		// we purge.
 		pollCtx, pollCancel := context.WithTimeout(ctx, 500*time.Millisecond)
-		fetches := cl.PollFetches(pollCtx)
+		fetches := cl.PollRecords(pollCtx, 5)
 		pollCancel()
 		for _, r := range fetches.Records() {
 			if r.Topic == topicA {
@@ -1728,7 +1742,7 @@ func TestShareGroupSubscriptionPurge(t *testing.T) {
 	deadline = time.Now().Add(10 * time.Second)
 	for len(bAllSeen) < perTopic*2 && time.Now().Before(deadline) && ctx.Err() == nil {
 		pollCtx, pollCancel := context.WithTimeout(ctx, 500*time.Millisecond)
-		fetches := cl.PollFetches(pollCtx)
+		fetches := poll(cl, pollCtx)
 		pollCancel()
 		for _, r := range fetches.Records() {
 			if r.Topic == topicA {

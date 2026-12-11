@@ -1583,32 +1583,42 @@ func (s *sourceShare) takeBufferedFn(polled bool) Fetch {
 	return b.fetch
 }
 
+// Records of a cursor a purge closed cannot be acked; we strip them, and the
+// broker redelivers them once their acquisition lock ends.
+func shareCursorClosed(p *FetchPartition) bool {
+	if len(p.Records) == 0 {
+		return false
+	}
+	st := shareAckFromCtx(p.Records[0])
+	if st == nil {
+		return false
+	}
+	c := st.slab.cursor
+	c.ackMu.Lock()
+	defer c.ackMu.Unlock()
+	return c.closed
+}
+
 func (s *sourceShare) takeBuffered(paused pausedTopics) Fetch {
 	sc := s.sc
 	f := s.takeBufferedFn(true)
 
-	// Strip paused partitions from the returned fetch and release
-	// their records back to the broker for redelivery.
+	// Strip purged partitions, and strip and release paused ones.
 	keep := f.Topics[:0]
 	for _, t := range f.Topics {
 		pps, topicPaused := paused.t(t.Topic)
-		if topicPaused && pps.all {
-			for i := range t.Partitions {
-				batchAckRecords(sc, t.Partitions[i].Records, AckRelease, false)
+		keepp := t.Partitions[:0]
+		for _, p := range t.Partitions {
+			if shareCursorClosed(&p) {
+				continue
 			}
-			continue
-		}
-		if topicPaused {
-			keepp := t.Partitions[:0]
-			for _, p := range t.Partitions {
-				if _, ok := pps.m[p.Partition]; ok {
-					batchAckRecords(sc, p.Records, AckRelease, false)
-					continue
-				}
-				keepp = append(keepp, p)
+			if _, ok := pps.m[p.Partition]; topicPaused && (pps.all || ok) {
+				batchAckRecords(sc, p.Records, AckRelease, false)
+				continue
 			}
-			t.Partitions = keepp
+			keepp = append(keepp, p)
 		}
+		t.Partitions = keepp
 		if len(t.Partitions) > 0 {
 			keep = append(keep, t)
 		}
@@ -1635,7 +1645,9 @@ func (s *sourceShare) takeNBuffered(paused pausedTopics, n int) (Fetch, int, boo
 			rstrip.Topics = append(rstrip.Topics, *t)
 			bf.Topics = bf.Topics[1:]
 			for i := range t.Partitions {
-				batchAckRecords(sc, t.Partitions[i].Records, AckRelease, false)
+				if !shareCursorClosed(&t.Partitions[i]) {
+					batchAckRecords(sc, t.Partitions[i].Records, AckRelease, false)
+				}
 			}
 			continue
 		}
@@ -1662,10 +1674,12 @@ func (s *sourceShare) takeNBuffered(paused pausedTopics, n int) (Fetch, int, boo
 		for len(t.Partitions) > 0 && n > 0 {
 			p := &t.Partitions[0]
 
-			if paused.has(t.Topic, p.Partition) {
+			if closed := shareCursorClosed(p); closed || paused.has(t.Topic, p.Partition) {
 				ensureTopicStripped()
 				rtstrip.Partitions = append(rtstrip.Partitions, *p)
-				batchAckRecords(sc, p.Records, AckRelease, false)
+				if !closed {
+					batchAckRecords(sc, p.Records, AckRelease, false)
+				}
 				t.Partitions = t.Partitions[1:]
 				continue
 			}
