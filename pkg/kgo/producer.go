@@ -974,8 +974,9 @@ func (cl *Client) doPartition(parts *topicPartitions, partsData *topicPartitions
 		// path, the same as records on consistency-requiring
 		// partitioners via the branch above. If the outage outlasts
 		// the delivery timeout or retry limits, the record fails
-		// with the partition's actual load error. The Java client
-		// falls back identically when no partition is available.
+		// with that limit's error and the partition's actual load
+		// error. The Java client falls back identically when no
+		// partition is available.
 		mapping = partsData.partitions
 	} else if cl.cfg.rackAwarePartitioning && cl.cfg.rack != "" {
 		// KIP-1123: prefer partitions whose leader is in our rack. We
@@ -1421,6 +1422,7 @@ func (cl *Client) waitUnknownTopic(
 		err          error
 		lastRetryErr error
 		after        <-chan time.Time
+		onlyFirst    bool // if err is specific to the first record waiting
 	)
 
 	if timeout := cl.cfg.recordTimeout; timeout > 0 {
@@ -1439,12 +1441,13 @@ func (cl *Client) waitUnknownTopic(
 	for err == nil {
 		select {
 		case <-pctx.Done():
-			err = pctx.Err()
+			err, onlyFirst = pctx.Err(), true
 		case <-rctx.Done():
-			err = rctx.Err()
+			err, onlyFirst = rctx.Err(), true
 		case <-cl.ctx.Done():
 			err = ErrClientClosed
 		case <-after:
+			onlyFirst = true
 			if lastRetryErr != nil {
 				err = fmt.Errorf("%w, last err: %w", ErrRecordTimeout, lastRetryErr)
 			} else {
@@ -1493,10 +1496,15 @@ func (cl *Client) waitUnknownTopic(
 	cl.cfg.logger.Log(LogLevelInfo, "new topic metadata wait failed, done retrying, failing all records", "topic", topic, "err", err)
 
 	delete(p.unknownTopics, topic)
-	p.promiseBatch(batchPromise{
+	b := batchPromise{
 		recs: unknown.buffered,
 		err:  err,
-	})
+	}
+	if onlyFirst {
+		b.recErrs = []recErr{{0, err}}
+		b.err = fmt.Errorf("%w: %w", errPriorBatchFailed, err)
+	}
+	p.promiseBatch(b)
 }
 
 func (cl *Client) unlingerDueToMaxRecsBuffered() {
