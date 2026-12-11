@@ -171,6 +171,9 @@ type broker struct {
 	// broker lists.
 	saslIdx atomic.Int32
 
+	// When this broker's first-read EOFs began (unix nanos), or 0.
+	firstReadEOFAt atomic.Int64
+
 	// The cxn fields each manage a single tcp connection to one broker.
 	// Each field is managed serially in handleReqs. This means that only
 	// one write can happen at a time, regardless of which connection the
@@ -1067,6 +1070,34 @@ func (b *broker) reapConnections(idleTimeout time.Duration) (total int) {
 	return total
 }
 
+// A broker closing new connections for longer than a restart likely has a
+// config problem the user should see, such as a listener now requiring TLS.
+const firstReadEOFRetryLimit = time.Minute
+
+// Until a discovered broker has answered, a first-read EOF likely means bad
+// TLS or SASL config, and failing immediately shows the user the cause.
+func (b *broker) retryFirstReadEOF() bool {
+	if b.cl.cfg.alwaysRetryEOF {
+		return true
+	}
+	now := time.Now().UnixNano()
+	at := b.firstReadEOFAt.Load()
+	if at == 0 {
+		b.firstReadEOFAt.CompareAndSwap(0, now)
+		at = now
+	}
+	return b.cl.brokerAnswered.Load() && now-at < int64(firstReadEOFRetryLimit)
+}
+
+// A retried EOF is likely a restarting broker; a TLS or SASL warning would
+// mislead.
+func firstReadEOFLogLevel(retry bool) LogLevel {
+	if retry {
+		return LogLevelInfo
+	}
+	return LogLevelWarn
+}
+
 // connect connects to the broker's addr, returning the new connection.
 func (b *broker) connect(ctx context.Context) (net.Conn, error) {
 	// Close ends the dial.
@@ -1080,8 +1111,9 @@ func (b *broker) connect(ctx context.Context) (net.Conn, error) {
 	if err != nil {
 		if !errors.Is(err, ErrClientClosed) && !errors.Is(err, context.Canceled) && !strings.Contains(err.Error(), "operation was canceled") {
 			if errors.Is(err, io.EOF) {
-				b.cl.cfg.logger.Log(LogLevelWarn, "unable to open connection to broker due to an immediate EOF, which often means the client is using TLS when the broker is not expecting it (is TLS misconfigured?)", "addr", b.addr, "broker", logID(b.meta.NodeID), "err", err)
-				return nil, &ErrFirstReadEOF{kind: firstReadDial, err: err, retry: b.cl.cfg.alwaysRetryEOF}
+				retry := b.retryFirstReadEOF()
+				b.cl.cfg.logger.Log(firstReadEOFLogLevel(retry), "unable to open connection to broker due to an immediate EOF, which often means the client is using TLS when the broker is not expecting it (is TLS misconfigured?)", "addr", b.addr, "broker", logID(b.meta.NodeID), "err", err)
+				return nil, &ErrFirstReadEOF{kind: firstReadDial, err: err, retry: retry}
 			}
 			b.cl.cfg.logger.Log(LogLevelWarn, "unable to open connection to broker", "addr", b.addr, "broker", logID(b.meta.NodeID), "err", err)
 		}
@@ -1121,6 +1153,7 @@ type brokerCxn struct {
 	reading   atomic.Bool
 
 	successes uint64
+	answered  bool // read a response other than ApiVersions in handleResp
 
 	sizeBuf [4]byte // reused in readConn, tiny win
 
@@ -1294,8 +1327,9 @@ start:
 		if errno, ok := errors.AsType[syscall.Errno](err); ok && isConnReset(errno) {
 			return &errApiVersionsReset{err}
 		} else if errors.Is(err, io.EOF) {
-			cxn.b.cl.cfg.logger.Log(LogLevelWarn, "read from broker received EOF during api versions discovery, which often happens when the broker requires TLS and the client is not using it (is TLS misconfigured?)", "addr", cxn.b.addr, "broker", logID(cxn.b.meta.NodeID), "err", err)
-			err = &ErrFirstReadEOF{kind: firstReadTLS, err: err, retry: cxn.b.cl.cfg.alwaysRetryEOF}
+			retry := cxn.b.retryFirstReadEOF()
+			cxn.b.cl.cfg.logger.Log(firstReadEOFLogLevel(retry), "read from broker received EOF during api versions discovery, which often happens when the broker requires TLS and the client is not using it (is TLS misconfigured?)", "addr", cxn.b.addr, "broker", logID(cxn.b.meta.NodeID), "err", err)
+			err = &ErrFirstReadEOF{kind: firstReadTLS, err: err, retry: retry}
 		}
 		return err
 	}
@@ -2232,14 +2266,16 @@ func (cxn *brokerCxn) handleResp(pr promisedResp) {
 				if cxn.successes > 0 || len(cxn.b.cl.cfg.sasls) > 0 {
 					cxn.b.cl.cfg.logger.Log(LogLevelDebug, "read from broker errored, killing connection", "req", kmsg.Key(pr.resp.Key()).Name(), "addr", cxn.b.addr, "broker", logID(cxn.b.meta.NodeID), "successful_reads", cxn.successes, "err", err)
 				} else {
-					cxn.b.cl.cfg.logger.Log(LogLevelWarn, "read from broker errored, killing connection after 0 successful responses (is SASL missing?)", "req", kmsg.Key(pr.resp.Key()).Name(), "addr", cxn.b.addr, "broker", logID(cxn.b.meta.NodeID), "err", err)
-					if err == io.EOF || err == io.ErrUnexpectedEOF { // specifically avoid checking errors.Is to ensure this is not already wrapped
+					eof := err == io.EOF || err == io.ErrUnexpectedEOF // specifically avoid checking errors.Is to ensure this is not already wrapped
+					retry := eof && cxn.b.retryFirstReadEOF()
+					cxn.b.cl.cfg.logger.Log(firstReadEOFLogLevel(retry), "read from broker errored, killing connection after 0 successful responses (is SASL missing?)", "req", kmsg.Key(pr.resp.Key()).Name(), "addr", cxn.b.addr, "broker", logID(cxn.b.meta.NodeID), "err", err)
+					if eof {
 						// ErrUnexpectedEOF gets the same first-read
 						// pessimism: now that it is retryable in
 						// isRetryableBrokerErr, a mid-frame close on
 						// the very first read (bad SASL cutting us off
 						// mid-response) must not retry forever either.
-						err = &ErrFirstReadEOF{kind: firstReadSASL, err: err, retry: cxn.b.cl.cfg.alwaysRetryEOF}
+						err = &ErrFirstReadEOF{kind: firstReadSASL, err: err, retry: retry}
 					}
 				}
 			} else {
@@ -2256,6 +2292,15 @@ func (cxn *brokerCxn) handleResp(pr promisedResp) {
 		pr.resp.SetVersion(0)
 	}
 
+	// A response shows our TLS and SASL config works. ApiVersions does not
+	// count: a broker requiring SASL answers it before authentication.
+	if !cxn.answered && pr.resp.Key() != 18 {
+		cxn.answered = true
+		cxn.b.firstReadEOFAt.Store(0)
+		if cxn.b.meta.NodeID >= 0 {
+			cxn.cl.brokerAnswered.Store(true)
+		}
+	}
 	cxn.successes++
 	readErr := pr.resp.ReadFrom(rawResp)
 

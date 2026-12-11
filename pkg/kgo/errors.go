@@ -92,9 +92,9 @@ func isRetryableBrokerErr(err error) bool {
 	// netErr=false, insta-failing buffered records on a transient
 	// network event.
 	if errors.Is(err, net.ErrClosed) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-		// If the FIRST read is EOF, that is usually not a good sign,
-		// often it's from bad SASL. We err on the side of pessimism
-		// and do not retry.
+		// If the FIRST read is EOF, that is often from bad TLS or
+		// SASL; the error's retry field has what retryFirstReadEOF
+		// decided.
 		if ee, ok := errors.AsType[*ErrFirstReadEOF](err); ok && !ee.retry {
 			return false
 		}
@@ -328,10 +328,12 @@ var (
 
 // ErrFirstReadEOF is returned for responses that immediately error with
 // io.EOF. This is the client's guess as to why a read from a broker is
-// failing with io.EOF. Two cases are currently handled,
+// failing with io.EOF. Three cases are currently handled,
 //
 //   - When the client is using TLS but brokers are not, brokers close
 //     connections immediately because the incoming request looks wrong.
+//   - When brokers require TLS but the client is not using it, brokers close
+//     connections immediately during api versions negotiation.
 //   - When SASL is required but missing, brokers close connections immediately.
 //
 // There may be other reasons that an immediate io.EOF is encountered (perhaps
@@ -363,14 +365,19 @@ const (
 )
 
 func (e *ErrFirstReadEOF) Error() string {
+	var s string
 	switch e.kind {
 	case firstReadDial:
-		return "broker closed the connection immediately after a dial, which often happens if the client is using TLS when the broker is not expecting it: is TLS misconfigured on the client or the broker?"
+		s = "broker closed the connection immediately after a dial, which often happens if the client is using TLS when the broker is not expecting it: is TLS misconfigured on the client or the broker?"
 	case firstReadTLS:
-		return "broker closed the connection immediately during api versions negotiation, which often happens when the broker requires TLS but the client is using plaintext: is TLS missing?"
+		s = "broker closed the connection immediately during api versions negotiation, which often happens when the broker requires TLS but the client is using plaintext: is TLS missing?"
 	default: // firstReadSASL
-		return "broker closed the connection immediately after a request was issued, which often happens when SASL is required but not provided: is SASL missing?"
+		s = "broker closed the connection immediately after a request was issued, which often happens when SASL is required but not provided: is SASL missing?"
 	}
+	if e.retry {
+		s += " (or the broker is restarting)"
+	}
+	return s
 }
 
 // Unwrap returns io.EOF (or, if a custom dialer returned a wrapped io.EOF,

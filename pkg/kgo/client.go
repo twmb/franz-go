@@ -90,6 +90,14 @@ type Client struct {
 	// replica, which only a rack aware replica selector does; see BalanceRacks.
 	sawPreferredReplica atomic.Bool
 
+	// brokerAnswered is read by retryFirstReadEOF: until brokerAnswered is
+	// set, we do not retry an EOF on a new connection's first read.
+	// brokerAnswered is set once a connection to a discovered broker reads
+	// a response other than ApiVersions. Seeds do not count: a seed can be
+	// a proxy or load balancer, and brokers can advertise addresses with a
+	// different TLS or SASL setup.
+	brokerAnswered atomic.Bool
+
 	metrics metrics
 
 	coordinatorsMu xsync.Mutex
