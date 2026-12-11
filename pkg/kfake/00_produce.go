@@ -264,7 +264,9 @@ func (c *Cluster) handleProduce(creq *clientReq) (kmsg.Response, error) {
 				fail(rt, rp, pd, kerr.CorruptMessage.Code, "")
 				continue
 			}
-			if b.LastOffsetDelta != b.NumRecords-1 {
+			// Like Kafka, we refuse a count of zero or less before
+			// reading a record.
+			if b.NumRecords <= 0 || b.LastOffsetDelta != b.NumRecords-1 {
 				fail(rt, rp, pd, kerr.InvalidRecord.Code, "")
 				continue
 			}
@@ -272,7 +274,11 @@ func (c *Cluster) handleProduce(creq *clientReq) (kmsg.Response, error) {
 			// Compaction keeps the last record for each key, so
 			// Kafka rejects a record with no key on a compacted
 			// topic. Both messages below are Kafka's exact text.
-			if compacted {
+			//
+			// A blackholed cluster skips this check and the count
+			// check below, so that a benchmark does not time their
+			// decompression.
+			if compacted && !c.cfg.blackholeProduce {
 				msg := fmt.Sprintf("Compacted topic cannot accept message without key in topic partition %s-%d", rt.Topic, rp.Partition)
 				var recErrs []kmsg.ProduceResponseTopicPartitionErrorRecord
 				var i int32
@@ -311,8 +317,9 @@ func (c *Cluster) handleProduce(creq *clientReq) (kmsg.Response, error) {
 			// records it has. We advance the high watermark by the
 			// count, so a false count would leave offsets with no
 			// record. The compacted check above read every record
-			// already.
-			if !compacted {
+			// already. A blackholed cluster stores no record, and
+			// trusts the count.
+			if !compacted && !c.cfg.blackholeProduce {
 				if n, err := batchRecordCount(b); err != nil && !errors.Is(err, errCorruptRecord) {
 					fail(rt, rp, pd, kerr.CorruptMessage.Code, "")
 					continue

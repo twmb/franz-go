@@ -1679,6 +1679,7 @@ func TestProduceBatch(t *testing.T) {
 		wantMsg        string
 		wantAppendTime bool
 		failWrite      bool // the append fails
+		blackhole      bool // the cluster discards what it is sent
 	}{
 		// Attributes 0x0030 is transactional plus the control bit.
 		{name: "control", attrs: 0x0030, rec: kmsg.Record{Key: []byte{0, 0, 0, 1}, Value: []byte{}}, want: kerr.InvalidRecord},
@@ -1700,6 +1701,24 @@ func TestProduceBatch(t *testing.T) {
 		// Bytes 26 and 60 end the last offset delta and the record
 		// count: one record that claims to be two.
 		{name: "record-count", rec: kvRecord(), mod: func(b []byte) []byte { b[26], b[60] = 1, 2; return sealBatch(b) }, want: kerr.InvalidRecord},
+		// A blackholed cluster reads no record, so it accepts a false
+		// count and a record with no key.
+		{name: "record-count-blackhole", blackhole: true, rec: kvRecord(), mod: func(b []byte) []byte { b[26], b[60] = 1, 2; return sealBatch(b) }},
+		{name: "keyless-compacted-blackhole", blackhole: true, configs: map[string]string{"cleanup.policy": "compact"}, rec: kmsg.Record{Value: []byte("v")}},
+		// A count of -1 and a delta of -2 agree, so only the count's
+		// sign refuses the batch.
+		{name: "record-count-negative-blackhole", blackhole: true, rec: kvRecord(), mod: func(b []byte) []byte {
+			copy(b[23:], []byte{0xff, 0xff, 0xff, 0xfe})
+			copy(b[57:], []byte{0xff, 0xff, 0xff, 0xff})
+			return sealBatch(b)
+		}, want: kerr.InvalidRecord},
+		// Bytes 23 through 26 are the last offset delta: no records, a
+		// count of zero, and a delta of -1.
+		{name: "record-count-zero", rec: kvRecord(), mod: func(b []byte) []byte {
+			copy(b[23:], []byte{0xff, 0xff, 0xff, 0xff})
+			b[60] = 0
+			return sealBatch(b[:61])
+		}, want: kerr.InvalidRecord},
 		{name: "append-fails", rec: kvRecord(), want: kerr.KafkaStorageError, failWrite: true},
 		// Byte 61 starts the record: a length varint of 63 runs past
 		// the batch, and one byte more than its fields take pads it.
@@ -1711,7 +1730,11 @@ func TestProduceBatch(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			topic := "t-produce-validate-" + tc.name
-			c := newCluster(t, NumBrokers(1))
+			opts := []Opt{NumBrokers(1)}
+			if tc.blackhole {
+				opts = append(opts, BlackholeProduce())
+			}
+			c := newCluster(t, opts...)
 			if err := c.CreateTopic(topic, 1, tc.configs); err != nil {
 				t.Fatal(err)
 			}
@@ -1759,6 +1782,9 @@ func TestProduceBatch(t *testing.T) {
 			}
 			if tc.wantAppendTime && p.LogAppendTime < before || !tc.wantAppendTime && p.LogAppendTime != -1 {
 				t.Errorf("got LogAppendTime %d, want it set %v", p.LogAppendTime, tc.wantAppendTime)
+			}
+			if tc.blackhole {
+				return // nothing is stored
 			}
 
 			// The stored batch must still pass its CRC, and carry
