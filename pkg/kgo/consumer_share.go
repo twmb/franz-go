@@ -417,6 +417,17 @@ func (sc *shareConsumer) poll(ctx context.Context, maxPollRecords int) Fetches {
 	sc.c.mu.Lock()
 	sc.finalizePreviousPoll()
 
+	// If the user gave us a canceled context, we bail before taking any
+	// buffered records, as PollRecords does for other consumers.
+	if ctx != nil {
+		select {
+		case <-ctx.Done():
+			sc.c.mu.Unlock()
+			return NewErrFetch(ctx.Err())
+		default:
+		}
+	}
+
 	var fetches Fetches
 	fill := func() {
 		paused := sc.c.loadPaused()

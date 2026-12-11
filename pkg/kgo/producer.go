@@ -575,7 +575,8 @@ func (cl *Client) TryProduce(
 // If the topic field is empty, the client will use the DefaultProduceTopic; if
 // that is also empty, the record is failed immediately. If the record is too
 // large to fit in a batch on its own in a produce request, the record will be
-// failed immediately with kerr.MessageTooLarge.
+// failed immediately with kerr.MessageTooLarge. If ctx is already canceled or
+// expired, the record is failed immediately with the context's error.
 //
 // If the client is configured to automatically flush and the client currently has
 // the configured maximum amount of records buffered, Produce will block. The
@@ -664,6 +665,11 @@ func (cl *Client) produce(
 			promisedRec{ctx, promise, r},
 			fmt.Errorf("%w (uncompressed_bytes=%d)", kerr.MessageTooLarge, userSize),
 		)
+		return
+	}
+
+	if err := ctx.Err(); err != nil {
+		p.promiseRecordBeforeBuf(promisedRec{ctx, promise, r}, err)
 		return
 	}
 
