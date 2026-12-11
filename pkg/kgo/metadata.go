@@ -453,13 +453,12 @@ func (cl *Client) updateMetadata() (retryWhy multiUpdateWhy, err error) {
 		}
 	}
 
-	// If the user has auto topic creation while producing AND is consuming
-	// via regex, we need to send a separate metadata request with unknown
-	// produce topics before our standard metadata request. The standard
-	// metadata request is sent with a nil Topics field (requesting all),
-	// which prevents us from ever creating the topics.
-	var unknownCreateResp map[string]*metadataTopic
-	if all && cl.cfg.allowAutoTopicCreation {
+	// If we are consuming via regex, we request all topics, which never
+	// creates a topic and leaves out a topic that does not exist or that
+	// we may not describe, so we first name the unknown produce topics to
+	// get the broker's answer for each.
+	var unknownResp map[string]*metadataTopic
+	if all {
 		// We must not issue the request with unknownTopicsMu locked:
 		// on failure, bumpMetadataFailForTopics locks it.
 		cl.producer.unknownTopicsMu.Lock()
@@ -467,20 +466,9 @@ func (cl *Client) updateMetadata() (retryWhy multiUpdateWhy, err error) {
 		cl.producer.unknownTopicsMu.Unlock()
 
 		if len(unknownTopics) > 0 {
-			var err error
-			unknownCreateResp, err = cl.fetchTopicMetadata(false, unknownTopics, false) // prune: no; unknown produce topics only, the fetch below covers the rest
-			if err != nil && !isFatalMetadataErr(err) {
-				// We bump all produce topics even though we
-				// only explicitly requested unknown ones; this
-				// is a general request failure and we want to
-				// note it (also this is simpler...). A fatal
-				// error fails records only once it lasts; see
-				// updateMetadataLoop.
-				cl.bumpMetadataFailForTopics(
-					tpsProducerLoad,
-					err,
-				)
-			}
+			// The fetch below bumps on a failure, so we do not
+			// count one failed update twice.
+			unknownResp, _ = cl.fetchTopicMetadata(false, unknownTopics, false) // prune: no; unknown produce topics only, the fetch below covers the rest
 		}
 	}
 
@@ -498,11 +486,8 @@ func (cl *Client) updateMetadata() (retryWhy multiUpdateWhy, err error) {
 	}
 	groupExternal.updateLatest(latest)
 
-	// If regex consuming AND we issued a metadata request to forcefully
-	// create topics, we merge any topics missing into the all-request from
-	// the create-request. It is possible we want to keep failed creation
-	// errors.
-	for t, mt := range unknownCreateResp {
+	// The all-topics response left out the topics we named above.
+	for t, mt := range unknownResp {
 		if _, ok := latest[t]; !ok {
 			latest[t] = mt
 		}

@@ -684,6 +684,9 @@ func TestFatalMetadataErrFailsRecords(t *testing.T) {
 		{"fatal, RecordRetries(0)", []Opt{RecordRetries(0)}, eof, map[string][2]time.Duration{"U": {0, time.Second}}},
 		{"fatal, RecordDeliveryTimeout(2s)", []Opt{RecordDeliveryTimeout(2 * time.Second)}, eof, map[string][2]time.Duration{"U": {2 * time.Second, 3 * time.Second}}},
 		{"refused", nil, func(time.Duration) error { return refused }, map[string][2]time.Duration{"K": {}, "U": {}}},
+		// A regex consumer also names U in its own request; one failed
+		// update is one try, so U's record outlasts the first update.
+		{"refused, regex, RecordRetries(1)", []Opt{ConsumeTopics("^x$"), ConsumeRegex(), RecordRetries(1)}, func(time.Duration) error { return refused }, map[string][2]time.Duration{"U": {time.Second, time.Minute}}},
 		{"refused between fatal", nil, func(d time.Duration) error {
 			if d >= 2500*time.Millisecond && d < 7500*time.Millisecond {
 				return refused

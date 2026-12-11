@@ -1547,10 +1547,9 @@ func (c *consumer) filterMetadataAllTopics(latest map[string]*metadataTopic) []s
 	var includes []string
 	keep := make([]string, 0, len(latest))
 	for topic, mt := range latest {
-		// loadErr should only be non-nil when requesting all topics
-		// if this is with auto-topic-creation && the creation failed.
-		// That is, we should not consume the topic since we just
-		// tried creating it and creating it failed.
+		// We do not consume a topic with a load error, such as an
+		// unknown produce topic that the request naming it returned
+		// an error for.
 		if mt.loadErr != nil {
 			continue
 		}
