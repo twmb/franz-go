@@ -71,8 +71,11 @@ func NumBrokers(n int) Opt {
 // BlackholeProduce makes the cluster accept produce requests and reply
 // success without storing the records: offsets still advance and idempotent
 // and transactional sequences are still validated, but the record bytes are
-// discarded. This keeps broker side storage out of produce throughput
-// benchmarks. There is nothing to consume from a blackholed cluster.
+// discarded unread. We do not decompress a batch, so we accept a batch whose
+// count differs from the number of records it has, and a record with no key
+// on a compacted topic. This keeps broker side storage and decompression out
+// of produce throughput benchmarks. There is nothing to consume from a
+// blackholed cluster.
 func BlackholeProduce() Opt {
 	return opt{func(cfg *cfg) { cfg.blackholeProduce = true }}
 }
