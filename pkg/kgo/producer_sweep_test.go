@@ -842,3 +842,36 @@ func TestFailBufferedRecordsKeepsTopics(t *testing.T) {
 		t.Errorf("T's record buffer has %d batches, want 1 for the second record", batches)
 	}
 }
+
+// Under -race, ensure EnsureProduceConnectionIsOpen does not read cl.brokers
+// after unlocking while a KIP-951 move rewrites it.
+func TestEnsureProduceConnectionIsOpenDuringBrokerMove(t *testing.T) {
+	t.Parallel()
+
+	cl, err := NewClient(
+		SeedBrokers("127.0.0.1:1"),
+		Dialer(func(ctx context.Context, _, _ string) (net.Conn, error) { <-ctx.Done(); return nil, ctx.Err() }),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cl.Close()
+	cl.brokersMu.Lock()
+	cl.brokers = []*broker{cl.newBroker(1, "127.0.0.1", 1, nil), cl.newBroker(2, "127.0.0.1", 1, nil)}
+	cl.brokersMu.Unlock()
+
+	moved := make(chan struct{})
+	go func() {
+		defer close(moved)
+		for i := range 200 {
+			move := kip951move{brokers: []BrokerMetadata{{NodeID: 1, Host: "127.0.0.1", Port: int32(2 + i%2)}}}
+			move.ensureBrokers(cl)
+		}
+	}()
+	for range 50 {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond)
+		cl.EnsureProduceConnectionIsOpen(ctx) // every dial fails; only the reads matter
+		cancel()
+	}
+	<-moved
+}

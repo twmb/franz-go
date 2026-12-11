@@ -2,6 +2,7 @@ package kfake
 
 import (
 	"context"
+	"slices"
 	"testing"
 	"time"
 
@@ -16,7 +17,8 @@ import (
 // then dialed the unfiltered input slice, which the in-place filter had also
 // alias-corrupted: (realID, -5) errored with "unknown broker" for an ID the
 // filter intended to ignore, while (-5, realID) silently dialed the real
-// broker twice. Both orders must succeed, opening only the real broker.
+// broker twice. Both orders must succeed, opening only the real broker, and
+// the caller's slice must not change.
 func TestAuditEnsureProduceConnectionIgnoresNegativeIDs(t *testing.T) {
 	t.Parallel()
 	c := newCluster(t, NumBrokers(1))
@@ -42,8 +44,12 @@ func TestAuditEnsureProduceConnectionIgnoresNegativeIDs(t *testing.T) {
 		{-5, id},
 		{-5}, // everything filtered: nothing to open, no error
 	} {
+		given := slices.Clone(brokers)
 		if err := cl.EnsureProduceConnectionIsOpen(ctx, brokers...); err != nil {
 			t.Errorf("EnsureProduceConnectionIsOpen(%v) = %v, want nil (IDs < -1 are ignored)", brokers, err)
+		}
+		if !slices.Equal(brokers, given) {
+			t.Errorf("EnsureProduceConnectionIsOpen changed its argument from %v to %v", given, brokers)
 		}
 	}
 }
