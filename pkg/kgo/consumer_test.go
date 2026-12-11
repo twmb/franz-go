@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"reflect"
 	"regexp"
@@ -1311,5 +1312,72 @@ func TestConsumeMaxDecompressBatchBytes(t *testing.T) {
 	recs := fs.Records()
 	if len(recs) != 1 || recs[0].Offset != 3 || string(recs[0].Value) != "after" {
 		t.Fatalf("after SetOffsets, got %d records (first offset/value %v), want offset 3 %q", len(recs), recs, "after")
+	}
+}
+
+// A lasting fatal metadata error reaches the polls of a client that consumes
+// anything, at most once until a poll drains the error.
+func TestMetadataErrReachesPolls(t *testing.T) {
+	t.Parallel()
+
+	firstEOF := &ErrFirstReadEOF{kind: firstReadTLS, err: io.EOF}
+	for _, tc := range []struct {
+		name      string
+		opts      []Opt
+		after     func(*Client)
+		wantAdded bool
+	}{
+		{"topics", []Opt{ConsumeTopics("t")}, nil, true},
+		{"partitions", []Opt{ConsumePartitions(map[string]map[int32]Offset{"t": {0: NewOffset()}})}, nil, true},
+		{"regex", []Opt{ConsumeTopics("t.*"), ConsumeRegex()}, nil, true},
+		{"group", []Opt{ConsumeTopics("t"), ConsumerGroup("g")}, nil, true},
+		{"share group", []Opt{ConsumeTopics("t"), ShareGroup("g")}, nil, true},
+		{"topics added later", nil, func(cl *Client) { cl.AddConsumeTopics("t") }, true},
+		{"nothing to consume", nil, nil, false},
+		{"regex with no patterns", []Opt{ConsumeRegex()}, nil, false},
+		{"group with no topics", []Opt{ConsumerGroup("g")}, nil, false},
+		{"topics purged", []Opt{ConsumeTopics("t")}, func(cl *Client) { cl.PurgeTopicsFromClient("t") }, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Metadata never loads; the loop's own failures are
+			// refused dials, which are network errors and never reach
+			// polls.
+			cl, err := NewClient(append([]Opt{SeedBrokers("127.0.0.1:1")}, tc.opts...)...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cl.Close()
+			if tc.after != nil {
+				tc.after(cl)
+			}
+
+			pending := func() int {
+				cl.consumer.sourcesReadyMu.Lock()
+				defer cl.consumer.sourcesReadyMu.Unlock()
+				return len(cl.consumer.fakeReadyForDraining)
+			}
+			cl.consumer.addMetadataErr(firstEOF)
+			cl.consumer.addMetadataErr(firstEOF)
+			if !tc.wantAdded {
+				if n := pending(); n != 0 {
+					t.Fatalf("got %d fake fetches, want 0", n)
+				}
+				return
+			}
+			if n := pending(); n != 1 {
+				t.Fatalf("got %d fake fetches after two failures, want 1", n)
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			errs := cl.PollFetches(ctx).Errors()
+			if len(errs) != 1 || !errors.Is(errs[0].Err, firstEOF) {
+				t.Fatalf("poll errors = %v, want only %v", errs, firstEOF)
+			}
+			cl.consumer.addMetadataErr(firstEOF)
+			if n := pending(); n != 1 {
+				t.Fatalf("got %d fake fetches after a poll drained the first, want 1", n)
+			}
+		})
 	}
 }

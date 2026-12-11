@@ -288,6 +288,9 @@ type consumer struct {
 	sourcesReadyForDraining []*source
 	fakeReadyForDraining    []Fetch
 
+	// Whether addMetadataErr's fake fetch awaits a poll; sourcesReadyMu.
+	metadataErrPending bool
+
 	// deferredFetchHooks collects unbuffered fetch-record hook
 	// dispatches captured while c.mu/sourcesReadyMu are held (see
 	// source.hookDeferUnbuffered for the deadlock walkthrough). Guarded
@@ -490,6 +493,45 @@ func (c *consumer) addFakeReadyForDraining(topic string, partition int32, err er
 	c.sourcesReadyCond.Broadcast()
 }
 
+// If a consumer's metadata never loads, nothing else reports a bad TLS or
+// SASL config, so polls get the metadata error, at most one until polled.
+func (c *consumer) addMetadataErr(err error) {
+	// A regex consumer has no topics until metadata loads.
+	if !(c.cl.cfg.regex && len(c.cl.cfg.topics) > 0) && len(c.tps().load()) == 0 {
+		return
+	}
+	c.sourcesReadyMu.Lock()
+	if c.metadataErrPending {
+		c.sourcesReadyMu.Unlock()
+		return
+	}
+	c.metadataErrPending = true
+	c.fakeReadyForDraining = append(c.fakeReadyForDraining, NewErrFetch(err)...)
+	c.sourcesReadyMu.Unlock()
+	c.sourcesReadyCond.Broadcast()
+	c.cl.cfg.logger.Log(LogLevelInfo, "injecting fake fetch with an error", "err", err, "why", "metadata requests keep failing with a non-retryable error")
+}
+
+// Called with sourcesReadyMu held.
+func (c *consumer) takeFakeFetches(fetches Fetches) Fetches {
+	fetches = append(fetches, c.fakeReadyForDraining...)
+	c.fakeReadyForDraining = nil
+	c.metadataErrPending = false
+	return fetches
+}
+
+func (c *consumer) tps() *topicsPartitions {
+	switch {
+	case c.g != nil:
+		return c.g.tps
+	case c.s != nil:
+		return c.s.tps
+	case c.d != nil:
+		return c.d.tps
+	}
+	return nil
+}
+
 // NewErrFetch returns a fake fetch containing a single empty topic with a
 // single partition of -1 with the given error.
 func NewErrFetch(err error) Fetches {
@@ -666,8 +708,7 @@ func (cl *Client) PollRecords(ctx context.Context, maxPollRecords int) Fetches {
 
 			realFetches = fetches
 
-			fetches = append(fetches, c.fakeReadyForDraining...)
-			c.fakeReadyForDraining = nil
+			fetches = c.takeFakeFetches(fetches)
 		}()
 
 		if len(realFetches) == 0 {

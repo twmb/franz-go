@@ -680,7 +680,7 @@ func TestFatalMetadataErrFailsRecords(t *testing.T) {
 		dialErr func(sinceStart time.Duration) error
 		fail    map[string][2]time.Duration // topic => its record fails at or after [0] and before [1]; zero means never
 	}{
-		{"fatal", nil, eof, map[string][2]time.Duration{"K": lasted, "U": lasted}},
+		{"fatal", []Opt{ConsumeTopics("t")}, eof, map[string][2]time.Duration{"K": lasted, "U": lasted}},
 		{"fatal, RecordRetries(0)", []Opt{RecordRetries(0)}, eof, map[string][2]time.Duration{"U": {0, time.Second}}},
 		{"fatal, RecordDeliveryTimeout(2s)", []Opt{RecordDeliveryTimeout(2 * time.Second)}, eof, map[string][2]time.Duration{"U": {2 * time.Second, 3 * time.Second}}},
 		{"refused", nil, func(time.Duration) error { return refused }, map[string][2]time.Duration{"K": {}, "U": {}}},
@@ -759,6 +759,17 @@ func TestFatalMetadataErrFailsRecords(t *testing.T) {
 					}
 					if r.at < want[0] || r.at >= want[1] {
 						t.Errorf("%s's record failed at %v, want in [%v, %v)", topic, r.at, want[0], want[1])
+					}
+				}
+
+				// The "fatal" row's client consumes t, and its poll
+				// gets the error as well.
+				if _, consuming := cl.cfg.topics["t"]; consuming {
+					ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+					errs := cl.PollFetches(ctx).Errors()
+					cancel()
+					if len(errs) != 1 || !errors.Is(errs[0].Err, io.EOF) {
+						t.Errorf("poll errors = %v, want one *ErrFirstReadEOF", errs)
 					}
 				}
 			})

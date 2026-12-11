@@ -251,18 +251,13 @@ func (cl *Client) blockingMetadataFn(fn func()) {
 	}
 }
 
-// fatalMetadataErrAfter is how long metadata requests must keep failing with
-// errors that are neither network errors nor retryable before buffered
-// records fail. A misconfigured client
-// fails on every request, while one such failure can pass on its own (a
-// broker shutting down, a connection rate limit). Metadata retries are
-// MetadataMinAge apart, 5s by default; fatalMetadataErrAfter is a little under
-// 5s, so a misconfigured client fails at its second regular try.
+// How long metadata requests must keep failing with a fatal error before
+// records fail and polls get the error, since one failure can pass on its
+// own (a broker shutting down, a connection rate limit). A little under the
+// 5s default MetadataMinAge, so a misconfigured client fails at its second
+// try.
 const fatalMetadataErrAfter = 4500 * time.Millisecond
 
-// Returns whether a failed metadata request's error is neither a network error
-// nor retryable. updateMetadataLoop fails records on such an error only once
-// the error has lasted fatalMetadataErrAfter.
 func isFatalMetadataErr(err error) bool {
 	netErr, retryableErr := classifyLoadErr(err)
 	return err != nil && !netErr && !retryableErr
@@ -397,10 +392,9 @@ loop:
 
 		consecutiveErrors++
 		if !fatalSince.IsZero() && lastAt.Sub(fatalSince) >= fatalMetadataErrAfter {
-			// The error has lasted: a loaded topic's unsent
-			// records fail, and records waiting on a new topic fail.
 			cl.bumpMetadataFailForTopics(cl.producer.topics.load(), err)
 			cl.failUnknownTopics(err)
+			cl.consumer.addMetadataErr(err)
 		}
 		// We sleep a bit in case the max metadata age is very small;
 		// typically this sleep is inconsequential.
@@ -435,14 +429,9 @@ func (cl *Client) updateMetadata() (retryWhy multiUpdateWhy, err error) {
 		reqTopics       []string
 	)
 	c := &cl.consumer
-	switch {
-	case c.g != nil:
-		tpsConsumer = c.g.tps
+	tpsConsumer = c.tps()
+	if c.g != nil {
 		groupExternal = c.g.loadExternal()
-	case c.s != nil:
-		tpsConsumer = c.s.tps
-	case c.d != nil:
-		tpsConsumer = c.d.tps
 	}
 
 	if !all {
