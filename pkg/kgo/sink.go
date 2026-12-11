@@ -1715,7 +1715,7 @@ type recBuf struct {
 
 	// If we fail with UNKNOWN_TOPIC_OR_PARTITION, we bump this and fail
 	// all records once this exceeds the config's unknown topic fail limit.
-	// If we ever see a different error (or no error), this is reset.
+	// A successful produce resets this; a different error does not.
 	unknownFailures int64
 
 	// lingering is a timer that avoids starting maybeDrain until expiry,
@@ -1956,15 +1956,18 @@ func (recBuf *recBuf) bumpRepeatedLoadErr(err error) {
 // Three errors count: UNKNOWN_TOPIC_OR_PARTITION, UNKNOWN_TOPIC_ID (a deleted-
 // and-recreated topic returns it until the user purges and re-adds, since
 // produce v13+ keys topics by ID), and the metadata-side
-// errMissingMetadataPartition twin. Returns whether we have exceeded the limit.
+// errMissingMetadataPartition twin. Returns whether err is one of these and we
+// have exceeded the limit: the count stays over the limit until a produce
+// succeeds, so another retryable error must still be retried.
 func (recBuf *recBuf) checkUnknownFailLimit(err error) bool {
 	switch {
 	case err == nil:
 		recBuf.unknownFailures = 0
 	case errors.Is(err, kerr.UnknownTopicOrPartition) || errors.Is(err, kerr.UnknownTopicID) || errors.Is(err, errMissingMetadataPartition):
 		recBuf.unknownFailures++
+		return recBuf.cl.cfg.maxUnknownFailures >= 0 && recBuf.unknownFailures > recBuf.cl.cfg.maxUnknownFailures
 	}
-	return recBuf.cl.cfg.maxUnknownFailures >= 0 && recBuf.unknownFailures > recBuf.cl.cfg.maxUnknownFailures
+	return false
 }
 
 // failAllRecords fails all buffered records in this recBuf with err, for when

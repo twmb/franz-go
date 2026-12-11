@@ -3486,7 +3486,8 @@ func TestProduceUnknownFailLimitRecreatedTopic(t *testing.T) {
 // non-unknown error, so a broker alternating UNKNOWN_TOPIC_OR_PARTITION
 // with any other retriable error kept the count below the limit forever and
 // the records never failed. Now only a successful produce resets the count;
-// other errors leave it unchanged.
+// other errors leave it unchanged. Once over the limit, another error is still
+// retried.
 func TestProduceUnknownFailLimitNotResetByOtherErrors(t *testing.T) {
 	t.Parallel()
 	const testTopic = "foo"
@@ -3499,12 +3500,18 @@ func TestProduceUnknownFailLimitNotResetByOtherErrors(t *testing.T) {
 	// Fail every produce request, alternating UNKNOWN_TOPIC_OR_PARTITION
 	// with the retriable NOT_ENOUGH_REPLICAS. Only the unknown errors may
 	// count toward the fail limit; the others must not reset the count.
+	// The fifth request is the third unknown error and fails the record;
+	// the sixth is the next record's, and we accept its retry.
 	var produceCalls atomic.Int32
 	c.ControlKey(int16(kmsg.Produce), func(kreq kmsg.Request) (kmsg.Response, error, bool) {
 		c.KeepControl()
+		call := produceCalls.Add(1)
+		if call > 6 {
+			return nil, nil, false
+		}
 		req := kreq.(*kmsg.ProduceRequest)
 		errCode := kerr.UnknownTopicOrPartition.Code
-		if produceCalls.Add(1)%2 == 0 {
+		if call%2 == 0 {
 			errCode = kerr.NotEnoughReplicas.Code
 		}
 		resp := req.ResponseKind().(*kmsg.ProduceResponse)
@@ -3543,6 +3550,7 @@ func TestProduceUnknownFailLimitNotResetByOtherErrors(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("produce did not fail within 10s; interleaved errors are resetting the unknown-topic fail limit")
 	}
+	produceSync(t, cl, kgo.StringRecord("y"))
 }
 
 // reentrantDisconnectHook re-enters the client from OnBrokerDisconnect.
