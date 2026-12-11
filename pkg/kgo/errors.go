@@ -33,6 +33,11 @@ func isRetryableBrokerErr(err error) bool {
 	if err == nil {
 		return false
 	}
+	// Before the os.SyscallError check below, which does not retry a
+	// failed dial that Authenticate's error can wrap.
+	if _, ok := errors.AsType[*errSASLAuthenticate](err); ok {
+		return true
+	}
 	// https://github.com/golang/go/issues/45729
 	//
 	// Temporary is relatively useless. We will still check for the
@@ -357,6 +362,12 @@ func (e *errProducerIDLoadFail) Error() string {
 }
 
 func (e *errProducerIDLoadFail) Unwrap() error { return e.err }
+
+// Marks an Authenticate error as retryable; see doSasl.
+type errSASLAuthenticate struct{ err error }
+
+func (e *errSASLAuthenticate) Error() string { return e.err.Error() }
+func (e *errSASLAuthenticate) Unwrap() error { return e.err }
 
 const (
 	firstReadDial uint8 = iota

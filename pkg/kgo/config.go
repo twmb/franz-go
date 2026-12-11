@@ -1036,6 +1036,10 @@ func MetadataMinAge(age time.Duration) Opt {
 // connections will use that mechanism. If the first mechanism fails, the
 // client will pick the first supported mechanism. If the broker does not
 // support any client mechanisms, connections will fail.
+//
+// Once a broker the client discovered through metadata has answered, a
+// request whose connection fails Authenticate is retried, because the error
+// more likely comes from a token or credentials service failing briefly.
 func SASL(sasls ...sasl.Mechanism) Opt {
 	return clientOpt{func(cfg *cfg) { cfg.sasls = append(cfg.sasls, sasls...) }}
 }

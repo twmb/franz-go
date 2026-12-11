@@ -1257,7 +1257,8 @@ func (cxn *brokerCxn) init(isProduceCxn bool, tries int) error {
 	}
 
 	if err := cxn.sasl(); err != nil {
-		if !errors.Is(err, ErrClientClosed) && !errors.Is(err, errSASLFallback) && !isRetryableBrokerErr(err) {
+		_, authErr := errors.AsType[*errSASLAuthenticate](err) // retryable, but still worth an error log
+		if !errors.Is(err, ErrClientClosed) && !errors.Is(err, errSASLFallback) && (authErr || !isRetryableBrokerErr(err)) {
 			cxn.cl.cfg.logger.Log(LogLevelError, "unable to initialize sasl", "broker", logID(cxn.b.meta.NodeID), "err", err)
 		}
 		return err
@@ -1489,7 +1490,12 @@ func (cxn *brokerCxn) sasl() error {
 func (cxn *brokerCxn) doSasl(authenticate bool) error {
 	session, clientWrite, err := cxn.mechanism.Authenticate(cxn.cl.ctx, cxn.addr)
 	if err != nil {
-		return err
+		// Until a discovered broker has answered, an error more likely
+		// means bad SASL config than a token service failing briefly.
+		if isContextErr(err) || !cxn.cl.brokerAnswered.Load() {
+			return err
+		}
+		return &errSASLAuthenticate{err}
 	}
 	if len(clientWrite) == 0 {
 		return fmt.Errorf("unexpected server-write sasl with mechanism %s", cxn.mechanism.Name())
