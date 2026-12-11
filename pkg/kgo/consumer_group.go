@@ -1662,6 +1662,11 @@ func (g *groupConsumer) handleJoinResp(resp *kmsg.JoinGroupResponse) (restart bo
 			g.memberGen.storeMember(resp.MemberID) // KIP-394
 			g.cfg.logger.Log(LogLevelInfo, "join returned MemberIDRequired, rejoining with response's MemberID", "group", g.cfg.group, "member_id", resp.MemberID)
 			return true, "", nil, nil
+		case kerr.RebalanceInProgress:
+			// Kafka converted the classic group to a consumer
+			// group while we waited.
+			g.cfg.logger.Log(LogLevelInfo, "join returned RebalanceInProgress, rejoining", "group", g.cfg.group)
+			return true, "", nil, nil
 		case kerr.UnknownMemberID:
 			// The group removed us. If we still own partitions
 			// (cooperative), another member may own them now, so we

@@ -6593,3 +6593,47 @@ func TestPausedTopicSplitAcrossFetchEntries(t *testing.T) {
 		t.Errorf("second poll got %v, want one record from a/1", fs.Records())
 	}
 }
+
+// Ensure a JoinGroup answered REBALANCE_IN_PROGRESS (Kafka converting the
+// group to a consumer group) rejoins without losing partitions.
+func TestClassicJoinRebalanceInProgressRejoins(t *testing.T) {
+	t.Parallel()
+	const topic, group = "join-rip", "join-rip-g"
+	c := newCluster(t, NumBrokers(1), SeedTopics(1, topic))
+
+	assigned := make(chan struct{}, 1)
+	var lost atomic.Int32
+	cl := newPlainClient(t, c,
+		kgo.ConsumerGroup(group),
+		kgo.ConsumeTopics(topic),
+		kgo.OnPartitionsAssigned(func(context.Context, *kgo.Client, map[string][]int32) {
+			select {
+			case assigned <- struct{}{}:
+			default:
+			}
+		}),
+		kgo.OnPartitionsLost(func(context.Context, *kgo.Client, map[string][]int32) { lost.Add(1) }),
+	)
+	waitCh(t, assigned, "the member never joined")
+
+	// The first join after ForceRebalance is answered REBALANCE_IN_PROGRESS,
+	// and the second is the rejoin.
+	rejoined := make(chan struct{})
+	var joins int
+	c.ControlKey(int16(kmsg.JoinGroup), func(kreq kmsg.Request) (kmsg.Response, error, bool) {
+		joins++
+		if joins == 2 {
+			close(rejoined)
+			return nil, nil, false
+		}
+		c.KeepControl()
+		resp := kreq.ResponseKind().(*kmsg.JoinGroupResponse)
+		resp.ErrorCode = kerr.RebalanceInProgress.Code
+		return resp, nil, true
+	})
+	cl.ForceRebalance()
+	waitCh(t, rejoined, "the member never rejoined")
+	if n := lost.Load(); n != 0 {
+		t.Errorf("OnPartitionsLost ran %d time(s), want 0", n)
+	}
+}
