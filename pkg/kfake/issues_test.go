@@ -487,34 +487,33 @@ func TestIssue906(t *testing.T) {
 	}
 }
 
-// A produce to a topic that does not exist. A regex consumer requests all
-// topics, so the topic is missing from that response.
-//
-// With AllowAutoTopicCreation, the metadata loop first sends a request naming
-// the unknown produce topics, so the broker creates them. If that request
-// fails, the loop must keep running and the produce must still succeed. One
-// failure is enough: the request is the first on its connection, and kgo does
-// not retry an EOF on a connection's first read until a discovered broker has
-// answered.
-//
-// Without AllowAutoTopicCreation, the metadata loop still names the unknown
-// produce topic, so the produce fails with UNKNOWN_TOPIC_OR_PARTITION, as it
-// does when the client's metadata request names the topic.
+// A produce to a topic that does not exist. A regex consumer names unknown
+// produce topics in a separate request: with auto creation, a failure of that
+// request must not stop the produce; without, the produce fails with
+// UNKNOWN_TOPIC_OR_PARTITION. Once nothing waits on the topic, the client
+// stops requesting it, and a later produce must trigger a request itself.
 func TestProduceToUnknownTopic(t *testing.T) {
 	t.Parallel()
 	const testTopic = "bar"
 
 	for _, tc := range []struct {
-		name       string
-		regex      bool
-		autoCreate bool
+		name         string
+		regex        bool
+		autoCreate   bool
+		produceAgain bool // create the topic and produce again, within MetadataMinAge of the last update
 	}{
-		{"regex, auto create", true, true},
-		{"regex", true, false},
+		{"regex, auto create", true, true, false},
+		{"regex", true, false, false},
+		{"no regex", false, false, false},
+		{"no regex, produce again", false, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			var opts []kgo.Opt
+			minAge := 50 * time.Millisecond // requests that do not stop come this often
+			if tc.produceAgain {
+				minAge = 2 * time.Second
+			}
+			opts := []kgo.Opt{kgo.MetadataMinAge(minAge)}
 			if tc.regex {
 				opts = append(opts, kgo.ConsumeTopics("^foo.*"), kgo.ConsumeRegex())
 			}
@@ -535,6 +534,12 @@ func TestProduceToUnknownTopic(t *testing.T) {
 			} else {
 				c = newCluster(t, NumBrokers(1))
 			}
+			var metadataReqs atomic.Int64
+			c.ControlKey(int16(kmsg.Metadata), func(kmsg.Request) (kmsg.Response, error, bool) {
+				c.KeepControl()
+				metadataReqs.Add(1)
+				return nil, nil, false
+			})
 
 			client, err := kgo.NewClient(append(opts, kgo.SeedBrokers(c.ListenAddrs()...))...)
 			if err != nil {
@@ -558,6 +563,32 @@ func TestProduceToUnknownTopic(t *testing.T) {
 				}
 			case <-time.After(10 * time.Second):
 				t.Fatal("produce did not return")
+			}
+			if !autoCreate {
+				// Retries after the failed produce come at most 250ms
+				// apart, so 400ms with no request means requests stopped.
+				for prev, deadline := int64(-1), time.Now().Add(5*time.Second); ; {
+					n := metadataReqs.Load()
+					if n == prev {
+						break
+					}
+					if time.Now().After(deadline) {
+						t.Fatal("metadata requests did not stop after the produce failed")
+					}
+					prev = n
+					time.Sleep(400 * time.Millisecond)
+				}
+			}
+			if tc.produceAgain {
+				if err := c.CreateTopic(testTopic, 1, nil); err != nil {
+					t.Fatal(err)
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				err := client.ProduceSync(ctx, &kgo.Record{Topic: testTopic, Value: []byte("v")}).FirstErr()
+				cancel()
+				if err != nil {
+					t.Errorf("produce after creating the topic: %v", err)
+				}
 			}
 			client.Close()
 		})

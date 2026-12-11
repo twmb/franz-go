@@ -1363,7 +1363,8 @@ func (cl *Client) partitionsForTopicProduce(pr promisedRec) (*topicPartitions, *
 			return parts, v
 		}
 		cl.addUnknownTopicRecord(pr)
-		cl.triggerUpdateMetadata(false, "reload trigger due to produce topic still not known")
+		// must: the loop does not retry a topic nothing waits on.
+		cl.triggerUpdateMetadata(true, "reload trigger due to produce topic still not known")
 		p.unknownTopicsMu.Unlock()
 
 		return nil, nil // our record is buffered waiting for metadata update; nothing to return
@@ -1582,6 +1583,13 @@ func (cl *Client) bumpRepeatedLoadErr(err error) {
 		default:
 		}
 	}
+}
+
+func (p *producer) waitingOn(topic string) bool {
+	p.unknownTopicsMu.Lock()
+	defer p.unknownTopicsMu.Unlock()
+	_, ok := p.unknownTopics[topic]
+	return ok
 }
 
 func (cl *Client) failUnknownTopics(err error) {

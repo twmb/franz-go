@@ -567,7 +567,7 @@ func (cl *Client) updateMetadata() (retryWhy multiUpdateWhy, err error) {
 	if cl.consumer.s != nil {
 		consumerKind = partitionKindShare
 	}
-	var missingProduceTopics []*topicPartitions
+	var missingProduceTopics []string
 	for _, m := range []struct {
 		priors map[string]*topicPartitions
 		kind   partitionKind
@@ -579,7 +579,7 @@ func (cl *Client) updateMetadata() (retryWhy multiUpdateWhy, err error) {
 			newParts, exists := latest[topic]
 			if !exists {
 				if m.kind == partitionKindProduce {
-					missingProduceTopics = append(missingProduceTopics, priorParts)
+					missingProduceTopics = append(missingProduceTopics, topic)
 				}
 				continue
 			}
@@ -599,18 +599,21 @@ func (cl *Client) updateMetadata() (retryWhy multiUpdateWhy, err error) {
 	// then it is possible in a rare scenario for the broker to not return
 	// a topic that actually does exist and that we previously received a
 	// metadata response for. This is handled above for consuming, we now
-	// handle it the same way for consuming.
+	// handle it the same way for producing. A topic we have never loaded
+	// has no name in its data, so we use the map key.
 	if len(missingProduceTopics) > 0 {
 		var bumpFail []string
-		for _, tps := range missingProduceTopics {
+		for _, topic := range missingProduceTopics {
 			if all {
-				if td := tps.load(); td.when != 0 && time.Since(time.Unix(td.when, 0)) > cl.cfg.missingTopicDelete {
-					bumpFail = append(bumpFail, td.topic)
-				} else {
-					retryWhy.add(td.topic, -1, errMissingTopic)
+				td := tpsProducerLoad[topic].load()
+				switch {
+				case td.when != 0 && time.Since(time.Unix(td.when, 0)) > cl.cfg.missingTopicDelete:
+					bumpFail = append(bumpFail, topic)
+				case len(td.partitions) > 0 || cl.producer.waitingOn(topic): // a topic that never loaded and has no records waiting needs no retry
+					retryWhy.add(topic, -1, errMissingTopic)
 				}
 			} else {
-				bumpFail = append(bumpFail, tps.load().topic)
+				bumpFail = append(bumpFail, topic)
 			}
 		}
 		if len(bumpFail) > 0 {
@@ -907,7 +910,11 @@ func (cl *Client) mergeTopicPartitions(
 		} else if !kerr.IsRetriable(r.loadErr) || cl.cfg.keepRetryableFetchErrors {
 			cl.consumer.addFakeReadyForDraining(topic, -1, r.loadErr, "metadata refresh has a load error on this entire topic")
 		}
-		retryWhy.add(topic, -1, r.loadErr)
+		// A new produce to a never-loaded topic triggers an update, so
+		// such a topic with nothing waiting needs no retry.
+		if !isProduce || len(lv.partitions) > 0 || cl.producer.waitingOn(topic) {
+			retryWhy.add(topic, -1, r.loadErr)
+		}
 		return
 	}
 
