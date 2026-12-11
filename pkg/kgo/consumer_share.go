@@ -1366,7 +1366,10 @@ func (sc *shareConsumer) applyMoves(s *source, k kip951move) {
 	//
 	// A cursor that moved to another source while we handled the response
 	// is no longer on this source, so we drop its staged move. A move
-	// removes the cursor under s.share.mu.
+	// removes the cursor under s.share.mu and stores the cursor's new
+	// source after unlocking, so c.source of a cursor in the middle of a
+	// move is still this source here. We set moving on that cursor as
+	// well, and doMove clears moving when the staged move runs.
 	s.share.mu.Lock()
 	for c := range k.shareCursors {
 		if c.source.Load() != s {
@@ -2660,7 +2663,9 @@ func (s *source) shareFetch(doneFetch chan<- bool) (fetched, acked bool) {
 	// is in flight, and our response must not change a cursor we no
 	// longer own. The move removes the cursor under our share.mu, so we
 	// change counts under share.mu and only for cursors still on this
-	// source.
+	// source. The move stores the cursor's new source after unlocking, so
+	// c.source of a cursor in the middle of a move is still this source,
+	// and we can bump or reset that cursor's counts one extra time.
 	var fails int32
 	s.share.mu.Lock()
 	for _, c := range res.errored {

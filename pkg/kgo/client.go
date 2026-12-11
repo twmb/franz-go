@@ -709,13 +709,13 @@ func (cl *Client) Ping(ctx context.Context) error {
 //
 // For producing, this clears all knowledge that these topics have ever been
 // produced to. Producing to the topic again may result in out of order
-// sequence number errors, or, if idempotency is disabled and the sequence
-// numbers align, may result in invisibly discarded records at the broker.
-// Purging a topic that was previously produced to may be useful to free up
-// resources if you are producing to many disparate and short lived topic in
-// the lifetime of this client and you do not plan to produce to the topic
-// anymore. You may want to flush buffered records before purging if records
-// for a topic you are purging are currently in flight.
+// sequence number errors, or, if the sequence numbers align, may result in
+// invisibly discarded records at the broker. Purging a topic that was
+// previously produced to may be useful to free up resources if you are
+// producing to many disparate and short lived topic in the lifetime of this
+// client and you do not plan to produce to the topic anymore. You may want to
+// flush buffered records before purging if records for a topic you are purging
+// are currently in flight.
 //
 // Do not purge topics that are in active transactions. Doing so may result in
 // EndTransaction returning without ending the transaction or, against Kafka
