@@ -1287,7 +1287,6 @@ func (c *consumer) assignPartitions(assignments map[string]map[int32]Offset, how
 			} else { // invalidateMatching or setMatching
 				if assignTopic, ok := assignments[usedCursor.topic]; ok {
 					if how == assignPurgeMatching { // topic level
-						usedCursor.source.removeCursor(usedCursor)
 						shouldKeep = false
 					} else if assignPart, ok := assignTopic[usedCursor.partition]; ok {
 						if how == assignInvalidateMatching {
@@ -1396,9 +1395,16 @@ func (c *consumer) assignPartitions(assignments map[string]map[int32]Offset, how
 			// mapLoadsToBrokers could be expecting topic foo to be
 			// there (from the session!), so if we purge foo before
 			// stopping the session, we will panic.
+			// Every partition has a cursor, consumed or not.
 			topics := make([]string, 0, len(assignments))
+			loaded := tps.load()
 			for t := range assignments {
 				topics = append(topics, t)
+				if td := loaded.loadTopic(t); td != nil {
+					for _, p := range td.partitions {
+						p.cursor.source.removeCursor(p.cursor)
+					}
+				}
 			}
 			tps.purgeTopics(topics)
 		}
