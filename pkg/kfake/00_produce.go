@@ -264,7 +264,9 @@ func (c *Cluster) handleProduce(creq *clientReq) (kmsg.Response, error) {
 				fail(rt, rp, pd, kerr.CorruptMessage.Code, "")
 				continue
 			}
-			if b.LastOffsetDelta != b.NumRecords-1 {
+			// Like Kafka, we refuse a count of zero or less before
+			// reading a record.
+			if b.NumRecords <= 0 || b.LastOffsetDelta != b.NumRecords-1 {
 				fail(rt, rp, pd, kerr.InvalidRecord.Code, "")
 				continue
 			}

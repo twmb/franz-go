@@ -1700,6 +1700,13 @@ func TestProduceBatch(t *testing.T) {
 		// Bytes 26 and 60 end the last offset delta and the record
 		// count: one record that claims to be two.
 		{name: "record-count", rec: kvRecord(), mod: func(b []byte) []byte { b[26], b[60] = 1, 2; return sealBatch(b) }, want: kerr.InvalidRecord},
+		// Bytes 23 through 26 are the last offset delta: no records, a
+		// count of zero, and a delta of -1.
+		{name: "record-count-zero", rec: kvRecord(), mod: func(b []byte) []byte {
+			copy(b[23:], []byte{0xff, 0xff, 0xff, 0xff})
+			b[60] = 0
+			return sealBatch(b[:61])
+		}, want: kerr.InvalidRecord},
 		{name: "append-fails", rec: kvRecord(), want: kerr.KafkaStorageError, failWrite: true},
 		// Byte 61 starts the record: a length varint of 63 runs past
 		// the batch, and one byte more than its fields take pads it.
