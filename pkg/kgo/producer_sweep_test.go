@@ -37,9 +37,9 @@ func batchPromisesLen(cl *Client) int {
 //
 //  1. The bound holds: a TryProduce failure spin-loop plateaus the ring at
 //     exactly maxLen (the spinner parks); it must not push past it.
-//  2. Internal pushes never park: purgeTopics/failBufferedRecords push under
-//     topicsMu+unknownTopicsMu, storePartitionsUpdate under unknownTopicsMu,
-//     and recBuf failure paths under recBuf.mu. The promise worker is the
+//  2. Internal pushes never park: purgeTopics pushes under
+//     topicsMu+unknownTopicsMu, failBufferedRecords and storePartitionsUpdate
+//     under unknownTopicsMu, and recBuf failure paths under recBuf.mu. The promise worker is the
 //     ring's only drainer and re-enters those locks through user promises,
 //     so a parked lock-holder deadlocks the client. Internal pushes are
 //     bounded by the max-buffered admission instead, so forcing them does
@@ -778,5 +778,67 @@ func TestFatalMetadataErrFailsRecords(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+// A produce between failBufferedRecords and an in-flight metadata update must
+// wait on the topic the update stores through, or the topic's partitions get
+// a second set of record buffers.
+func TestFailBufferedRecordsKeepsTopics(t *testing.T) {
+	t.Parallel()
+
+	cl, err := NewClient(SeedBrokers("127.0.0.1:1"), ManualFlushing()) // metadata never loads; the record stays buffered
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cl.Close()
+	p := &cl.producer
+
+	results := make(chan error, 2)
+	produce := func() {
+		cl.Produce(context.Background(), &Record{Topic: "T", Value: []byte("v")}, func(_ *Record, err error) { results <- err })
+	}
+	produce()
+
+	// We stand in for an update, which runs on the metadata goroutine and
+	// read T before its request.
+	var (
+		l, after *topicPartitions
+		firstErr error
+		batches  int
+	)
+	cl.blockingMetadataFn(func() {
+		l = p.topics.load()["T"]
+		cl.failBufferedRecords(ErrAborting)
+		firstErr = <-results
+		produce()
+
+		// The update's response gives T one partition.
+		tp := metadataPartition{
+			topic:  "T",
+			leader: 1,
+			sns:    sinkAndSource{sink: cl.newSink(1)},
+		}.newPartition(cl, partitionKindProduce)
+		tp.records.sink.addRecBuf(tp.records)
+		cl.storePartitionsUpdate("T", l, &topicPartitionsData{
+			topic:              "T",
+			partitions:         []*topicPartition{tp},
+			writablePartitions: []*topicPartition{tp},
+		}, false)
+
+		after = p.topics.load()["T"]
+		tp.records.mu.Lock()
+		batches = len(tp.records.batches)
+		tp.records.mu.Unlock()
+	})
+
+	if !errors.Is(firstErr, ErrAborting) {
+		t.Fatalf("first record error = %v, want %v", firstErr, ErrAborting)
+	}
+	if after != l {
+		t.Error("the second produce added T again, so the next update gives T's partitions a second set of record buffers")
+	}
+	if batches != 1 {
+		t.Errorf("T's record buffer has %d batches, want 1 for the second record", batches)
 	}
 }
