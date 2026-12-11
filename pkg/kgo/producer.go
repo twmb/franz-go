@@ -32,7 +32,10 @@ type producer struct {
 	cl *Client
 
 	topicsMu xsync.Mutex // locked to prevent concurrent updates; reads are always atomic
-	topics   *topicsPartitions
+	// Only the metadata goroutine removes topics: an update writes through
+	// the topics it read before its request, and a topic removed and added
+	// back in between would get a second set of record buffers.
+	topics *topicsPartitions
 
 	// Hooks exist behind a pointer because likely they are not used.
 	// We only take up one byte vs. 6.
@@ -791,8 +794,8 @@ type batchPromise struct {
 // promiseBatch finishes a batch of records. This never parks on the ring's
 // maxLen: every caller either carries records already admitted under the
 // max-buffered accounting (sink responses, fail/purge paths) or holds a
-// client lock (purgeTopics and failBufferedRecords under topicsMu and
-// unknownTopicsMu, storePartitionsUpdate under unknownTopicsMu, recBuf
+// client lock (purgeTopics under topicsMu and unknownTopicsMu,
+// failBufferedRecords and storePartitionsUpdate under unknownTopicsMu, recBuf
 // failure paths under recBuf.mu). A parked lock-holder can deadlock: the
 // promise worker is the only goroutine that frees ring space, and a user
 // promise may re-enter the client (TryProduce) and need the very lock the
@@ -1607,16 +1610,13 @@ func (cl *Client) failUnknownTopics(err error) {
 // Clears all buffered records in the client with the given error.
 //
 // - closing client
-// - aborting transaction
-// - fatal AddPartitionsToTxn
+// - unsafely aborting buffered records
+// - a fatal InitProducerID error or an unconfirmed EndTransaction
 //
-// Because the error fails everything, we also empty our unknown topics and
-// delete any topics that were still unknown from the producer's topics.
+// Because the error fails everything, we also empty our unknown topics.
 func (cl *Client) failBufferedRecords(err error) {
 	p := &cl.producer
 
-	p.topicsMu.Lock()
-	defer p.topicsMu.Unlock()
 	p.unknownTopicsMu.Lock()
 	defer p.unknownTopicsMu.Unlock()
 
@@ -1629,12 +1629,8 @@ func (cl *Client) failBufferedRecords(err error) {
 		}
 	}
 
-	toStore := p.topics.clone()
-	defer p.topics.storeData(toStore)
-
 	var toFail [][]promisedRec
 	for topic, unknown := range p.unknownTopics {
-		delete(toStore, topic)
 		delete(p.unknownTopics, topic)
 		close(unknown.wait)
 		toFail = append(toFail, unknown.buffered)

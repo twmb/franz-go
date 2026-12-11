@@ -779,3 +779,53 @@ func TestFatalMetadataErrFailsRecords(t *testing.T) {
 		})
 	}
 }
+
+// A produce between failBufferedRecords and an in-flight metadata update must
+// wait on the topic the update stores through, or the topic's partitions get
+// a second set of record buffers.
+func TestFailBufferedRecordsKeepsTopics(t *testing.T) {
+	t.Parallel()
+
+	cl, err := NewClient(SeedBrokers("127.0.0.1:1"), ManualFlushing()) // metadata never loads; the record stays buffered
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cl.Close()
+	p := &cl.producer
+
+	results := make(chan error, 2)
+	produce := func() {
+		cl.Produce(context.Background(), &Record{Topic: "T", Value: []byte("v")}, func(_ *Record, err error) { results <- err })
+	}
+	produce()
+	l := p.topics.load()["T"] // what an update in flight read before its request
+
+	cl.failBufferedRecords(ErrAborting)
+	if err := <-results; !errors.Is(err, ErrAborting) {
+		t.Fatalf("first record error = %v, want %v", err, ErrAborting)
+	}
+	produce()
+
+	// The update's response gives T one partition.
+	tp := metadataPartition{
+		topic:  "T",
+		leader: 1,
+		sns:    sinkAndSource{sink: cl.newSink(1)},
+	}.newPartition(cl, partitionKindProduce)
+	tp.records.sink.addRecBuf(tp.records)
+	cl.storePartitionsUpdate("T", l, &topicPartitionsData{
+		topic:              "T",
+		partitions:         []*topicPartition{tp},
+		writablePartitions: []*topicPartition{tp},
+	}, false)
+
+	if p.topics.load()["T"] != l {
+		t.Error("the second produce added T again, so the next update gives T's partitions a second set of record buffers")
+	}
+	tp.records.mu.Lock()
+	n := len(tp.records.batches)
+	tp.records.mu.Unlock()
+	if n != 1 {
+		t.Errorf("T's record buffer has %d batches, want 1 for the second record", n)
+	}
+}
