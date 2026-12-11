@@ -530,8 +530,8 @@ func (cl *Client) updateMetadata() (retryWhy multiUpdateWhy, err error) {
 	}
 
 	// If we are consuming with regex and fetched all topics, the metadata
-	// may have returned topics the consumer is not yet tracking. We ensure
-	// that we will store the topics at the end of our metadata update.
+	// may have returned topics the consumer is not yet tracking. We add
+	// those topics to tps below.
 	tpsConsumerLoad := tpsConsumer.load()
 	if all {
 		// We filter out topics will not match any of our regex's.
@@ -541,8 +541,14 @@ func (cl *Client) updateMetadata() (retryWhy multiUpdateWhy, err error) {
 		// `tps` in GetConsumeTopics).
 		allTopics := c.filterMetadataAllTopics(latest)
 
+		// adoptAssignedTopic adds to tps on the 848 heartbeat
+		// goroutine under c.mu. Storing outside c.mu, either store
+		// could fall between the other's load and store and drop the
+		// other's topics.
+		c.mu.Lock()
 		tpsConsumerLoad = tpsConsumer.ensureTopics(allTopics)
-		defer tpsConsumer.storeData(tpsConsumerLoad)
+		tpsConsumer.storeData(tpsConsumerLoad)
+		c.mu.Unlock()
 
 		// For regex consuming, if a topic is not returned in the
 		// response and for at least missingTopicDelete from when we
