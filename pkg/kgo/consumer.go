@@ -1441,6 +1441,10 @@ func (c *consumer) assignPartitions(assignments map[string]map[int32]Offset, how
 		}
 
 		for partition, offset := range partitions {
+			if partition >= 0 && partition < int32(len(topicPartitions.partitions)) {
+				topicPartitions.partitions[partition].cursor.assigned.Store(true)
+			}
+
 			// If we are loading the first record after a millisec,
 			// we go directly to listing offsets. Epoch validation
 			// does not ever set afterMilli.
@@ -2366,6 +2370,7 @@ func (s *consumerSession) handleListOrEpochResults(loaded loadedOffsets) (reload
 				hwm:               prior.hwm,
 			})
 			load.cursor.allowUsable()
+			load.cursor.assigned.Store(true)
 			s.c.usingCursors.use(load.cursor)
 		}
 

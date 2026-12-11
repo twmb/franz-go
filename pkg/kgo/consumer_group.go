@@ -55,6 +55,9 @@ type groupConsumer struct {
 	// assignment did not change by name. A regex topic that is purged
 	// and then rediscovered does this. The next session treats them as
 	// added; see diffAssigned. Guarded by mu.
+	// A session can assign the cursors before or after a topic is added
+	// here, so the next session adds only partitions whose cursor no
+	// session assigned.
 	reassign map[string]struct{}
 
 	// For EOS, before we commit, we force a heartbeat. If the client and
@@ -714,18 +717,38 @@ func (g *groupConsumer) leave(ctx context.Context) {
 	}()
 }
 
-// needsReassign returns whether the assignment names a topic in reassign,
-// whose cursors a new session must assign even though the assignment did
-// not change.
+// needsReassign returns whether the assignment names a topic in reassign with
+// a cursor that no session assigned: a new session must assign the cursor
+// even though the assignment did not change.
 func (g *groupConsumer) needsReassign(assigned map[string][]int32) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	for topic := range g.reassign {
-		if _, ok := assigned[topic]; ok {
+		if partitions, ok := assigned[topic]; ok && g.hasUnassignedCursor(topic, partitions) {
 			return true
 		}
 	}
 	return false
+}
+
+// See reassign.
+func (g *groupConsumer) hasUnassignedCursor(topic string, partitions []int32) bool {
+	parts := g.tps.load().loadTopic(topic)
+	if parts == nil {
+		return false
+	}
+	for _, p := range partitions {
+		if unassignedCursor(parts, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// A partition that metadata has not loaded has no cursor yet, and counts as
+// unassigned.
+func unassignedCursor(parts *topicPartitionsData, p int32) bool {
+	return p >= int32(len(parts.partitions)) || p >= 0 && !parts.partitions[p].cursor.assigned.Load()
 }
 
 // returns the difference of g.nowAssigned and g.lastAssigned.
@@ -741,18 +764,12 @@ func (g *groupConsumer) diffAssigned() (added, lost map[string][]int32) {
 
 	added = make(map[string][]int32, len(nowAssigned))
 	lost = make(map[string][]int32, len(nowAssigned))
-	// A topic in both last and now whose cursors are nonetheless new is
-	// added in full; see reassign.
-	for topic := range reassign {
-		if partitions, ok := nowAssigned[topic]; ok {
-			added[topic] = partitions
-		}
-	}
 
 	// First, we diff lasts: any topic in last but not now is lost,
 	// otherwise, (1) new partitions are added, (2) common partitions are
 	// ignored, and (3) partitions no longer in now are lost.
 	lasts := make(map[int32]struct{}, 100)
+	tps := g.tps.load()
 	for topic, lastPartitions := range g.lastAssigned {
 		nowPartitions, exists := nowAssigned[topic]
 		if !exists {
@@ -765,12 +782,18 @@ func (g *groupConsumer) diffAssigned() (added, lost map[string][]int32) {
 		}
 
 		// Anything now that does not exist in last is new,
-		// otherwise it is in common and we ignore it.
+		// otherwise it is in common and we ignore it, unless
+		// reassign says to assign its cursor.
+		_, reassigning := reassign[topic]
+		parts := tps.loadTopic(topic)
 		for _, nowPartition := range nowPartitions {
 			if _, exists := lasts[nowPartition]; !exists {
 				added[topic] = append(added[topic], nowPartition)
 			} else {
 				delete(lasts, nowPartition)
+				if reassigning && parts != nil && unassignedCursor(parts, nowPartition) {
+					added[topic] = append(added[topic], nowPartition)
+				}
 			}
 		}
 
@@ -2500,7 +2523,8 @@ func (g *groupConsumer) findNewAssignments() {
 	for topic, change := range toChange {
 		g.using[topic] += change.delta
 		// The broker still assigns a topic we start using anew: it was
-		// purged and came back, and only a new session assigns its
+		// purged and came back, or the broker assigned it before
+		// metadata loaded it, and only a new session assigns its
 		// cursors. See reassign.
 		if _, assigned := nowAssigned[topic]; change.isNew && assigned {
 			if g.reassign == nil {

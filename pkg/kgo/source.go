@@ -186,6 +186,9 @@ type cursor struct {
 	// we fetch from the original leader again.
 	moveAt int64
 
+	// Whether a session assigned this cursor; see groupConsumer.reassign.
+	assigned atomic.Bool
+
 	// useState is an atomic that has two states: unusable and usable. A
 	// cursor can be used in a fetch request if it is in the usable state.
 	// Once used, the cursor is unusable, and will be set back to usable
@@ -275,6 +278,7 @@ func (c *cursor) use() *cursorOffsetNext {
 // This also unsets the cursor offset, which is assumed to be unused now.
 // A later assignment starts the cursor fresh, so a fatal batch is forgotten.
 func (c *cursor) unset() {
+	c.assigned.Store(false)
 	c.useState.Store(false)
 	c.fatal.Store(false)
 	c.moving.Store(false)
