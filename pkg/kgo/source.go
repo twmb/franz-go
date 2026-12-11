@@ -1033,6 +1033,14 @@ func (s *source) loopFetch() {
 	select {
 	case <-session.ctx.Done():
 		s.fetchState.hardFinish()
+		// A new session can start after we loaded our session and
+		// before incWorker counted us: stopSession saw no worker to
+		// wait for, and startNewSession's trigger only marked our
+		// running loop to continue, which hardFinish just discarded.
+		// We trigger again so that the new session gets a fetch loop.
+		if consumer.loadSession() != session {
+			s.maybeConsume()
+		}
 		return
 	default:
 	}
