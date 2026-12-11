@@ -453,13 +453,14 @@ func (cl *Client) updateMetadata() (retryWhy multiUpdateWhy, err error) {
 		}
 	}
 
-	// If the user has auto topic creation while producing AND is consuming
-	// via regex, we need to send a separate metadata request with unknown
-	// produce topics before our standard metadata request. The standard
-	// metadata request is sent with a nil Topics field (requesting all),
-	// which prevents us from ever creating the topics.
-	var unknownCreateResp map[string]*metadataTopic
-	if all && cl.cfg.allowAutoTopicCreation {
+	// If the user is consuming via regex, we need to send a separate
+	// metadata request with unknown produce topics before our standard
+	// metadata request. The standard metadata request is sent with a nil
+	// Topics field (requesting all), which prevents us from ever creating
+	// the topics, and its response does not include a topic that does not
+	// exist, so we would never see the error to fail the topic's records.
+	var unknownResp map[string]*metadataTopic
+	if all {
 		// We must not issue the request with unknownTopicsMu locked:
 		// on failure, bumpMetadataFailForTopics locks it.
 		cl.producer.unknownTopicsMu.Lock()
@@ -467,20 +468,10 @@ func (cl *Client) updateMetadata() (retryWhy multiUpdateWhy, err error) {
 		cl.producer.unknownTopicsMu.Unlock()
 
 		if len(unknownTopics) > 0 {
-			var err error
-			unknownCreateResp, err = cl.fetchTopicMetadata(false, unknownTopics, false) // prune: no; unknown produce topics only, the fetch below covers the rest
-			if err != nil && !isFatalMetadataErr(err) {
-				// We bump all produce topics even though we
-				// only explicitly requested unknown ones; this
-				// is a general request failure and we want to
-				// note it (also this is simpler...). On a fatal
-				// error, we count nothing here; see the fetch
-				// below.
-				cl.bumpMetadataFailForTopics(
-					tpsProducerLoad,
-					err,
-				)
-			}
+			// We do not bump on a failure here: the standard request
+			// below bumps if it fails too, and one failed update
+			// counts as one try.
+			unknownResp, _ = cl.fetchTopicMetadata(false, unknownTopics, false) // prune: no; unknown produce topics only, the fetch below covers the rest
 		}
 	}
 
@@ -499,11 +490,11 @@ func (cl *Client) updateMetadata() (retryWhy multiUpdateWhy, err error) {
 	}
 	groupExternal.updateLatest(latest)
 
-	// If regex consuming AND we issued a metadata request to forcefully
-	// create topics, we merge any topics missing into the all-request from
-	// the create-request. It is possible we want to keep failed creation
-	// errors.
-	for t, mt := range unknownCreateResp {
+	// If regex consuming AND we issued a metadata request for unknown
+	// produce topics, we merge any topics missing into the all-request from
+	// that request. This keeps their load errors, such as a failed creation
+	// or UNKNOWN_TOPIC_OR_PARTITION, for the records waiting on the topics.
+	for t, mt := range unknownResp {
 		if _, ok := latest[t]; !ok {
 			latest[t] = mt
 		}
