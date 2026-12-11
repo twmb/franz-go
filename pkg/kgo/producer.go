@@ -220,7 +220,7 @@ func (cl *Client) EnsureProduceConnectionIsOpen(ctx context.Context, brokers ...
 
 type unknownTopicProduces struct {
 	buffered []promisedRec
-	wait     chan error // retryable errors
+	wait     chan error // load errors
 	fatal    chan error // must-signal quit errors; capacity 1
 }
 
@@ -1389,10 +1389,10 @@ func (cl *Client) addUnknownTopicRecord(pr promisedRec) {
 }
 
 // waitUnknownTopic waits for the topic to be resolved by a metadata update
-// (the wait channel is closed, or receives retryable load errors that count
-// toward the retry limits), or for the record/produce contexts, the client,
-// the record timeout, or an abort (the fatal channel) to end the wait and
-// fail all buffered records.
+// (the wait channel is closed, or receives load errors that count toward the
+// retry limits), or for the record/produce contexts, the client, the record
+// timeout, an abort, or a lasting fatal metadata error (the fatal channel) to
+// end the wait and fail all buffered records.
 func (cl *Client) waitUnknownTopic(
 	pctx context.Context, // context passed to Produce
 	rctx context.Context, // context on the record itself
@@ -1579,6 +1579,18 @@ func (cl *Client) bumpRepeatedLoadErr(err error) {
 	for _, unknown := range p.unknownTopics {
 		select {
 		case unknown.wait <- err:
+		default:
+		}
+	}
+}
+
+func (cl *Client) failUnknownTopics(err error) {
+	p := &cl.producer
+	p.unknownTopicsMu.Lock()
+	defer p.unknownTopicsMu.Unlock()
+	for _, unknown := range p.unknownTopics {
+		select {
+		case unknown.fatal <- err:
 		default:
 		}
 	}

@@ -5,9 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
+	"os"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -657,5 +661,107 @@ func TestAuditFlushWokenByBlockedProduceCancel(t *testing.T) {
 			t.Fatalf("iteration %d: Flush hung after a blocked produce was canceled - lost wakeup on the drainBuffered cancel path", i)
 		}
 		<-produceDone
+	}
+}
+
+// A fatal metadata error (a dial returning io.EOF, as with the wrong TLS
+// setting) fails buffered records and reaches polls once it has lasted
+// fatalMetadataErrAfter. A network error (a refused dial) never does, and
+// restarts the count.
+func TestFatalMetadataErrFailsRecords(t *testing.T) {
+	t.Parallel()
+	refused := &net.OpError{Op: "dial", Err: os.NewSyscallError("connect", syscall.ECONNREFUSED)}
+	eof := func(time.Duration) error { return io.EOF }
+	lasted := [2]time.Duration{fatalMetadataErrAfter, 10 * time.Second}
+	restarted := [2]time.Duration{7500*time.Millisecond + fatalMetadataErrAfter, time.Minute}
+	for _, tc := range []struct {
+		name    string
+		opts    []Opt
+		dialErr func(sinceStart time.Duration) error
+		fail    map[string][2]time.Duration // topic => its record fails at or after [0] and before [1]; zero means never
+	}{
+		{"fatal", nil, eof, map[string][2]time.Duration{"K": lasted, "U": lasted}},
+		{"fatal, RecordRetries(0)", []Opt{RecordRetries(0)}, eof, map[string][2]time.Duration{"U": {0, time.Second}}},
+		{"fatal, RecordDeliveryTimeout(2s)", []Opt{RecordDeliveryTimeout(2 * time.Second)}, eof, map[string][2]time.Duration{"U": {2 * time.Second, 3 * time.Second}}},
+		{"refused", nil, func(time.Duration) error { return refused }, map[string][2]time.Duration{"K": {}, "U": {}}},
+		{"refused between fatal", nil, func(d time.Duration) error {
+			if d >= 2500*time.Millisecond && d < 7500*time.Millisecond {
+				return refused
+			}
+			return io.EOF
+		}, map[string][2]time.Duration{"K": restarted, "U": restarted}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				cl, err := NewClient(append([]Opt{
+					SeedBrokers("127.0.0.1:1"),
+					Dialer(func(context.Context, string, string) (net.Conn, error) { return nil, tc.dialErr(time.Since(start)) }),
+					DisableIdempotentWrite(), // without idempotency, the loaded topic's records can fail once the error has lasted
+				}, tc.opts...)...)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer cl.Close()
+
+				// A loaded topic K with one partition on a sink for a
+				// broker the client does not know, so produce requests
+				// never leave and K's records stay buffered.
+				tp := metadataPartition{
+					topic:  "K",
+					leader: 1,
+					sns:    sinkAndSource{sink: cl.newSink(1)},
+				}.newPartition(cl, partitionKindProduce)
+				tp.records.sink.addRecBuf(tp.records)
+				p := &cl.producer
+				p.topics.storeTopics([]string{"K"})
+				p.topics.load()["K"].v.Store(&topicPartitionsData{
+					topic:              "K",
+					partitions:         []*topicPartition{tp},
+					writablePartitions: []*topicPartition{tp},
+				})
+
+				type result struct {
+					at  time.Duration
+					err error
+				}
+				// The client's first metadata request fails before we
+				// produce, so U's first try is the update that the
+				// produce triggers.
+				synctest.Wait()
+				results := make(map[string]chan result)
+				for topic := range tc.fail {
+					c := make(chan result, 1)
+					results[topic] = c
+					cl.Produce(context.Background(), &Record{Topic: topic, Value: []byte("v")}, func(_ *Record, err error) {
+						c <- result{time.Since(start), err}
+					})
+				}
+				time.Sleep(time.Minute)
+
+				for topic, want := range tc.fail {
+					var r result
+					select {
+					case r = <-results[topic]:
+					default:
+						if want != [2]time.Duration{} {
+							t.Errorf("%s's record did not fail, want it to fail in [%v, %v)", topic, want[0], want[1])
+						}
+						continue
+					}
+					if want == [2]time.Duration{} {
+						t.Errorf("%s's record failed at %v, want it to never fail: %v", topic, r.at, r.err)
+						continue
+					}
+					if !errors.Is(r.err, io.EOF) && !errors.Is(r.err, refused) { // an *ErrFirstReadEOF unwraps to io.EOF
+						t.Errorf("%s's record error = %v, want the dial error as its cause", topic, r.err)
+					}
+					if r.at < want[0] || r.at >= want[1] {
+						t.Errorf("%s's record failed at %v, want in [%v, %v)", topic, r.at, want[0], want[1])
+					}
+				}
+			})
+		})
 	}
 }

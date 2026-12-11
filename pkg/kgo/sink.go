@@ -1863,15 +1863,22 @@ func (recBuf *recBuf) unlingerAndManuallyDrain() {
 	recBuf.sink.maybeDrain()
 }
 
+func classifyLoadErr(err error) (netErr, retryableErr bool) {
+	netErr = isRetryableBrokerErr(err) || isDialNonTimeoutErr(err)
+	retryableErr = kerr.IsRetriable(err) || errors.Is(err, errMissingMetadataPartition)
+	return netErr, retryableErr
+}
+
 // bumpRepeatedLoadErr is provided to bump a buffer's number of consecutive
 // load errors during metadata updates.
 //
 // Partition load errors are generally temporary (leader/listener/replica not
 // available, or a metadata response from an out of date broker that is
 // missing a partition we know about), and this try bump is not expected to do
-// much. Records are failed only once a bound trips: the record timeout or
-// retry limit, or for unknown-partition style errors (including a metadata
-// response missing the partition), the unknown fail limit.
+// much. Records can fail immediately on an error that is neither a network
+// error nor retryable, and otherwise only once a bound trips: the record
+// timeout or retry limit, or for unknown-partition style errors (including a
+// metadata response missing the partition), the unknown fail limit.
 func (recBuf *recBuf) bumpRepeatedLoadErr(err error) {
 	recBuf.mu.Lock()
 	defer recBuf.mu.Unlock()
@@ -1886,11 +1893,10 @@ func (recBuf *recBuf) bumpRepeatedLoadErr(err error) {
 	batch0.tries.Add(1)
 	batch0.mu.Lock()
 	var (
-		canFail        = !recBuf.cl.idempotent() || recBuf.cl.cfg.allowIdempotentProduceCancellation || (batch0.canFailFromLoadErrs && !batch0.unsureIfProduced) // we can only fail if we are not idempotent, cancellation is allowed, or if we have no outstanding requests
-		batch0Fail     = batch0.maybeFailErr(&recBuf.cl.cfg) != nil                                                                                              // timeout, retries, or aborting
-		netErr         = isRetryableBrokerErr(err) || isDialNonTimeoutErr(err)                                                                                   // we can fail if this is *not* a network error
-		retryableErr   = kerr.IsRetriable(err) || errors.Is(err, errMissingMetadataPartition)                                                                    // we fail if this is not a retryable error (missing-metadata-partition retries like unknown topic),
-		isUnknownLimit = recBuf.checkUnknownFailLimit(err)                                                                                                       // or if it is, but it is an unknown topic error and we are at our limit
+		canFail              = !recBuf.cl.idempotent() || recBuf.cl.cfg.allowIdempotentProduceCancellation || (batch0.canFailFromLoadErrs && !batch0.unsureIfProduced) // we can only fail if we are not idempotent, cancellation is allowed, or if we have no outstanding requests
+		batch0Fail           = batch0.maybeFailErr(&recBuf.cl.cfg) != nil                                                                                              // timeout, retries, or aborting
+		netErr, retryableErr = classifyLoadErr(err)                                                                                                                    // we fail if this is neither a network error nor retryable,
+		isUnknownLimit       = recBuf.checkUnknownFailLimit(err)                                                                                                       // or if it is a retryable unknown topic error and we are at our limit
 
 		willFail = canFail && (batch0Fail || !netErr && (!retryableErr || retryableErr && isUnknownLimit))
 	)

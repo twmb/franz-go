@@ -251,12 +251,30 @@ func (cl *Client) blockingMetadataFn(fn func()) {
 	}
 }
 
+// fatalMetadataErrAfter is how long metadata requests must keep failing with
+// errors that are neither network errors nor retryable before buffered
+// records fail. A misconfigured client
+// fails on every request, while one such failure can pass on its own (a
+// broker shutting down, a connection rate limit). Metadata retries are
+// MetadataMinAge apart, 5s by default; fatalMetadataErrAfter is a little under
+// 5s, so a misconfigured client fails at its second regular try.
+const fatalMetadataErrAfter = 4500 * time.Millisecond
+
+// Returns whether a failed metadata request's error is neither a network error
+// nor retryable. updateMetadataLoop fails records on such an error only once
+// the error has lasted fatalMetadataErrAfter.
+func isFatalMetadataErr(err error) bool {
+	netErr, retryableErr := classifyLoadErr(err)
+	return err != nil && !netErr && !retryableErr
+}
+
 // updateMetadataLoop updates metadata whenever the update ticker ticks,
 // or whenever deliberately triggered.
 func (cl *Client) updateMetadataLoop() {
 	defer close(cl.metadone)
 	var consecutiveErrors int
 	var lastAt time.Time
+	var fatalSince time.Time // when requests began failing fatally
 
 	ticker := time.NewTicker(cl.cfg.metadataMaxAge)
 	defer ticker.Stop()
@@ -319,6 +337,11 @@ loop:
 
 		retryWhy, err := cl.updateMetadata()
 		lastAt = time.Now()
+		if !isFatalMetadataErr(err) {
+			fatalSince = time.Time{}
+		} else if fatalSince.IsZero() {
+			fatalSince = lastAt
+		}
 		if err == nil {
 			cl.pruneSinksAndSources()
 		}
@@ -373,6 +396,12 @@ loop:
 		}
 
 		consecutiveErrors++
+		if !fatalSince.IsZero() && lastAt.Sub(fatalSince) >= fatalMetadataErrAfter {
+			// The error has lasted: a loaded topic's unsent
+			// records fail, and records waiting on a new topic fail.
+			cl.bumpMetadataFailForTopics(cl.producer.topics.load(), err)
+			cl.failUnknownTopics(err)
+		}
 		// We sleep a bit in case the max metadata age is very small;
 		// typically this sleep is inconsequential.
 		after := time.NewTimer(cl.cfg.retryBackoff(consecutiveErrors))
@@ -451,11 +480,13 @@ func (cl *Client) updateMetadata() (retryWhy multiUpdateWhy, err error) {
 		if len(unknownTopics) > 0 {
 			var err error
 			unknownCreateResp, err = cl.fetchTopicMetadata(false, unknownTopics, false) // prune: no; unknown produce topics only, the fetch below covers the rest
-			if err != nil {
+			if err != nil && !isFatalMetadataErr(err) {
 				// We bump all produce topics even though we
 				// only explicitly requested unknown ones; this
 				// is a general request failure and we want to
-				// note it (also this is simpler...).
+				// note it (also this is simpler...). A fatal
+				// error fails records only once it lasts; see
+				// updateMetadataLoop.
 				cl.bumpMetadataFailForTopics(
 					tpsProducerLoad,
 					err,
@@ -466,10 +497,14 @@ func (cl *Client) updateMetadata() (retryWhy multiUpdateWhy, err error) {
 
 	latest, err := cl.fetchTopicMetadata(all, reqTopics, true) // prune: yes; everything we track, so anything else is unwanted
 	if err != nil {
-		cl.bumpMetadataFailForTopics( // bump load failures for all topics
-			tpsProducerLoad,
-			err,
-		)
+		// Loaded topics' records fail on a fatal error only once the
+		// error lasts (updateMetadataLoop); records waiting on a new
+		// topic still count the error as a try.
+		requested := tpsProducerLoad
+		if isFatalMetadataErr(err) {
+			requested = nil
+		}
+		cl.bumpMetadataFailForTopics(requested, err)
 		return nil, err
 	}
 	groupExternal.updateLatest(latest)
