@@ -137,6 +137,18 @@ func isDialNonTimeoutErr(err error) bool {
 	return ok && ne.Op == "dial" && !ne.Timeout()
 }
 
+func isNetworkErr(err error) bool {
+	return isRetryableBrokerErr(err) || isDialNonTimeoutErr(err)
+}
+
+func isRetryableMetadataErr(err error) bool {
+	return kerr.IsRetriable(err) || errors.Is(err, errMissingMetadataPartition)
+}
+
+func isFatalMetadataErr(err error) bool {
+	return err != nil && !isNetworkErr(err) && !isRetryableMetadataErr(err)
+}
+
 func isAnyDialErr(err error) bool {
 	ne, ok := errors.AsType[*net.OpError](err)
 	return ok && ne.Op == "dial"

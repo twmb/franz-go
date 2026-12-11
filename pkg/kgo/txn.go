@@ -724,15 +724,7 @@ func (cl *Client) AbortBufferedRecords(ctx context.Context) error {
 
 	// We must clear unknown topics ourselves, because flush just waits
 	// like normal.
-	p := &cl.producer
-	p.unknownTopicsMu.Lock()
-	for _, unknown := range p.unknownTopics {
-		select {
-		case unknown.fatal <- ErrAborting:
-		default:
-		}
-	}
-	p.unknownTopicsMu.Unlock()
+	cl.failUnknownTopics(ErrAborting)
 
 	// Setting the aborting state allows records to fail before
 	// or after produce requests; thus, now we just flush.

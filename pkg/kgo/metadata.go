@@ -257,6 +257,7 @@ func (cl *Client) updateMetadataLoop() {
 	defer close(cl.metadone)
 	var consecutiveErrors int
 	var lastAt time.Time
+	var fatalSince time.Time
 
 	ticker := time.NewTicker(cl.cfg.metadataMaxAge)
 	defer ticker.Stop()
@@ -319,6 +320,11 @@ loop:
 
 		retryWhy, err := cl.updateMetadata()
 		lastAt = time.Now()
+		if !isFatalMetadataErr(err) {
+			fatalSince = time.Time{}
+		} else if fatalSince.IsZero() {
+			fatalSince = lastAt
+		}
 		if err == nil {
 			cl.pruneSinksAndSources()
 		}
@@ -373,6 +379,22 @@ loop:
 		}
 
 		consecutiveErrors++
+		// A broker can answer one request with a fatal error and the
+		// next without, such as an MSK broker limiting new connections,
+		// so records fail only once fatal errors last a MetadataMinAge.
+		// A first-read EOF is fatal only when shouldRetryImmediateEOF
+		// declined to retry it: on a new client, always; on a running
+		// client, once the broker's EOFs have lasted a minute. Until
+		// then, the EOF is a network error, so isFatalMetadataErr
+		// returns false and fatalSince stays zero.
+		if !fatalSince.IsZero() && lastAt.Sub(fatalSince) >= cl.cfg.metadataMinAge {
+			// The bump fails a loaded partition's records unless
+			// the producer is idempotent and the partition's first
+			// batch may have been sent. A new topic's records were
+			// never sent, so failUnknownTopics fails them all.
+			cl.bumpMetadataFailForTopics(cl.producer.topics.load(), err)
+			cl.failUnknownTopics(err)
+		}
 		// We sleep a bit in case the max metadata age is very small;
 		// typically this sleep is inconsequential.
 		after := time.NewTimer(cl.cfg.retryBackoff(consecutiveErrors))
@@ -451,11 +473,13 @@ func (cl *Client) updateMetadata() (retryWhy multiUpdateWhy, err error) {
 		if len(unknownTopics) > 0 {
 			var err error
 			unknownCreateResp, err = cl.fetchTopicMetadata(false, unknownTopics, false) // prune: no; unknown produce topics only, the fetch below covers the rest
-			if err != nil {
+			if err != nil && !isFatalMetadataErr(err) {
 				// We bump all produce topics even though we
 				// only explicitly requested unknown ones; this
 				// is a general request failure and we want to
-				// note it (also this is simpler...).
+				// note it (also this is simpler...). On a fatal
+				// error, we count nothing here; see the fetch
+				// below.
 				cl.bumpMetadataFailForTopics(
 					tpsProducerLoad,
 					err,
@@ -466,10 +490,15 @@ func (cl *Client) updateMetadata() (retryWhy multiUpdateWhy, err error) {
 
 	latest, err := cl.fetchTopicMetadata(all, reqTopics, true) // prune: yes; everything we track, so anything else is unwanted
 	if err != nil {
-		cl.bumpMetadataFailForTopics( // bump load failures for all topics
-			tpsProducerLoad,
-			err,
-		)
+		// We do not bump a loaded topic's partitions on a fatal error,
+		// because the bump would fail their records immediately.
+		// updateMetadataLoop fails them once fatal errors have lasted a
+		// MetadataMinAge.
+		if isFatalMetadataErr(err) {
+			cl.bumpUnknownTopics(err)
+		} else {
+			cl.bumpMetadataFailForTopics(tpsProducerLoad, err)
+		}
 		return nil, err
 	}
 	groupExternal.updateLatest(latest)
