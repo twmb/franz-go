@@ -2,6 +2,7 @@ package kgo
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -145,11 +146,11 @@ func (s *sink) createReq(id int64, epoch int16) (*produceRequest, *kmsg.AddParti
 		// moved to such a broker after merging fails its records back to
 		// you here rather than retrying a request the broker rejects.
 		if v := s.produceVersion.Load(); batch.stream != nil && v >= 0 && (v < 3 || v < 7 && batch.stream.codec == CodecZstd) {
-			// Only once nothing is inflight ahead of it: failAllRecords
+			// Only once nothing is inflight ahead of it: failFromBatch0
 			// drops inflight batches too, and the seq chain with them
 			// (see tryAddBatch). Their responses re-trigger the drain.
 			if batch == recBuf.batches[0] {
-				recBuf.failAllRecords(errMergedBatchUnsupported)
+				recBuf.failFromBatch0(errMergedBatchUnsupported)
 			}
 			recBuf.mu.Unlock()
 			continue
@@ -447,7 +448,7 @@ func (s *sink) produce(sem <-chan struct{}) bool {
 							if rctx := r0.cancelingCtx(); rctx != nil {
 								select {
 								case <-rctx.Done():
-									failAll = true // we must not call failAllRecords here, because failAllRecords locks batches!
+									failAll = true // we must not call failFromBatch0 here, because failFromBatch0 locks batches!
 								default:
 								}
 							}
@@ -455,7 +456,7 @@ func (s *sink) produce(sem <-chan struct{}) bool {
 						batch0.mu.Unlock()
 					}
 					if failAll {
-						recBuf.failAllRecords(err)
+						recBuf.failFromBatch0(err)
 					}
 					recBuf.mu.Unlock()
 				}
@@ -887,11 +888,13 @@ func (s *sink) handleReqClientErr(req *produceRequest, err error) {
 		//
 		// A request is over BrokerMaxWriteBytes only if a batch is
 		// larger as written than as built (see tryAddBatch). No
-		// request can take that batch to this broker, so the records
-		// fail with the error a broker gives for a batch that is too
-		// large.
+		// request can take that batch to this broker, so the batch's
+		// records fail with the error a broker gives for a batch that
+		// is too large.
+		fail := (*recBuf).failAllRecords
 		if errors.Is(err, errRequestTooLarge) {
 			err = fmt.Errorf("%w: %w", kerr.MessageTooLarge, err)
+			fail = (*recBuf).failFromBatch0
 		}
 		s.cl.cfg.logger.Log(LogLevelError, "unable to issue a produce request that the broker can handle, failing records", "broker", logID(s.nodeID), "err", err)
 		req.batches.eachOwnerLocked(func(batch seqRecBatch) {
@@ -899,7 +902,7 @@ func (s *sink) handleReqClientErr(req *produceRequest, err error) {
 				return
 			}
 			if !batch.unsureIfProduced || s.cl.cfg.disableIdempotency || s.cl.cfg.allowIdempotentProduceCancellation {
-				batch.owner.failAllRecords(err)
+				fail(batch.owner, err)
 			}
 		})
 		s.handleRetryBatches(req.batches, nil, req.backoffSeq, true, false, "produce request failed before it was written")
@@ -1325,11 +1328,12 @@ func (s *sink) handleReqRespBatch(
 		fallthrough
 	default:
 		if err != nil {
+			batch.reject(err, rp)
 			s.cl.cfg.logger.Log(LogLevelInfo, "batch in a produce request failed",
 				"broker", logID(s.nodeID),
 				"topic", topic,
 				"partition", rp.Partition,
-				"err", err,
+				"err", cmp.Or(batch.err, err),
 				"err_is_retryable", kerr.IsRetriable(err),
 				"max_retries_reached", !failUnknown && batch.tries.Load() > s.cl.cfg.recordRetries,
 			)
@@ -1362,6 +1366,30 @@ func (s *sink) handleReqRespBatch(
 	return false, didProduce // no retry
 }
 
+// reject saves the broker's description of why it rejected this batch, if the
+// broker sent one, for failAllRecords to use.
+func (b *recBatch) reject(err error, rp *kmsg.ProduceResponseTopicPartition) {
+	var msg string
+	if rp.ErrorMessage != nil {
+		msg = *rp.ErrorMessage
+	}
+	if msg == "" && len(rp.ErrorRecords) == 0 {
+		return
+	}
+	b.err = &ErrRecordRejected{Err: err, Message: msg}
+	for _, re := range rp.ErrorRecords {
+		var recMsg string
+		if re.ErrorMessage != nil {
+			recMsg = *re.ErrorMessage
+		}
+		// RecordMessage marks the records that caused the rejection, so
+		// it must not be empty even if the broker sent no message.
+		recMsg = cmp.Or(recMsg, msg, err.Error())
+		b.recErrs = append(b.recErrs, recErr{re.RelativeOffset, &ErrRecordRejected{Err: err, Message: msg, RecordMessage: recMsg}})
+	}
+	slices.SortFunc(b.recErrs, func(l, r recErr) int { return cmp.Compare(l.idx, r.idx) })
+}
+
 // finishBatch removes a batch from its owning record buffer and finishes all
 // records in the batch.
 //
@@ -1374,7 +1402,7 @@ func (cl *Client) finishBatch(batch *recBatch, producerID int64, producerEpoch i
 		// We know that Kafka replied this batch is a failure. We can
 		// fail this batch and all batches in this partition.
 		// This will keep sequence numbers correct.
-		recBuf.failAllRecords(err)
+		recBuf.failFromBatch0(err)
 		return
 	}
 
@@ -1460,7 +1488,7 @@ func (s *sink) handleRetryBatches(
 
 		if (canFail && !batch.unsureIfProduced) || s.cl.cfg.disableIdempotency || s.cl.cfg.allowIdempotentProduceCancellation {
 			if err := batch.maybeFailErr(&s.cl.cfg); err != nil {
-				batch.owner.failAllRecords(err)
+				batch.owner.failFromBatch0(err)
 				return
 			}
 		}
@@ -1687,7 +1715,7 @@ type recBuf struct {
 
 	// If we fail with UNKNOWN_TOPIC_OR_PARTITION, we bump this and fail
 	// all records once this exceeds the config's unknown topic fail limit.
-	// If we ever see a different error (or no error), this is reset.
+	// A successful produce resets this; a different error does not.
 	unknownFailures int64
 
 	// lingering is a timer that avoids starting maybeDrain until expiry,
@@ -1869,9 +1897,10 @@ func (recBuf *recBuf) unlingerAndManuallyDrain() {
 // Partition load errors are generally temporary (leader/listener/replica not
 // available, or a metadata response from an out of date broker that is
 // missing a partition we know about), and this try bump is not expected to do
-// much. Records are failed only once a bound trips: the record timeout or
-// retry limit, or for unknown-partition style errors (including a metadata
-// response missing the partition), the unknown fail limit.
+// much. Records are failed only if the load error is not retryable, if the
+// first batch is canceled or aborting, or once a bound trips: the record
+// timeout or retry limit, or for unknown-partition style errors (including a
+// metadata response missing the partition), the unknown fail limit.
 func (recBuf *recBuf) bumpRepeatedLoadErr(err error) {
 	recBuf.mu.Lock()
 	defer recBuf.mu.Unlock()
@@ -1887,12 +1916,13 @@ func (recBuf *recBuf) bumpRepeatedLoadErr(err error) {
 	batch0.mu.Lock()
 	var (
 		canFail        = !recBuf.cl.idempotent() || recBuf.cl.cfg.allowIdempotentProduceCancellation || (batch0.canFailFromLoadErrs && !batch0.unsureIfProduced) // we can only fail if we are not idempotent, cancellation is allowed, or if we have no outstanding requests
-		batch0Fail     = batch0.maybeFailErr(&recBuf.cl.cfg) != nil                                                                                              // timeout, retries, or aborting
+		batch0Err      = batch0.maybeFailErr(&recBuf.cl.cfg)                                                                                                     // canceled, timeout, retries, or aborting
 		netErr         = isRetryableBrokerErr(err) || isDialNonTimeoutErr(err)                                                                                   // we can fail if this is *not* a network error
 		retryableErr   = kerr.IsRetriable(err) || errors.Is(err, errMissingMetadataPartition)                                                                    // we fail if this is not a retryable error (missing-metadata-partition retries like unknown topic),
 		isUnknownLimit = recBuf.checkUnknownFailLimit(err)                                                                                                       // or if it is, but it is an unknown topic error and we are at our limit
 
-		willFail = canFail && (batch0Fail || !netErr && (!retryableErr || retryableErr && isUnknownLimit))
+		loadFail = !netErr && (!retryableErr || retryableErr && isUnknownLimit) // the load error itself fails every batch, not only batch0
+		willFail = canFail && (batch0Err != nil || loadFail)
 	)
 	batch0.isFailingFromLoadErr = willFail
 	batch0.mu.Unlock()
@@ -1903,15 +1933,19 @@ func (recBuf *recBuf) bumpRepeatedLoadErr(err error) {
 		"partition", recBuf.partition,
 		"err", err,
 		"can_fail", canFail,
-		"batch0_should_fail", batch0Fail,
+		"batch0_should_fail", batch0Err != nil,
 		"is_network_err", netErr,
 		"is_retryable_err", retryableErr,
 		"is_unknown_limit", isUnknownLimit,
 		"will_fail", willFail,
 	)
 
-	if willFail {
+	switch {
+	case !willFail:
+	case loadFail:
 		recBuf.failAllRecords(err)
+	default:
+		recBuf.failFromBatch0(fmt.Errorf("%w, last err: %w", batch0Err, err))
 	}
 }
 
@@ -1922,25 +1956,28 @@ func (recBuf *recBuf) bumpRepeatedLoadErr(err error) {
 // Three errors count: UNKNOWN_TOPIC_OR_PARTITION, UNKNOWN_TOPIC_ID (a deleted-
 // and-recreated topic returns it until the user purges and re-adds, since
 // produce v13+ keys topics by ID), and the metadata-side
-// errMissingMetadataPartition twin. Returns whether we have exceeded the limit.
+// errMissingMetadataPartition twin. Returns whether err is one of these and we
+// have exceeded the limit: the count stays over the limit until a produce
+// succeeds, so another retryable error must still be retried.
 func (recBuf *recBuf) checkUnknownFailLimit(err error) bool {
 	switch {
 	case err == nil:
 		recBuf.unknownFailures = 0
 	case errors.Is(err, kerr.UnknownTopicOrPartition) || errors.Is(err, kerr.UnknownTopicID) || errors.Is(err, errMissingMetadataPartition):
 		recBuf.unknownFailures++
+		return recBuf.cl.cfg.maxUnknownFailures >= 0 && recBuf.unknownFailures > recBuf.cl.cfg.maxUnknownFailures
 	}
-	return recBuf.cl.cfg.maxUnknownFailures >= 0 && recBuf.unknownFailures > recBuf.cl.cfg.maxUnknownFailures
+	return false
 }
 
-// failAllRecords fails all buffered records in this recBuf.
-// This is used anywhere where we have to fail and remove an entire batch,
-// if we just removed the one batch, the seq num chain would be broken.
+// failAllRecords fails all buffered records in this recBuf with err, for when
+// err applies to every batch.
 //
 //   - from fatal InitProducerID or AddPartitionsToTxn
-//   - from client closing
-//   - if not idempotent && hit retry / timeout limit
-//   - if batch fails fatally when producing
+//   - from client closing or aborting
+//   - from the topic being purged or recreated
+//   - from a load error that is not retryable, or the unknown topic limit
+//   - from a broker that is too old to produce to
 func (recBuf *recBuf) failAllRecords(err error) {
 	recBuf.lockedStopLinger()
 	// All pins in a recBuf share one ID and epoch: only the reset in
@@ -1964,8 +2001,9 @@ func (recBuf *recBuf) failAllRecords(err error) {
 		batch.mu.Unlock()
 
 		recBuf.cl.producer.promiseBatch(batchPromise{
-			recs: records,
-			err:  err,
+			recs:    records,
+			err:     cmp.Or(batch.err, err),
+			recErrs: batch.recErrs,
 		})
 	}
 	recBuf.resetBatchDrainIdx()
@@ -1980,6 +2018,22 @@ func (recBuf *recBuf) failAllRecords(err error) {
 	if pid >= 0 {
 		recBuf.cl.failProducerID(pid, epoch, errReloadProducerID)
 	}
+}
+
+// failFromBatch0 fails all buffered records, for when only the first batch
+// failed with err. If we just removed the one batch, the seq num chain would be
+// broken, so later batches fail as well, with errPriorBatchFailed.
+//
+//   - if batch 0 is canceled or hits the retry / timeout limit
+//   - if batch 0 fails fatally when producing
+//   - if the broker cannot take batch 0's size, compression, or record format
+func (recBuf *recBuf) failFromBatch0(err error) {
+	if !errors.Is(err, ErrAborting) { // aborting fails every batch
+		batch0 := recBuf.batches[0]
+		batch0.err = cmp.Or(batch0.err, err)
+		err = fmt.Errorf("%w: %w", errPriorBatchFailed, err)
+	}
+	recBuf.failAllRecords(err)
 }
 
 // clearFailing clears a buffer's failing state if it is failing.
@@ -2071,6 +2125,9 @@ type recBatch struct {
 
 	mu      xsync.Mutex   // guards appendTo's reading of records against failAllRecords emptying it
 	records []promisedRec // record w/ length, ts calculated
+
+	err     error    // if this batch itself failed, the error for its records
+	recErrs []recErr // if the broker rejected this batch, the errors for the records it said are bad
 
 	// stream is set on a batch that mergeBacklog built: the records are
 	// already compressed, and appendTo writes the blob rather than
@@ -2357,7 +2414,7 @@ func (p *produceRequest) tryAddBatch(produceVersion int32, recBuf *recBuf, batch
 	if recBuf.batches[0] == batch {
 		if !p.idempotent() || recBuf.cl.cfg.allowIdempotentProduceCancellation || (batch.canFailFromLoadErrs && !batch.unsureIfProduced) {
 			if err := batch.maybeFailErr(&batch.owner.cl.cfg); err != nil {
-				recBuf.failAllRecords(err)
+				recBuf.failFromBatch0(err)
 				return false
 			}
 		}

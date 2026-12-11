@@ -37,7 +37,7 @@ func TestProduceRequestCount(t *testing.T) {
 
 		built, moved int32 // the produce version of the sink the batches are built on, and moved to
 		batches      int   // in the request
-		refused      bool  // written at the moved version, the request is over the limit
+		refused      bool  // written at the moved version, the request is over the limit, and the records do not fit one batch
 	}{
 		{name: "short topics by ID", topics: []string{"a", "b"}, partitions: 3, records: 1, limit: 1 << 20, built: 13, moved: 13, batches: 6},
 		{name: "long topics counted for IDs", topics: []string{long, long[1:]}, partitions: 3, records: 1, limit: 1 << 20, built: 13, moved: 13, batches: 6},
@@ -52,9 +52,9 @@ func TestProduceRequestCount(t *testing.T) {
 		},
 		{name: "full request", topics: []string{"a", long}, partitions: 20, records: 1, limit: 2048, built: 13, moved: 13, batches: 22},
 
-		// About 900 bytes as a record batch, and 3500 as a message set.
+		// 100 records are about 900 bytes as a record batch, and 3500 as a message set. 200 records are two batches.
 		{name: "moved to an unknown version", topics: []string{"a"}, partitions: 1, records: 100, limit: 2048, built: 9, moved: -1, batches: 1},
-		{name: "moved to message sets", topics: []string{"a"}, partitions: 1, records: 100, limit: 2048, built: 9, moved: 2, batches: 1, refused: true},
+		{name: "moved to message sets", topics: []string{"a"}, partitions: 1, records: 200, limit: 2048, built: 9, moved: 2, batches: 1, refused: true},
 		{name: "built at an unknown version", topics: []string{"a"}, partitions: 1, records: 100, limit: 2048, built: -1, moved: -1, batches: 1},
 
 		// A message set has no headers, and a batch built for one fits the batch limit as a record batch as well.
@@ -67,7 +67,7 @@ func TestProduceRequestCount(t *testing.T) {
 		s.produceVersion.Store(tc.built)
 		fresh := cl.newSink(2)
 		fresh.produceVersion.Store(tc.moved)
-		failed := make(chan error, 1)
+		failed := make(chan error, len(tc.topics)*int(tc.partitions)*tc.records)
 		for _, topic := range tc.topics {
 			for partition := range tc.partitions {
 				r := &recBuf{cl: cl, topic: topic, topicID: [16]byte{1}, partition: partition, maxRecordBatchBytes: tc.limit / 2, recBufsIdx: -1, lastAckedOffset: -1, sink: s}
@@ -78,12 +78,7 @@ func TestProduceRequestCount(t *testing.T) {
 					if tc.header > 0 {
 						rec.Headers = []RecordHeader{{Key: "h", Value: make([]byte, tc.header)}}
 					}
-					r.bufferRecord(promisedRec{ctx: context.Background(), promise: func(_ *Record, err error) {
-						select {
-						case failed <- err:
-						default:
-						}
-					}, Record: rec}, false)
+					r.bufferRecord(promisedRec{ctx: context.Background(), promise: func(_ *Record, err error) { failed <- err }, Record: rec}, false)
 				}
 				for _, b := range r.batches {
 					if b.wireLength > r.maxRecordBatchBytes || tc.built < 3 && b.v1wireLength > r.maxRecordBatchBytes {
@@ -127,13 +122,18 @@ func TestProduceRequestCount(t *testing.T) {
 			continue
 		}
 		fresh.handleReqClientErr(req, err)
-		select {
-		case err := <-failed:
-			if !errors.Is(err, kerr.MessageTooLarge) {
-				t.Errorf("%s: records failed with %v, want MESSAGE_TOO_LARGE", tc.name, err)
+		for i := range tc.records {
+			select {
+			case err := <-failed:
+				if !errors.Is(err, kerr.MessageTooLarge) {
+					t.Errorf("%s: record %d failed with %v, want MESSAGE_TOO_LARGE", tc.name, i, err)
+				}
+				if prior := errors.Is(err, errPriorBatchFailed); i == 0 && prior || i == tc.records-1 && !prior {
+					t.Errorf("%s: record %d failed with %v, want errPriorBatchFailed %v", tc.name, i, err, !prior)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatalf("%s: record %d did not fail", tc.name, i)
 			}
-		case <-time.After(5 * time.Second):
-			t.Errorf("%s: records did not fail", tc.name)
 		}
 	}
 }

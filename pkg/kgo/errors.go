@@ -1,12 +1,14 @@
 package kgo
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"os"
+	"strings"
 	"syscall"
 
 	"github.com/twmb/franz-go/pkg/kerr"
@@ -263,6 +265,12 @@ var (
 	// Returned for all buffered produce records when a user purges topics.
 	errPurged = errors.New("topic purged while buffered")
 
+	// Wraps a failed batch's error for records in later batches, which did
+	// not fail themselves but would be out of sequence. This is also used
+	// for records waiting on a new topic to load, if the first record
+	// waiting is canceled or times out.
+	errPriorBatchFailed = errors.New("an earlier record failed")
+
 	errMergedBatchUnsupported = errors.New("merged batch cannot be sent: the partition moved to a broker that does not support the batch's compression or record format")
 
 	errMissingMetadataPartition = errors.New("metadata update is missing a partition that we were previously using")
@@ -484,6 +492,26 @@ func (e *ErrDecompressTooLarge) Error() string {
 }
 
 func (*ErrDecompressTooLarge) Unwrap() error { return ErrMaxDecompress }
+
+// ErrRecordRejected is used in a produce's promise when a broker rejects a
+// batch with a description of what failed (KIP-467, Kafka 2.4+). Use
+// RecordMessage to find the records that caused the rejection.
+type ErrRecordRejected struct {
+	Err           error  // the broker's error, such as kerr.InvalidRecord
+	Message       string // the broker's message for the batch, if any
+	RecordMessage string // why this record is bad, empty for all other records
+}
+
+func (e *ErrRecordRejected) Error() string {
+	s, msg := fmt.Sprint(e.Err), cmp.Or(e.RecordMessage, e.Message)
+	if strings.Contains(s, msg) { // including if there is no message
+		return s
+	}
+	return s + ": " + msg
+}
+
+// Unwrap returns the broker's error.
+func (e *ErrRecordRejected) Unwrap() error { return e.Err }
 
 type errDecompress struct {
 	err error
