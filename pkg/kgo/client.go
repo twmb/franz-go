@@ -90,6 +90,12 @@ type Client struct {
 	// replica, which only a rack aware replica selector does; see BalanceRacks.
 	sawPreferredReplica atomic.Bool
 
+	// Until a broker answers something other than ApiVersions, we do not
+	// retry first-read EOFs. This is on the client, not a broker: one
+	// broker's answer shows the client's config works for every broker,
+	// including brokers we have not talked to yet.
+	brokerAnswered atomic.Bool
+
 	metrics metrics
 
 	coordinatorsMu xsync.Mutex

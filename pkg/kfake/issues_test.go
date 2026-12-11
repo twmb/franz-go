@@ -491,7 +491,8 @@ func TestIssue906(t *testing.T) {
 // sends a request naming the unknown produce topics, so the broker creates
 // them. If that request fails, the loop must keep running and the produce
 // must still succeed. One failure is enough: the request is the first on its
-// connection, and kgo does not retry an EOF on a connection's first read.
+// connection, and kgo does not retry an EOF on a connection's first read until
+// a discovered broker has answered.
 func TestAutoCreateRegexMetadataFailure(t *testing.T) {
 	t.Parallel()
 	const testTopic = "bar"
@@ -6130,7 +6131,8 @@ func TestKadmLogDirsRetriedShard(t *testing.T) {
 		}
 	}
 	s := kadm.TopicsSet{"t": {0: {}, 1: {}}}
-	// Open the connection to broker 0 first: kgo does not retry an EOF on a connection's first read.
+	// Open the connection to broker 0 first, so the EOF from the close
+	// below is not on that connection's first read.
 	dirs, err := adm.DescribeAllLogDirs(ctx, s)
 	if err != nil {
 		t.Fatal(err)

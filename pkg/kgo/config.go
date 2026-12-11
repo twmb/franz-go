@@ -1152,19 +1152,13 @@ func UserMetricsFn(fn func() iter.Seq[Metric]) Opt {
 
 // AlwaysRetryEOF switches the client to *always* retry EOF.
 //
-// By default, if an EOF is experienced on the FIRST request being written to
-// or read from a connection, the client does not retry on the error. EOFs are
-// encountered for many reasons, and the client has no information available as
-// to what exact reason the EOF was encountered. If your configuration is
-// correct, then EOF is usually experienced during timeouts, or when you have
-// some high load systems and connections are being cut for some reason, etc.
-// If your configuration is incorrect (on the client or on the broker), EOF can
-// be experienced due to some TLS settings mismatch or missing SASL
-// credentials, and it's very hard to debug EOF in this case. Thus, after much
-// feedback, the client was changed to assume an EOF experienced immediately
-// means invalid configuration. If you *know* your configuration is correct,
-// this option opts into always retrying EOF, allowing requests to retry and
-// succeed as they normally should on very busy systems.
+// By default, the client does not retry an EOF on a new connection's first
+// read until it has seen its configuration work (a response from a broker
+// other than your seed brokers), because before that, such an EOF usually
+// means a TLS or SASL mismatch. After that, the client retries a broker's
+// immediate EOFs for up to a minute, in an attempt to cover a broker
+// restarting. If you *know* your configuration is correct, this option
+// retries every EOF.
 func AlwaysRetryEOF() Opt {
 	return clientOpt{func(cfg *cfg) { cfg.alwaysRetryEOF = true }}
 }
