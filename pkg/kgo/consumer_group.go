@@ -445,10 +445,30 @@ func (c *consumer) initGroup() {
 	}
 }
 
+// Answers forced heartbeats with err until stop, while no heartbeat loop runs
+// and we wait on AllowRebalance, which the user calls after End returns.
+func (g *groupConsumer) answerForcedHeartbeats(err error) (stop func()) {
+	quit, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case force := <-g.heartbeatForceCh:
+				force(err)
+			case <-quit:
+				return
+			}
+		}
+	}()
+	return func() { close(quit); <-done }
+}
+
 func (g *groupConsumer) manageFailWait(consecutiveErrors int, err error) (ctxCanceled bool) {
-	// If the user has BlockPollOnRebalance enabled, we have to
+	// If the user has BlockRebalanceOnPoll enabled, we have to
 	// block around the onLost and assigning.
+	stop := g.answerForcedHeartbeats(err)
 	g.c.waitAndAddRebalance()
+	stop()
 
 	if errors.Is(err, context.Canceled) || g.cl.ctx.Err() != nil {
 		// The cooperative consumer does not revoke everything
@@ -547,8 +567,11 @@ func (g *groupConsumer) manageFailWait(consecutiveErrors int, err error) (ctxCan
 // backoff. Must be called with memberGen still holding the OLD member id
 // so onLost callbacks see the membership context that was active when the
 // loss occurred.
-func (g *groupConsumer) abandonAssignment(why string) {
+func (g *groupConsumer) abandonAssignment(err error) {
+	why := fmt.Sprintf("abandoning assignment after %v", err)
+	stop := g.answerForcedHeartbeats(err)
 	g.c.waitAndAddRebalance()
+	stop()
 
 	g.cfg.onLost(g.cl.ctx, g.cl, g.nowAssigned.read())
 
@@ -1085,7 +1108,11 @@ func (g *groupConsumer) setupAssignedAndHeartbeat(initialHb time.Duration, hbfn 
 		// before rejoining: stop fetching everything, let the user
 		// commit final work in onRevoked, and clear commit state
 		// before everything is re-fetched from committed offsets.
+		// End must abort: committing now could commit offsets for
+		// partitions the new assignment gives away.
+		stop := g.answerForcedHeartbeats(errGroupProtocolDowngraded)
 		g.c.waitAndAddRebalance()
+		stop()
 		prior := g.lastAssigned
 		g.c.mu.Lock()
 		g.c.assignPartitions(nil, assignInvalidateAll, nil, "revoking all assignments; group protocol downgraded from cooperative to eager")
@@ -1164,8 +1191,20 @@ func (g *groupConsumer) setupAssignedAndHeartbeat(initialHb time.Duration, hbfn 
 	// We especially need to wait here because heartbeating may not
 	// necessarily run onRevoke before returning (because of a fatal
 	// error).
+	//
+	// The prerevoke and the assign can wait on AllowRebalance. If the
+	// heartbeat loop quits with a fatal error meanwhile, End's forced
+	// heartbeat has no other reader, so we answer it until the assign
+	// finishes, then hand the error back to the rest of the loop.
 	s.assign(g, added)
-	<-s.assignDone
+	select {
+	case <-s.assignDone:
+	case done := <-hbErrCh:
+		stop := g.answerForcedHeartbeats(done.err)
+		<-s.assignDone
+		stop()
+		hbErrCh <- done
+	}
 
 	if len(fetch) > 0 {
 		go func() {
@@ -1242,8 +1281,6 @@ func (g *groupConsumer) heartbeat(initialHb time.Duration, fetchErrCh <-chan err
 	var rejoinWhy string
 	var lastErr error
 	var hbBrokerRetries int
-	heartbeatForceCh := g.heartbeatForceCh
-
 	ctxCh := g.ctx.Done()
 
 	for {
@@ -1259,7 +1296,7 @@ func (g *groupConsumer) heartbeat(initialHb time.Duration, fetchErrCh <-chan err
 			heartbeat = true
 		case <-timer.C:
 			heartbeat = true
-		case force = <-heartbeatForceCh:
+		case force = <-g.heartbeatForceCh:
 			heartbeat = true
 		case rejoinWhy = <-g.rejoinCh:
 			// If a metadata update changes our subscription,
@@ -1287,9 +1324,20 @@ func (g *groupConsumer) heartbeat(initialHb time.Duration, fetchErrCh <-chan err
 			reset, err = hbfn()
 			timer.Reset(reset)
 			g.cfg.logger.Log(LogLevelDebug, "heartbeat complete", "group", g.cfg.group, "err", err)
+			// On an 848 assignment change, we stop heartbeating so
+			// we cannot see stale state and miss a server-side
+			// revocation, and still run the revoke path below.
+			if errors.Is(err, errReassigned848) {
+				stopHeartbeating = true
+				err = kerr.RebalanceInProgress
+			}
 			if force != nil {
 				force(err)
 			}
+		} else if force != nil {
+			// Stopped for a reassignment: answer as a classic
+			// heartbeat does during a rebalance.
+			force(kerr.RebalanceInProgress)
 		}
 
 		// The first error either triggers a clean revoke or it returns
@@ -1352,17 +1400,6 @@ func (g *groupConsumer) heartbeat(initialHb time.Duration, fetchErrCh <-chan err
 				"err", err,
 				"retries", hbBrokerRetries,
 			)
-		}
-
-		// When the 848 closure detects an assignment change, it
-		// returns errReassigned848. We suppress further heartbeats
-		// so we cannot see stale state and miss a server-side
-		// revocation, but we still run the revoke path below.
-		isReassign := errors.Is(err, errReassigned848)
-		if isReassign {
-			stopHeartbeating = true
-			heartbeatForceCh = nil
-			err = kerr.RebalanceInProgress
 		}
 
 		if lastErr == nil {
@@ -2051,7 +2088,8 @@ start:
 	// heartbeat and retry up to 10 times (each attempt waits for
 	// the HB roundtrip, so this does not spin loop). Beyond 10,
 	// surface the error so manage848 can reset the member and
-	// re-initialJoin rather than looping here forever.
+	// re-initialJoin rather than looping here forever. We return on
+	// REBALANCE_IN_PROGRESS: the session is ending.
 	if err = kerr.ErrorForCode(resp.ErrorCode); err != nil {
 		if errors.Is(err, kerr.StaleMemberEpoch) {
 			staleRetries++
@@ -2070,7 +2108,10 @@ start:
 				return ctx.Err()
 			}
 			select {
-			case <-done:
+			case hbErr := <-done:
+				if errors.Is(hbErr, kerr.RebalanceInProgress) {
+					return hbErr
+				}
 			case <-ctx.Done():
 				return ctx.Err()
 			}

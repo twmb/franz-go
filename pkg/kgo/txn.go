@@ -400,9 +400,10 @@ func (s *GroupTransactSession) End(ctx context.Context, commit TransactionEndTry
 	// offsets to another consumer before our EndTxn writes the markers.
 	// With nothing committed, membership is irrelevant to the transaction
 	// and an empty end is always safe. Skipping also matters for liveness:
-	// the force below is received only by a running heartbeat loop, and
-	// the manage loop that runs it starts only once a metadata update
-	// discovers a topic to consume. Walkthrough of the hang this avoids:
+	// the force below is received only by a running heartbeat loop, or by
+	// the manage loop while it waits for the user to allow a rebalance,
+	// and the manage loop starts only once a metadata update discovers a
+	// topic to consume. Walkthrough of the hang this avoids:
 	// the session consumes a topic that does not exist yet, the user
 	// begins, produces, and ends -- the group never joined, so nothing
 	// receives heartbeatForceCh, and no revoke or lost callback can ever
