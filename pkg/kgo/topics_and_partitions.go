@@ -466,6 +466,7 @@ func (cl *Client) storePartitionsUpdate(topic string, l *topicPartitions, lv *to
 			recs: unknown.buffered,
 			err:  lv.loadErr,
 		})
+		cl.queueUnloadedTopicRemoval(topic)
 	} else {
 		for _, pr := range unknown.buffered {
 			cl.doPartition(l, lv, pr)

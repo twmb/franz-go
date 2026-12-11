@@ -53,6 +53,9 @@ type producer struct {
 	unknownTopicsMu xsync.Mutex
 	unknownTopics   map[string]*unknownTopicProduces
 
+	// The topics removeUnloadedTopics checks; guarded by unknownTopicsMu.
+	failedUnknownTopics map[string]struct{}
+
 	id           atomic.Value
 	producingTxn atomic.Bool
 
@@ -1342,15 +1345,16 @@ func (cl *Client) partitionsForTopicProduce(pr promisedRec) (*topicPartitions, *
 		// Re-resolve the topic now that we hold the mu. Both sides of
 		// the entry's lifecycle change only under unknownTopicsMu:
 		// storePartitionsUpdate stores loaded partitions before
-		// releasing it, and purgeTopics stores the topic's removal
-		// from p.topics before releasing it. Without the re-check we
-		// could add a waiter for a topic a concurrent purge already
-		// swept: the purge then removes the topic from p.topics, no
-		// metadata update ever requests it (the request set is built
-		// from p.topics), and the waiter - and its records - silently
-		// hang forever. Re-resolving from the current map (not the
-		// `parts` pointer loaded above) also covers a purge+recreate
-		// swapping the topicPartitions object in between.
+		// releasing it, and purgeTopics and removeUnloadedTopics store
+		// a topic's removal from p.topics before releasing it. Without
+		// the re-check we could add a waiter for a topic a concurrent
+		// purge already swept: the purge then removes the topic from
+		// p.topics, no metadata update ever requests it (the request
+		// set is built from p.topics), and the waiter - and its
+		// records - silently hang forever. Re-resolving from the
+		// current map (not the `parts` pointer loaded above) also
+		// covers a purge+recreate swapping the topicPartitions object
+		// in between.
 		parts, exists = p.topics.load()[topic]
 		if !exists {
 			// Purged between our load and the lock; retry from the
@@ -1483,6 +1487,7 @@ func (cl *Client) waitUnknownTopic(
 		recs: unknown.buffered,
 		err:  err,
 	})
+	cl.queueUnloadedTopicRemoval(topic)
 }
 
 func (cl *Client) unlingerDueToMaxRecsBuffered() {
@@ -1582,6 +1587,43 @@ func (cl *Client) bumpRepeatedLoadErr(err error) {
 		default:
 		}
 	}
+}
+
+// Queues a topic whose waiting records failed before it loaded, for
+// removeUnloadedTopics to remove on the metadata goroutine. The caller must
+// hold unknownTopicsMu, which guards failedUnknownTopics; the removal takes
+// topicsMu itself. Queueing a topic that has partitions or waiting records by
+// the time the removal runs does nothing. The first topic queued starts the
+// removal, which takes every topic queued by the time it runs.
+func (cl *Client) queueUnloadedTopicRemoval(topic string) {
+	p := &cl.producer
+	if p.failedUnknownTopics == nil {
+		p.failedUnknownTopics = make(map[string]struct{})
+		go cl.blockingMetadataFn(p.removeUnloadedTopics)
+	}
+	p.failedUnknownTopics[topic] = struct{}{}
+}
+
+// Removes the queued topics that still have no partitions and no records
+// waiting, so that metadata updates stop requesting them. This runs on the
+// metadata goroutine: an update writes through the topics it read before its
+// request, and a topic removed and added back in between would get a second
+// set of record buffers.
+func (p *producer) removeUnloadedTopics() {
+	p.topicsMu.Lock()
+	defer p.topicsMu.Unlock()
+	p.unknownTopicsMu.Lock()
+	defer p.unknownTopicsMu.Unlock()
+
+	toStore := p.topics.clone()
+	for topic := range p.failedUnknownTopics {
+		_, waiting := p.unknownTopics[topic]
+		if parts, ok := toStore[topic]; ok && !waiting && len(parts.load().partitions) == 0 {
+			delete(toStore, topic)
+		}
+	}
+	p.failedUnknownTopics = nil
+	p.topics.storeData(toStore)
 }
 
 // Counts a failed metadata request as a try for records waiting on a topic
