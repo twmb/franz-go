@@ -665,8 +665,9 @@ func TestAuditFlushWokenByBlockedProduceCancel(t *testing.T) {
 }
 
 // A fatal metadata error (a dial returning io.EOF, as with the wrong TLS
-// setting) fails buffered records once it has lasted MetadataMinAge. A
-// network error (a refused dial) never does, and restarts the count.
+// setting) fails buffered records and reaches polls once it has lasted
+// MetadataMinAge. A network error (a refused dial) never does, and restarts
+// the count.
 func TestFatalMetadataErrFailsRecords(t *testing.T) {
 	t.Parallel()
 	refused := &net.OpError{Op: "dial", Err: os.NewSyscallError("connect", syscall.ECONNREFUSED)}
@@ -680,7 +681,7 @@ func TestFatalMetadataErrFailsRecords(t *testing.T) {
 		dialErr func(sinceStart time.Duration) error
 		fail    map[string][2]time.Duration // topic => its record fails at or after [0] and before [1]; zero means never
 	}{
-		{"fatal", nil, eof, map[string][2]time.Duration{"K": lasted, "U": lasted}},
+		{"fatal", []Opt{ConsumeTopics("t")}, eof, map[string][2]time.Duration{"K": lasted, "U": lasted}},
 		{"fatal, MetadataMinAge(2s)", []Opt{MetadataMinAge(2 * time.Second)}, eof, map[string][2]time.Duration{"K": {2 * time.Second, 4 * time.Second}, "U": {2 * time.Second, 4 * time.Second}}},
 		{"fatal, RecordRetries(0)", []Opt{RecordRetries(0)}, eof, map[string][2]time.Duration{"U": {0, time.Second}}},
 		{"refused", nil, func(time.Duration) error { return refused }, map[string][2]time.Duration{"K": {}, "U": {}}},
@@ -759,6 +760,17 @@ func TestFatalMetadataErrFailsRecords(t *testing.T) {
 					}
 					if r.at < want[0] || r.at >= want[1] {
 						t.Errorf("%s's record failed at %v, want in [%v, %v)", topic, r.at, want[0], want[1])
+					}
+				}
+
+				// The "fatal" row's client consumes t, and its poll
+				// gets the error as well.
+				if _, consuming := cl.cfg.topics["t"]; consuming {
+					ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+					errs := cl.PollFetches(ctx).Errors()
+					cancel()
+					if len(errs) != 1 || !errors.Is(errs[0].Err, io.EOF) {
+						t.Errorf("poll errors = %v, want one *ErrFirstReadEOF", errs)
 					}
 				}
 			})

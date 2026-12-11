@@ -394,6 +394,7 @@ loop:
 			// never sent, so failUnknownTopics fails them all.
 			cl.bumpMetadataFailForTopics(cl.producer.topics.load(), err)
 			cl.failUnknownTopics(err)
+			cl.consumer.addMetadataErr(err)
 		}
 		// We sleep a bit in case the max metadata age is very small;
 		// typically this sleep is inconsequential.
@@ -428,14 +429,9 @@ func (cl *Client) updateMetadata() (retryWhy multiUpdateWhy, err error) {
 		reqTopics       []string
 	)
 	c := &cl.consumer
-	switch {
-	case c.g != nil:
-		tpsConsumer = c.g.tps
+	tpsConsumer = c.tps()
+	if c.g != nil {
 		groupExternal = c.g.loadExternal()
-	case c.s != nil:
-		tpsConsumer = c.s.tps
-	case c.d != nil:
-		tpsConsumer = c.d.tps
 	}
 
 	if !all {

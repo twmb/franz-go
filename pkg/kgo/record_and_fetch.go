@@ -502,6 +502,11 @@ type FetchError struct {
 //     when validating the epoch in offsets). The client still internally will
 //     retry what it was doing, but odds are not great.
 //
+//  9. an injected error with an empty topic and partition -1 when metadata
+//     requests keep failing with an error that is not retryable, such as
+//     *ErrFirstReadEOF or a SASL authentication failure, which usually means
+//     TLS or SASL is misconfigured.
+//
 // This list may grow over time. Generally, untyped, non-context errors are not
 // retryable. Typed errors are usually retryable given time or given wider
 // system fixes (perhaps live-updating auth or certs or ACLs, or restarting a
