@@ -2196,6 +2196,13 @@ func readRawRecordsDirect(ctx context.Context, rs []Record, in []byte, topic str
 	var (
 		attrs = RecordAttrs{uint8(batch.Attributes)}
 		n     int
+
+		// Records in a batch usually carry the same header keys in the
+		// same order, so we reuse the previous record's key string
+		// when the bytes match instead of allocating a new one. Once a
+		// key at an index differs, we stop comparing at that index.
+		prevHeaders []RecordHeader
+		keyChanges  uint64
 	)
 	for ; n < len(rs); n++ {
 		length, used := kbin.Varint(in)
@@ -2219,8 +2226,21 @@ func readRawRecordsDirect(ctx context.Context, rs []Record, in []byte, topic str
 			}
 			headers = make([]RecordHeader, nh)
 			for i := range headers {
-				headers[i] = RecordHeader{Key: b.VarintString(), Value: b.VarintBytes()}
+				kb := b.VarintBytes()
+				var k string
+				if i < len(prevHeaders) && i < 64 && keyChanges&(1<<i) == 0 {
+					if prevHeaders[i].Key == string(kb) {
+						k = prevHeaders[i].Key
+					} else {
+						k = string(kb)
+						keyChanges |= 1 << i
+					}
+				} else {
+					k = string(kb)
+				}
+				headers[i] = RecordHeader{Key: k, Value: b.VarintBytes()}
 			}
+			prevHeaders = headers
 		}
 		if !b.Ok() {
 			break
