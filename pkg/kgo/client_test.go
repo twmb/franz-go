@@ -5,10 +5,12 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"net"
 	"reflect"
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -112,6 +114,52 @@ func TestParseBrokerAddrErrors(t *testing.T) {
 			_, err := parseBrokerAddr(test.addr)
 			if err == nil {
 				t.Fatal("expected error")
+			}
+		})
+	}
+}
+
+// Two failed FindCoordinator dials both return a nil broker. Comparing
+// the broker pointers must not end the commit while it still has retries.
+func TestCoordinatorLoadDialRetry(t *testing.T) {
+	t.Parallel()
+	seeds := []string{"a:9092", "b:9092", "c:9092"}
+	for _, tt := range []struct {
+		name      string
+		seeds     []string
+		cause     error
+		retries   int
+		wantDials int32
+	}{
+		{"refused", seeds, syscall.ECONNREFUSED, 2, 3},
+		{"no retries", seeds, syscall.ECONNREFUSED, 0, 1},
+		// Leave the existing shouldRetryNext probe alone in these cases.
+		{"permanent", seeds, syscall.EACCES, 2, 2},
+		{"lone seed", seeds[:1], syscall.ECONNREFUSED, 2, 2},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var dials atomic.Int32
+			cl, err := NewClient(
+				SeedBrokers(tt.seeds...),
+				RequestRetries(tt.retries),
+				RetryBackoffFn(func(int) time.Duration { return 0 }),
+				Dialer(func(context.Context, string, string) (net.Conn, error) {
+					dials.Add(1)
+					return nil, &net.OpError{Op: "dial", Net: "tcp", Err: tt.cause}
+				}),
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cl.Close()
+
+			req := kmsg.NewPtrOffsetCommitRequest()
+			req.Group = "g"
+			if _, err := cl.Request(t.Context(), req); !errors.Is(err, tt.cause) {
+				t.Fatalf("got %v, want %v", err, tt.cause)
+			}
+			if got := dials.Load(); got != tt.wantDials {
+				t.Fatalf("got %d dials, want %d", got, tt.wantDials)
 			}
 		})
 	}

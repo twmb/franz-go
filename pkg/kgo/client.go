@@ -1757,6 +1757,10 @@ type retryable struct {
 	// that can fail / do not need to retry forever.
 	limitRetries int
 
+	// retryLoadErr, if set, decides whether to retry an error from br
+	// before we have a broker to pass to the request path.
+	retryLoadErr func(error) bool
+
 	// parseRetryErr, if non-nil, can delete stale cached brokers. We do
 	// *not* return the error from this function to the caller, but we do
 	// use it to potentially retry. It is not necessary, but also not
@@ -1808,6 +1812,8 @@ start:
 		if r.parseRetryErr != nil {
 			retryErr = r.parseRetryErr(resp, err)
 		}
+	} else if r.retryLoadErr != nil && r.retryLoadErr(err) {
+		retryErr = errChosenBrokerDead
 	}
 
 	log := func(backoff time.Duration) {
@@ -2665,6 +2671,17 @@ func (cl *Client) handleReqWithCoordinator(
 	req kmsg.Request,
 ) (*broker, kmsg.Response, error) {
 	r := cl.retryableBrokerFn(coordinator)
+	// FindCoordinator runs without shard retries. Two failed loads both
+	// return a nil broker, so shouldRetryNext cannot tell that we can
+	// rotate to another broker. Keep the fast failure for a lone bad seed.
+	r.retryLoadErr = func(err error) bool {
+		if !isDialNonTimeoutErr(err) || isPermanentDialErr(err) || isContextErr(err) {
+			return false
+		}
+		cl.brokersMu.RLock()
+		defer cl.brokersMu.RUnlock()
+		return len(cl.brokers) > 0 || len(cl.loadSeeds()) > 1
+	}
 	d := failDial{clearFn: func() {
 		cl.forgetControllerID(r.last.meta.NodeID)
 		cl.deleteStaleCoordinatorsByNode(r.last.meta.NodeID)
