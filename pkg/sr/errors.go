@@ -36,7 +36,7 @@ func (e *Error) LogValue() slog.Value {
 //   - 422xx: Unprocessable Entity errors
 //   - 500xx: Internal Server errors
 //
-// Reference: https://github.com/confluentinc/schema-registry/blob/master/core/src/main/java/io/confluent/kafka/schemaregistry/rest/exceptions/Errors.java
+// Reference: https://github.com/confluentinc/schema-registry/blob/master/backend/src/main/java/io/confluent/kafka/schemaregistry/rest/exceptions/Errors.java
 var (
 	// ErrUnknown represents an unknown Schema Registry error code.
 	// This is returned when the Schema Registry returns an error code that is not

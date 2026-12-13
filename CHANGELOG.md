@@ -1009,7 +1009,7 @@ type HookPollStart interface {
   during restarts; this new option allows you to say "trust me, I know
   my configuration is correct: keep retrying".
 * `HookPollStart` fires at the start of each `PollFetches` /
-  `PollRecords` call. Thanks [@rarguellof91](https://github.com/rarguellof91)!
+  `PollRecords` call. Thanks [@rarguelloF](https://github.com/rarguelloF)!
 
 ### Misc additions
 
@@ -1112,10 +1112,10 @@ type HookPollStart interface {
 ## Relevant commits
 
 - [`8854973c`](https://github.com/twmb/franz-go/commit/8854973c) **improvement** kgo: recover producer ID from transient broker errors in maybeRecoverProducerID
-- [`c9a91d11`](https://github.com/twmb/franz-go/commit/c9a91d11) **feature** kgo: add xsync package + kfake: add VirtualNetwork for synctest (thanks [@manuc-conf](https://github.com/manuc-conf)!)
+- [`c9a91d11`](https://github.com/twmb/franz-go/commit/c9a91d11) **feature** kgo: add xsync package + kfake: add VirtualNetwork for synctest (thanks [@cupcicm](https://github.com/cupcicm)!)
 - [`a5a7c6f2`](https://github.com/twmb/franz-go/commit/a5a7c6f2) kgo: send ApiVersions on every new broker connection
 - [`14346ddc`](https://github.com/twmb/franz-go/commit/14346ddc) **feature** kgo: add rack-aware partition assignment (KIP-881)
-- [`40bf3e52`](https://github.com/twmb/franz-go/commit/40bf3e52) **feature** kgo: add HookPollStart hook (thanks [@rarguellof91](https://github.com/rarguellof91)!)
+- [`40bf3e52`](https://github.com/twmb/franz-go/commit/40bf3e52) **feature** kgo: add HookPollStart hook (thanks [@rarguelloF](https://github.com/rarguelloF)!)
 - [`68c85147`](https://github.com/twmb/franz-go/commit/68c85147) **behavior change** kgo: skip BlockRebalanceOnPoll gate on assign with no OnPartitionsAssigned
 - [`6d9a0188`](https://github.com/twmb/franz-go/commit/6d9a0188) **feature** kgo: add %D (delivery count) and %A (acquisition deadline) to RecordFormatter
 - [`0f0bca22`](https://github.com/twmb/franz-go/commit/0f0bca22) **feature** kgo: add support for share groups (KIP-932)
@@ -1972,7 +1972,7 @@ described below. There is also one bugfix in the pkg/sr independent (and
 currently) untagged module. Because pkg/sr is untagged, the bugfix was released
 a long time ago, but the relevant commit is still mentioned below.
 
-[KIP-951]: https://cwiki.apache.org/confluence/display/KAFKA/KIP-951%3A+Leader+discovery+optimisations+for+the+client
+[KIP-951]: https://cwiki.apache.org/confluence/spaces/KAFKA/pages/263424791/KIP-951+Leader+discovery+optimizations+for+the+client
 [KIP-919]: https://cwiki.apache.org/confluence/display/KAFKA/KIP-919%3A+Allow+AdminClient+to+Talk+Directly+with+the+KRaft+Controller+Quorum+and+add+Controller+Registration
 [KIP-848]: https://cwiki.apache.org/confluence/display/KAFKA/KIP-848%3A+The+Next+Generation+of+the+Consumer+Rebalance+Protocol
 
@@ -3771,7 +3771,7 @@ external experimenting and feedback is welcome.
 
 There are two new types introduced in the kgo package: `RecordFormatter` and
 `RecordReader`. Both of these extract and improve logic used in the
-[`kcl`](github.com/twmb/kcl) repo. These are effectively powerful ways to
+[`kcl`](https://github.com/twmb/kcl) repo. These are effectively powerful ways to
 format records into bytes, and read bytes into records. They are not _exactly_
 opposites of each other due to reasons mentioned in the docs. I expect
 formatting to be more useful than reading, and formatting is actually
@@ -4232,7 +4232,7 @@ piece immediately.
 
 ### Examples
 
-This contains one more example, [`examples/group_consuming`](./examples/group_consuming),
+This contains one more example, [`examples/group_committing`](./examples/group_committing),
 which demonstrates how to consume as a group and commit in three different ways,
 and describes the downsides of autocommitting.
 
@@ -4297,7 +4297,7 @@ From there on, the breakages get more minor: `AutoTopicCreation` now is
 
 Due to the number of breaking changes, upgrading may _look_ more difficult than
 it actually is. I've updated every example in this repo and all code usage
-in my corresponding [`kcl`](github.com/twmb/kcl) repo, these updates were
+in my corresponding [`kcl`](https://github.com/twmb/kcl) repo, these updates were
 completed relatively quickly.
 
 ## tl;dr of upgrading
@@ -4396,7 +4396,7 @@ v0.7.5
 ===
 
 This commit adds support for session tokens and user agents in `AWS_MSK_IAM`,
-as well as adds an [example](./examples/sasl/aws_msk_iam) for how to use
+as well as adds an [example](./examples/sasl) for how to use
 `AWS_MSK_IAM`.
 
 v0.7.4

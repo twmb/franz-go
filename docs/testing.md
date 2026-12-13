@@ -22,7 +22,7 @@ for simulating specific server responses (including errors).
 The example below demonstrates testing producing requests and verifying that
 correct data is sent to the correct topic.
 
-For more examples, see the [kfake tests](https://github.com/twmb/franz-go/blob/main/pkg/kfake/issues_test.go).
+For more examples, see the [kfake tests](../pkg/kfake/issues_test.go).
 
 ```go
 import (

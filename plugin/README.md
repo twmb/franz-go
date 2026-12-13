@@ -7,7 +7,8 @@ metrics are valuable while avoiding too much cardinality explosion, and the
 logging packages try to do the right thing. If anything could be improved,
 please raise an issue or open a PR, thanks!
 
-Each of these plugins has a corresponding example in [examples](../examples/hooks_and_logging)!
+The [plugins](../examples/plugins) example shows kprom, kslog, and kzap, and
+the [plugin_kotel](../examples/plugin_kotel) example shows kotel.
 
 <pre>
 <a href="./">plugin</a> — you are here
