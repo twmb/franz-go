@@ -266,9 +266,8 @@ file in a simple format. All logs have a message and then key/value pairs of
 supplementary information. It is recommended to always use a logger and to use
 `LogLevelInfo`.
 
-See [this example](./examples/hooks_and_logging/expansive_prometheus) for an expansive example of
-integrating with prometheus! Alternatively, see [this example](./examples/hooks_and_logging/plugin_prometheus)
-for how to use the plug-in prometheus package!
+See [this example](./examples/plugins) for how to use the plug-in prometheus
+package, `kprom`, alongside a logger! It serves the metrics on `-metrics-port`.
 
 ## Performance
 

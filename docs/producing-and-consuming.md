@@ -171,8 +171,8 @@ You can use the `ConsumePartitions` option to assign partitions manually and
 consume outside of the context of a group. If you want to use Kafka to manage
 group offsets even with direct partition assignment, this repo provides a
 `kadm` package to easily manage offsets via an admin interface. Check the
-[`manual_committing`](../examples/manual_committing) example to see some
-example code for how to do this.
+[`group_committing`](../examples/group_committing) example, run with
+`-commit-style kadm`, to see some example code for how to do this.
 
 ##### Without transactions
 
