@@ -12,10 +12,8 @@ the [plugin_kotel](../examples/plugin_kotel) example shows kotel.
 
 <pre>
 <a href="./">plugin</a> — you are here
-├── <a href="./kgmetrics">kgmetrics</a> — plug-in go-metrics to use with `kgo.WithHooks`
+├── <a href="./kotel">kotel</a> — plug-in OpenTelemetry tracing and metrics to use with `kgo.WithHooks`
 ├── <a href="./kprom">kprom</a> — plug-in prometheus metrics to use with `kgo.WithHooks`
-├── <a href="./kvictoria">kvictoria</a> — plug-in victoria metrics to use with `kgo.WithHooks`
-├── <a href="./klogrus">klogrus</a> — plug-in sirupsen/logrus to use with `kgo.WithLogger`
-├── <a href="./kzap">kzap</a> — plug-in uber-go/zap to use with `kgo.WithLogger`
-└── <a href="./kzerolog">kzerolog</a> — plug-in rs/zerolog to use with `kgo.WithLogger`
+├── <a href="./kslog">kslog</a> — plug-in log/slog to use with `kgo.WithLogger`
+└── ... more in this directory
 </pre>

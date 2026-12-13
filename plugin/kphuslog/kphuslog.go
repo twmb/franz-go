@@ -1,5 +1,5 @@
-// Package kphuslog provides a plug-in kgo.Logger wrapping zerolog.Logger for usage in
-// a kgo.Client.
+// Package kphuslog provides a plug-in kgo.Logger wrapping phuslu/log's Logger
+// for usage in a kgo.Client.
 //
 // This can be used like so:
 //
