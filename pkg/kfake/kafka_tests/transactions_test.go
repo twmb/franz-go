@@ -1,5 +1,5 @@
 // Derived via LLM from Apache Kafka's TransactionsWithMaxInFlightOneTest.java (Apache 2.0).
-// https://github.com/apache/kafka/blob/trunk/clients/clients-integration-tests/src/test/java/org/apache/kafka/clients/producer/TransactionsWithMaxInFlightOneTest.java
+// https://github.com/apache/kafka/blob/94b6886b12bf050ee4075584293355923e0223ac/clients/clients-integration-tests/src/test/java/org/apache/kafka/clients/TransactionsWithMaxInFlightOneTest.java
 
 package kafka_tests
 

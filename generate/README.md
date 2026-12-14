@@ -2,19 +2,20 @@ krammar: kafka grammar
 =======
 
 - [Overview](#overview)
-- [File structure](#file_structure)
-- [Comments and field versioning](#comments_and_field_versioning)
+- [File structure](#file-structure)
+- [Comments and field versioning](#comments-and-field-versioning)
 - [Types](#types)
   - [Primitives](#primitives)
-  - [Text and bytes](#text_and_bytes)
+  - [Text and bytes](#text-and-bytes)
   - [Arrays](#arrays)
   - [Structs](#structs)
   - [Enums](#enums)
-- [Default values](#default_values)
-- [Flexible versions and tags](#flexible_versions_and_tags)
-- [Special fields](#special_fields)
-- [Named struct modifiers](#named_struct_modifiers)
-- [Spacing rules](#spacing_rules)
+- [Default values](#default-values)
+- [Flexible versions and tags](#flexible-versions-and-tags)
+- [Special fields](#special-fields)
+- [Named struct modifiers](#named-struct-modifiers)
+- [Spacing rules](#spacing-rules)
+- [Validation against Kafka JSON definitions](#validation-against-kafka-json-definitions)
 
 Overview
 --------

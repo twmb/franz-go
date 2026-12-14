@@ -4,23 +4,23 @@ Transactions
 The `kgo` package supports transactional producing, consuming only committed
 records, and the EOS consumer/producer.
 
-For an example of the transactional producer and consuming committed offsets,
-see [here](../examples/transactions/produce_and_consume). The only real catch
-to worry about when producing is to make sure that you commit or abort
-appropriately, and for consuming, make sure you use the
+For an example of the transactional producer, see the
+[`transactions`](../examples/transactions) example with `-mode produce`. The
+only real catch to worry about when producing is to make sure that you commit
+or abort appropriately, and for consuming, make sure you use the
 [`FetchIsolationLevel`][1] option with [`ReadCommitted`][2] option.
 
 [1]: https://pkg.go.dev/github.com/twmb/franz-go/pkg/kgo#FetchIsolationLevel
 [2]: https://pkg.go.dev/github.com/twmb/franz-go/pkg/kgo#ReadCommitted
 
-For an example of the EOS consumer/producer, see
-[here](../examples/transactions/eos). Because EOS requires much more care to
-ensure things operate correctly, there exists a [`GroupTransactSession`][3] helper
-type to manage everything for you. Basically, to help prevent any duplicate
-processing, this helper type sets its internal state to abort whenever
-necessary (specifically, when a group rebalance happens). This may occasionally
-lead to extra work, but it should prevent consuming, modifying, producing, and
-_committing_ a record twice.
+For an example of the EOS consumer/producer, see the
+[`transactions`](../examples/transactions) example with `-mode eos`. Because
+EOS requires much more care to ensure things operate correctly, there exists a
+[`GroupTransactSession`][3] helper type to manage everything for you.
+Basically, to help prevent any duplicate processing, this helper type sets its
+internal state to abort whenever necessary (specifically, when a group
+rebalance happens). This may occasionally lead to extra work, but it should
+prevent consuming, modifying, producing, and _committing_ a record twice.
 
 [3]: https://pkg.go.dev/github.com/twmb/franz-go/pkg/kgo#GroupTransactSession
 
