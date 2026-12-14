@@ -107,7 +107,7 @@ func isRetryableBrokerErr(err error) bool {
 	}
 	// We could have chosen a broker, and then a concurrent metadata update
 	// could have removed it.
-	if errors.Is(err, errChosenBrokerDead) {
+	if errors.Is(err, ErrChosenBrokerDead) {
 		return true
 	}
 	// We really should not get correlation mismatch, but if we do, we can
@@ -199,11 +199,6 @@ var (
 	// Returned when issuing a request to a broker that the client does not
 	// know about (maybe missing from metadata responses now).
 	errUnknownBroker = errors.New("unknown broker")
-
-	// A temporary error returned when a broker connection has died,
-	// either from a metadata update or from the connection closing
-	// while a request was in-flight.
-	errChosenBrokerDead = errors.New("the broker connection has died and the request will be retried on a new connection")
 
 	// A temporary error returned when Kafka replies with a different
 	// correlation ID than we were expecting for the request the client
@@ -297,10 +292,9 @@ var (
 	// EXTERNAL //
 	//////////////
 
-	// ErrBrokerConnectionDead is returned when a broker is replaced by metadata
-	// or its connection dies while a request is in flight. It is retryable.
-	// Broker.Request can return this error; Broker.RetriableRequest retries it.
-	ErrBrokerConnectionDead = errChosenBrokerDead
+	// ErrChosenBrokerDead is a retryable error that Broker.Request can return
+	// when the selected broker is retired or its connection dies.
+	ErrChosenBrokerDead = errors.New("the broker connection has died and the request will be retried on a new connection")
 
 	// ErrRecordTimeout is passed to produce promises when records are
 	// unable to be produced within the RecordDeliveryTimeout.

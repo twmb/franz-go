@@ -74,8 +74,8 @@ func TestRetiredBrokerConnectionClassifiedAsDead(t *testing.T) {
 	<-cxn.conn.(*readSignalConn).readStarted
 	b.stopForever()
 
-	if err := <-errCh; !errors.Is(err, ErrBrokerConnectionDead) {
-		t.Fatalf("retired broker request error = %v, want %v", err, ErrBrokerConnectionDead)
+	if err := <-errCh; !errors.Is(err, ErrChosenBrokerDead) {
+		t.Fatalf("retired broker request error = %v, want %v", err, ErrChosenBrokerDead)
 	}
 	for _, entry := range logger.buf {
 		if entry.level == LogLevelWarn {
@@ -476,8 +476,8 @@ func TestIssue1377(t *testing.T) {
 
 	// Produce (key 0) is what makes this the produce connection, and acks=0
 	// is what makes init spawn discard on it.
-	if _, err := b.waitResp(ctx, kmsg.NewPtrProduceRequest()); !errors.Is(err, ErrBrokerConnectionDead) {
-		t.Fatalf("produce on a retired broker: error = %v, want %v", err, ErrBrokerConnectionDead)
+	if _, err := b.waitResp(ctx, kmsg.NewPtrProduceRequest()); !errors.Is(err, ErrChosenBrokerDead) {
+		t.Fatalf("produce on a retired broker: error = %v, want %v", err, ErrChosenBrokerDead)
 	}
 
 	// handleReq retries a retryable connection error once, so both attempts
@@ -689,7 +689,7 @@ func TestIssue1505(t *testing.T) {
 		t.Fatal("produce from do did not fail once its connection died")
 	}
 
-	// A retired broker fails a request with errChosenBrokerDead at once,
+	// A retired broker fails a request with ErrChosenBrokerDead at once,
 	// and the first retry backoff is at least 200ms. ApiVersions retries
 	// in retryable.Request, and FindCoordinator in handleShardedReq.
 	b.stopForever()

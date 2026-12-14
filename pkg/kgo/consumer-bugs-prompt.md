@@ -27,7 +27,7 @@ Invariants (assume these hold):
 - Lock ordering: c.mu -> g.mu. g.uncommitted protected by g.mu;
   usingCursors protected by c.mu.
 - GroupTransactSession: users must not Poll concurrently with End().
-- KIP-848 manage loop treats errChosenBrokerDead as retriable; not fatal.
+- KIP-848 manage loop treats ErrChosenBrokerDead as retriable; not fatal.
 
 Known intentional behavior - DO NOT flag:
 - "load offsets, then validate via OffsetForLeaderEpoch" two-step on
