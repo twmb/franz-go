@@ -1422,10 +1422,12 @@ func (c *Cluster) loadPartition(fsys fs, topic string, part int32, pd *partData,
 	if found, err := readJSONFile(fsys, filepath.Join(pdir, logStartFile), &ls); err != nil {
 		c.cfg.logger.Logf(LogLevelWarn, "partition %s-%d: %v", topic, part, err)
 	} else if found && ls.LogStartOffset > pd.logStartOffset {
-		if !pd.hasBatches() { // every record was deleted: the log ends where it starts
-			pd.highWatermark = max(pd.highWatermark, ls.LogStartOffset)
-		}
-		pd.logStartOffset = min(ls.LogStartOffset, pd.highWatermark)
+		// If the log ends before its start, because every record was
+		// deleted or the log was truncated, it continues from its start,
+		// as in Kafka. Records appended any earlier would be dropped by
+		// the next load.
+		pd.highWatermark = max(pd.highWatermark, ls.LogStartOffset)
+		pd.logStartOffset = ls.LogStartOffset
 		pd.recalculateLSO()
 	}
 	if pd.hasBatches() {

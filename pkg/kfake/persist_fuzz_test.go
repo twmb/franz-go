@@ -1074,11 +1074,10 @@ func TestPersistSnapshotFullReplayConvergence(t *testing.T) {
 	}
 }
 
-// TestPersistSnapshotLogStartOffsetClamp verifies that logStartOffset is
-// clamped to HWM when segment truncation leaves fewer batches than the
-// snapshot expected. Without clamping, logStartOffset > HWM makes the
-// partition inaccessible via searchOffset.
-func TestPersistSnapshotLogStartOffsetClamp(t *testing.T) {
+// TestPersistLogEndsBeforeLogStart verifies that a log truncated to end before
+// its log start offset continues from its log start offset. If it continued
+// from its end, the next restart would drop the records appended in between.
+func TestPersistLogEndsBeforeLogStart(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 
@@ -1091,8 +1090,7 @@ func TestPersistSnapshotLogStartOffsetClamp(t *testing.T) {
 			b := makeTestBatch(pd.highWatermark, 1)
 			c.pushBatch(pd, b.nbytes, b.RecordBatch, false)
 		}
-		// Simulate DeleteRecords advancing logStartOffset.
-		pd.logStartOffset = 7
+		c.admin(func() { c.trimLeft(pd, 7) })
 		c.Close()
 	}
 
@@ -1108,18 +1106,23 @@ func TestPersistSnapshotLogStartOffsetClamp(t *testing.T) {
 		}
 	}
 
-	// Phase 2: reopen via snapshot, verify logStartOffset <= HWM.
-	{
+	// Phase 2: reopen twice, appending 3 records the first time.
+	for _, appends := range []int64{3, 0} {
 		c := newCluster(t, DataDir(dir), NumBrokers(1))
-
 		pd, ok := c.data.tps.getp("lso", 0)
 		if !ok {
 			t.Fatal("partition missing after restart")
 		}
-		if pd.logStartOffset > pd.highWatermark {
-			t.Fatalf("logStartOffset %d > HWM %d after truncation",
-				pd.logStartOffset, pd.highWatermark)
-		}
+		c.admin(func() {
+			for range appends {
+				b := makeTestBatch(pd.highWatermark, 1)
+				c.pushBatch(pd, b.nbytes, b.RecordBatch, false)
+			}
+			if pd.logStartOffset != 7 || pd.highWatermark != 10 || pd.totalBatches() != 3 {
+				t.Errorf("got %d batches in offsets [%d, %d), want 3 in [7, 10)", pd.totalBatches(), pd.logStartOffset, pd.highWatermark)
+			}
+		})
+		c.Close()
 	}
 }
 
