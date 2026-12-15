@@ -3,10 +3,13 @@ package kgo
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"encoding/binary"
 	"errors"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -400,9 +403,15 @@ func (h discardExitHook) OnBrokerRead(_ BrokerMetadata, key int16, _ int, _, _ t
 // setup.
 func serveApiVersions(conn net.Conn, retire func()) {
 	defer conn.Close()
+	if answerApiVersions(conn, retire) == nil {
+		io.Copy(io.Discard, conn)
+	}
+}
+
+func answerApiVersions(conn net.Conn, retire func()) error {
 	version, corr, err := readReq(conn)
 	if err != nil {
-		return
+		return err
 	}
 	retire()
 
@@ -414,10 +423,7 @@ func serveApiVersions(conn net.Conn, retire func()) {
 		k.MaxVersion = keyMax[1]
 		resp.ApiKeys = append(resp.ApiKeys, k)
 	}
-	if err := writeResp(conn, corr, resp); err != nil {
-		return
-	}
-	io.Copy(io.Discard, conn)
+	return writeResp(conn, corr, resp)
 }
 
 // An acks=0 produce connection has a discard goroutine, spawned by init before
@@ -700,5 +706,126 @@ func TestIssue1505(t *testing.T) {
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("%s retrying on a retired broker: error = %v, want %v", kmsg.NameForKey(req.Key()), err, context.DeadlineExceeded)
 		}
+	}
+}
+
+type writeHook struct {
+	wrote  func(error) // after each produce write, with its error
+	closed func()      // after a failed write closes the connection
+}
+
+func (h writeHook) OnBrokerWrite(_ BrokerMetadata, key int16, _ int, _, _ time.Duration, err error) {
+	if key == 0 {
+		h.wrote(err)
+	}
+}
+
+func (h writeHook) OnBrokerE2E(_ BrokerMetadata, key int16, e2e BrokerE2E) {
+	if key == 0 && e2e.WriteErr != nil {
+		h.closed()
+	}
+}
+
+// Ensure that killing a connection discards unanswered requests still queued
+// in our kernel, but not acks=0 produces or what a closing client wrote. The
+// broker stops reading. We write produces until the kernel takes no more and a
+// write times out, and the timeout kills the connection. The broker then reads
+// what arrives.
+func TestIssue1644(t *testing.T) {
+	t.Parallel()
+
+	srv := httptest.NewTLSServer(nil) // for its certificate
+	defer srv.Close()
+	clientTLS := srv.Client().Transport.(*http.Transport).TLSClientConfig
+
+	for _, test := range []struct {
+		name    string
+		opts    []Opt
+		tls     bool
+		closing bool // whether the client is closing once the write times out
+		discard bool // whether the broker misses some of the written produces
+	}{
+		{name: "unanswered", discard: true},
+		{name: "unanswered tls", opts: []Opt{DialTLSConfig(clientTLS)}, tls: true, discard: true},
+		{name: "client closing", closing: true},
+		{name: "acks 0", opts: []Opt{RequiredAcks(NoAck()), DisableIdempotentWrite()}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if test.tls {
+				ln = tls.NewListener(ln, srv.TLS)
+			}
+			closed, arrived := make(chan struct{}), make(chan int32, 1)
+			go func() {
+				conn, err := ln.Accept()
+				ln.Close() // a retry of the timed out write fails to dial
+				if err != nil {
+					return
+				}
+				defer conn.Close()
+				if err := answerApiVersions(conn, func() {}); err != nil {
+					t.Errorf("unable to answer ApiVersions: %v", err)
+				}
+				<-closed
+				var n int32
+				for ; err == nil; n++ {
+					conn.SetReadDeadline(time.Now().Add(2 * time.Second)) // the kernel can drop the reset
+					_, _, err = readReq(conn)
+				}
+				arrived <- n - 1
+			}()
+
+			req := kmsg.NewPtrProduceRequest()
+			req.TimeoutMillis = 10000 // a read times out 10s after a write would
+			rt := kmsg.NewProduceRequestTopic()
+			rp := kmsg.NewProduceRequestTopicPartition()
+			rp.Records = make([]byte, 16<<10)
+			rt.Partitions = append(rt.Partitions, rp)
+			req.Topics = append(req.Topics, rt)
+
+			var cl *Client
+			issue := func() {
+				r := *req
+				cl.loadSeeds()[0].issue(context.Background(), &r)
+			}
+			var wrote atomic.Int32
+			cl, err = NewClient(append(test.opts,
+				SeedBrokers(ln.Addr().String()),
+				DisableClientMetrics(),
+				WithHooks(writeHook{
+					wrote: func(err error) {
+						switch {
+						case err == nil:
+							wrote.Add(1)
+							// Opening the connection used the default timeout.
+							cl.connTimeouter.def = 100 * time.Millisecond
+							issue()
+						case test.closing:
+							cl.ctxCancel()
+						}
+					},
+					closed: sync.OnceFunc(func() { close(closed) }),
+				}),
+			)...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cl.Close()
+			issue()
+
+			select {
+			case n := <-arrived:
+				if discarded := n < wrote.Load(); discarded != test.discard {
+					t.Errorf("broker read %d of %d produces, want some discarded: %v", n, wrote.Load(), test.discard)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("the connection did not end")
+			}
+		})
 	}
 }

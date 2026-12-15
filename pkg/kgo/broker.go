@@ -1942,6 +1942,29 @@ func (cxn *brokerCxn) die() {
 		}
 	})
 	cxn.unwatchClientCtx()
+	// After a plain close, the kernel still sends the bytes it has queued.
+	// A commit that timed out can reach the broker after we commit a newer
+	// offset on a new connection, and rewind the group. If any request is
+	// unanswered, we discard the queued bytes, because we retry or fail
+	// every unanswered request.
+	//
+	// We keep the queued bytes in two cases. An acks=0 produce is never in
+	// resps, and we have already finished its promise with no error. A
+	// closing client commits nothing newer, and the broker should still
+	// receive its LeaveGroup.
+	if !cxn.resps.empty() && cxn.cl.ctx.Err() == nil {
+		conn := cxn.conn
+		w, wrapped := conn.(interface{ NetConn() net.Conn }) // *tls.Conn
+		if wrapped {
+			conn = w.NetConn()
+		}
+		if l, ok := conn.(interface{ SetLinger(int) error }); ok {
+			l.SetLinger(0)
+			if wrapped {
+				conn.Close() // tls.Conn.Close can wait 5s to write an alert before it closes conn
+			}
+		}
+	}
 	cxn.conn.Close()
 	close(cxn.deadCh)
 	cxn.resps.die()
