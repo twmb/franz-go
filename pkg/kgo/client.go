@@ -1762,6 +1762,10 @@ type retryable struct {
 	// use it to potentially retry. It is not necessary, but also not
 	// harmful, to return the input error.
 	parseRetryErr func(kmsg.Response, error) error
+
+	// If br fails, Request passes the error to parseLoadErr, if non-nil, and
+	// retries if parseLoadErr returns a retryable error.
+	parseLoadErr func(error) error
 }
 
 type failDial struct {
@@ -1808,6 +1812,8 @@ start:
 		if r.parseRetryErr != nil {
 			retryErr = r.parseRetryErr(resp, err)
 		}
+	} else if r.parseLoadErr != nil {
+		retryErr = r.parseLoadErr(err)
 	}
 
 	log := func(backoff time.Duration) {
@@ -1838,6 +1844,15 @@ start:
 				} else if r.cl.shouldRetryNext(tries, err) {
 					log(backoff)
 					next, nextErr = r.br()
+					// We retry only if the next broker is different. While we run,
+					// other requests also call cl.broker(). If other requests take
+					// the remaining brokers between our failed dial and our r.br()
+					// above, r.br() can return the broker that just failed, and we
+					// would stop with retries left. We call r.br() again to get a
+					// different broker.
+					for i := 0; i < 3 && br != nil && next == br; i++ {
+						next, nextErr = r.br()
+					}
 					if next != br && r.cl.waitTries(ctx, backoff) {
 						goto start
 					}
@@ -2653,10 +2668,18 @@ func (cl *Client) handleCoordinatorReqSimple(ctx context.Context, typ int8, name
 	return shard(coordinator, req, resp, err)
 }
 
-// handleReqWithCoordinator actually issues a request to a coordinator and
-// does retry handling.
+// handleReqWithCoordinator issues a request to a coordinator and retries if
+// the request fails with a retryable error.
 //
-// This avoids retries on the two group requests that need to be sharded.
+// To load the coordinator, we send a FindCoordinator to any broker.
+// FindCoordinator does not retry itself because the request we are issuing
+// already retries, and retrying both would multiply the retries.
+//
+// If the broker we send FindCoordinator to is down, loadCoordinator returns a
+// nil broker and the dial error. Without parseLoadErr, Request retries a dial
+// error only if the next broker differs from the broker that failed. Two nil
+// brokers are equal, so Request would stop after loadCoordinator fails twice in
+// a row, even with retries left.
 func (cl *Client) handleReqWithCoordinator(
 	ctx context.Context,
 	coordinator func() (*broker, error),
@@ -2665,6 +2688,22 @@ func (cl *Client) handleReqWithCoordinator(
 	req kmsg.Request,
 ) (*broker, kmsg.Response, error) {
 	r := cl.retryableBrokerFn(coordinator)
+	r.parseLoadErr = func(err error) error {
+		if !isDialNonTimeoutErr(err) || isPermanentDialErr(err) {
+			return err
+		}
+		cl.brokersMu.RLock()
+		defer cl.brokersMu.RUnlock()
+		if len(cl.brokers) == 0 && len(cl.loadSeeds()) <= 1 {
+			// We have no other broker to try. We fail fast because the
+			// seed's address may be wrong.
+			return err
+		}
+		// Dial errors are not retryable, so we return errChosenBrokerDead
+		// to make Request retry. If Request runs out of retries, Request
+		// returns the dial error.
+		return errChosenBrokerDead
+	}
 	d := failDial{clearFn: func() {
 		cl.forgetControllerID(r.last.meta.NodeID)
 		cl.deleteStaleCoordinatorsByNode(r.last.meta.NodeID)

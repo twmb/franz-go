@@ -5,10 +5,12 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"net"
 	"reflect"
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -112,6 +114,74 @@ func TestParseBrokerAddrErrors(t *testing.T) {
 			_, err := parseBrokerAddr(test.addr)
 			if err == nil {
 				t.Fatal("expected error")
+			}
+		})
+	}
+}
+
+// Ensure commit and metadata requests use their retries if brokers are down.
+func TestRequestDialRetry(t *testing.T) {
+	t.Parallel()
+	seeds := []string{"a:9092", "b:9092", "c:9092"}
+	commit := kmsg.NewPtrOffsetCommitRequest()
+	commit.Group = "g"
+	metadata := kmsg.NewPtrMetadataRequest()
+	for _, tt := range []struct {
+		name       string
+		req        kmsg.Request
+		seeds      []string
+		discovered int
+		cause      error
+		retries    int
+		otherReq   bool // another request calls cl.broker() during our first dial
+		wantDials  int32
+	}{
+		{"commit, refused", commit, seeds, 0, syscall.ECONNREFUSED, 2, false, 3},
+		{"commit, refused, one seed and discovered brokers", commit, seeds[:1], 3, syscall.ECONNREFUSED, 2, false, 3},
+		{"commit, no retries", commit, seeds, 0, syscall.ECONNREFUSED, 0, false, 1},
+		// For a permanent error or a lone seed, we load the coordinator
+		// once more and do not use the remaining retries.
+		{"commit, permanent", commit, seeds, 0, syscall.EACCES, 2, false, 2},
+		{"commit, lone seed", commit, seeds[:1], 0, syscall.ECONNREFUSED, 2, false, 2},
+
+		// With two seeds, one other cl.broker() call is enough for our
+		// next call to return the seed that just failed.
+		{"metadata, other request", metadata, seeds[:2], 0, syscall.ECONNREFUSED, 2, true, 3},
+		{"metadata, lone seed", metadata, seeds[:1], 0, syscall.ECONNREFUSED, 2, false, 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var (
+				dials atomic.Int32
+				cl    *Client
+				err   error
+			)
+			cl, err = NewClient(
+				SeedBrokers(tt.seeds...),
+				RequestRetries(tt.retries),
+				RetryBackoffFn(func(int) time.Duration { return 0 }),
+				Dialer(func(context.Context, string, string) (net.Conn, error) {
+					if dials.Add(1) == 1 && tt.otherReq {
+						cl.broker()
+					}
+					return nil, &net.OpError{Op: "dial", Net: "tcp", Err: tt.cause}
+				}),
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cl.Close()
+
+			var discovered []kmsg.MetadataResponseBroker
+			for i := range tt.discovered {
+				discovered = append(discovered, kmsg.MetadataResponseBroker{NodeID: int32(i), Host: "d", Port: int32(9092 + i)})
+			}
+			cl.updateBrokers(discovered)
+
+			if _, err := cl.Request(t.Context(), tt.req); !errors.Is(err, tt.cause) {
+				t.Fatalf("got %v, want %v", err, tt.cause)
+			}
+			if got := dials.Load(); got != tt.wantDials {
+				t.Fatalf("got %d dials, want %d", got, tt.wantDials)
 			}
 		})
 	}
