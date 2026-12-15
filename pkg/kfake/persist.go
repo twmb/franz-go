@@ -1739,12 +1739,13 @@ func (c *Cluster) loadSegmentBatches(pd *partData, fsys fs, pdir string, base in
 			fsys.Remove(filepath.Join(pdir, segmentFileName(base)))
 		}
 		fsys.Remove(filepath.Join(pdir, snapshotFile))
+		fsys.SyncDir(pdir)
 		path := filepath.Join(pdir, segmentFileName(base))
 		if f, err := fsys.OpenFile(path, os.O_WRONLY, fileMode); err != nil {
 			c.cfg.logger.Logf(LogLevelWarn, "partition %s-%d segment %d: open for truncate: %v", pd.t, pd.p, base, err)
 		} else {
 			defer f.Close()
-			if err := f.Truncate(int64(pos)); err != nil {
+			if err := errors.Join(f.Truncate(int64(pos)), f.Sync()); err != nil {
 				c.cfg.logger.Logf(LogLevelWarn, "partition %s-%d segment %d: truncate: %v", pd.t, pd.p, base, err)
 			}
 		}
@@ -2088,7 +2089,7 @@ func (c *Cluster) persistBatchToSegment(pd *partData, b *partBatch) int64 {
 	if segErr != nil {
 		c.cfg.logger.Logf(LogLevelWarn, "persist batch %s-%d: %v", pd.t, pd.p, segErr)
 		pd.activeSegFile.Truncate(active.size)
-		pd.closeActiveFiles(false)
+		pd.closeActiveFiles(true) // Close no longer has the file to fsync
 		return -1
 	}
 
