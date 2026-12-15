@@ -2040,13 +2040,30 @@ func TestWriteFailureTruncatesPartialEntry(t *testing.T) {
 		mfs.failNextWrite = &testError{"injected write"}
 	})
 	produceSync(t, cl, &kgo.Record{})
+	c.admin(func() { // we write the batch, but cannot fsync it nor truncate it away
+		mfs.failNextSync = &testError{"injected sync"}
+		mfs.failPath = func(op, _ string) error {
+			if op != "truncate" {
+				return nil
+			}
+			mfs.failPath = nil
+			return &testError{"injected truncate"}
+		}
+	})
+	produceSync(t, cl, &kgo.Record{})
 	produceSync(t, cl, &kgo.Record{})
 	for _, when := range []string{"before", "after"} {
 		c.admin(func() {
 			pd, _ := c.data.tps.getp("retry", 0)
-			if pd.highWatermark != 5 || pd.totalBatches() != 3 {
-				t.Errorf("%s a restart: got %d batches to high watermark %d, want 3 to 5", when, pd.totalBatches(), pd.highWatermark)
+			if pd.highWatermark != 6 || pd.totalBatches() != 4 {
+				t.Errorf("%s a restart: got %d batches to high watermark %d, want 4 to 6", when, pd.totalBatches(), pd.highWatermark)
 			}
+			pd.eachBatchMeta(func(si, _ int, m *batchMeta) bool {
+				if b, err := c.readBatchFull(pd, si, m); err != nil || b.FirstOffset != m.firstOffset {
+					t.Errorf("%s a restart: the batch at offset %d does not read back: %v", when, m.firstOffset, err)
+				}
+				return true
+			})
 		})
 		c.Close()
 		c = newCluster(t, tmfs.opt(), NumBrokers(1))

@@ -101,7 +101,7 @@ type memFS struct {
 	failNextSync  error
 	failNextWrite error
 	failRename    func(oldpath, newpath string) error
-	failPath      func(op, path string) error // op is "sync", "syncdir", "remove", or "removeall"
+	failPath      func(op, path string) error // op is "sync", "syncdir", "truncate", "remove", or "removeall"
 
 	syncs int // Sync and SyncDir calls
 }
@@ -373,6 +373,11 @@ func (f *memFile) Seek(offset int64, whence int) (int64, error) {
 func (f *memFile) Truncate(size int64) error {
 	f.fs.mu.Lock()
 	defer f.fs.mu.Unlock()
+	if f.fs.failPath != nil {
+		if err := f.fs.failPath("truncate", f.name); err != nil {
+			return err
+		}
+	}
 	if size < int64(len(f.d.data)) {
 		f.d.data = f.d.data[:size]
 	} else if size > int64(len(f.d.data)) {

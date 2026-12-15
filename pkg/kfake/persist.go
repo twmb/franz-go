@@ -2025,13 +2025,17 @@ func (c *Cluster) loadSeqWindows(fsys fs, dir string, replayed map[*partData]boo
 // openSegmentFile opens the active segment, the last in pd.segments, for
 // reading and writing.
 func (c *Cluster) openSegmentFile(pd *partData, pdir string) error {
-	base := pd.segments[len(pd.segments)-1].base
-	segPath := filepath.Join(pdir, segmentFileName(base))
+	seg := &pd.segments[len(pd.segments)-1]
+	segPath := filepath.Join(pdir, segmentFileName(seg.base))
 	sf, err := c.fs.OpenFile(segPath, os.O_CREATE|os.O_APPEND|os.O_RDWR, fileMode)
 	if err != nil {
 		return err
 	}
-	if err := c.fs.SyncDir(pdir); err != nil { // the file may be new
+	err = c.fs.SyncDir(pdir) // the file may be new
+	if info, serr := c.fs.Stat(segPath); serr == nil && info.Size() > seg.size {
+		err = errors.Join(err, sf.Truncate(seg.size)) // a failed write we could not truncate
+	}
+	if err != nil {
 		sf.Close()
 		return err
 	}
