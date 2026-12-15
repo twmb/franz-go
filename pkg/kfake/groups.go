@@ -3389,7 +3389,6 @@ func (g *group) expireOffsets(retentionMs int64, hasUnstableOffsets bool) bool {
 	}
 
 	now := time.Now()
-	retention := time.Duration(retentionMs) * time.Millisecond
 
 	// Collect expired offsets. We can't delete during iteration since
 	// delp may remove the inner map.
@@ -3407,7 +3406,7 @@ func (g *group) expireOffsets(retentionMs int64, hasUnstableOffsets bool) bool {
 		if g.protocolType != "" && g.state == groupEmpty && g.emptyAt.After(base) {
 			base = g.emptyAt
 		}
-		if now.Sub(base) >= retention {
+		if now.Sub(base).Milliseconds() >= retentionMs { // a very long retention overflows a Duration
 			expired = append(expired, tp{topic, part})
 		}
 	})

@@ -4669,17 +4669,24 @@ func TestKadmUpdateFeaturesDefaultUpgradeType(t *testing.T) {
 
 // TestOffsetExpiration verifies that committed offsets for a simple group
 // (no protocolType) expire after offsets.retention.minutes and that the
-// empty group is auto-deleted (KIP-211).
+// empty group is auto-deleted (KIP-211). Nothing expires with a retention too
+// long for a time.Duration.
 func TestOffsetExpiration(t *testing.T) {
+	t.Parallel()
+	t.Run("50ms", func(t *testing.T) { testOffsetExpiration(t, "50", true) })
+	t.Run("300y", func(t *testing.T) { testOffsetExpiration(t, "10000000000000", false) })
+}
+
+func testOffsetExpiration(t *testing.T, retentionMs string, expires bool) {
 	t.Parallel()
 	topic := "offset-expire"
 	group := "offset-expire-group"
 
-	// 50ms retention, 50ms check interval for fast expiration.
+	// 50ms check interval for fast expiration.
 	c := newCluster(t, NumBrokers(1), SeedTopics(1, topic),
 		BrokerConfigs(map[string]string{
 			"group.consumer.heartbeat.interval.ms": "100",
-			"offset.retention.ms":                  "50",
+			"offset.retention.ms":                  retentionMs,
 			"offsets.retention.check.interval.ms":  "50",
 		}))
 
@@ -4706,8 +4713,8 @@ func TestOffsetExpiration(t *testing.T) {
 	time.Sleep(300 * time.Millisecond)
 
 	// Group should be auto-deleted (offsets expired + empty group).
-	if c.GroupInfo(group) != nil {
-		t.Fatal("expected group to be auto-deleted after offset expiration")
+	if expired := c.GroupInfo(group) == nil; expired != expires {
+		t.Fatalf("offsets expired and the group was deleted: %v, want %v", expired, expires)
 	}
 }
 
