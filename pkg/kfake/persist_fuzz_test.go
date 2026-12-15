@@ -1179,6 +1179,21 @@ func TestPersistCorruptBatch(t *testing.T) {
 				mem.files[path].data[at+tc.flip] ^= 0xff
 			}
 
+			// A load that cannot remove a later segment fails, and leaves
+			// the corrupt batch for the next load to find.
+			if tc.alias == "" && tc.corrupt == 1 {
+				mem.failPath = func(op, path string) error {
+					if op == "remove" && filepath.Ext(path) == ".dat" {
+						return &testError{"injected remove"}
+					}
+					return nil
+				}
+				if c, err := NewCluster(mfs.opt(), NumBrokers(1)); err == nil {
+					c.Close()
+					t.Error("loaded a log we could not truncate")
+				}
+			}
+
 			// The first restart truncates. We then restart from where each
 			// of its removals could have crashed, and last from a crash
 			// after its append and from where it closed, which both have

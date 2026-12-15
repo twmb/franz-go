@@ -1736,18 +1736,23 @@ func (c *Cluster) loadSegmentBatches(pd *partData, fsys fs, pdir string, base in
 		// We truncate last: if we crash before, the next load finds the
 		// bad batch again and removes the segments we did not.
 		for _, base := range later {
-			fsys.Remove(filepath.Join(pdir, segmentFileName(base)))
-		}
-		fsys.Remove(filepath.Join(pdir, snapshotFile))
-		fsys.SyncDir(pdir)
-		path := filepath.Join(pdir, segmentFileName(base))
-		if f, err := fsys.OpenFile(path, os.O_WRONLY, fileMode); err != nil {
-			c.cfg.logger.Logf(LogLevelWarn, "partition %s-%d segment %d: open for truncate: %v", pd.t, pd.p, base, err)
-		} else {
-			defer f.Close()
-			if err := errors.Join(f.Truncate(int64(pos)), f.Sync()); err != nil {
-				c.cfg.logger.Logf(LogLevelWarn, "partition %s-%d segment %d: truncate: %v", pd.t, pd.p, base, err)
+			if err := fsys.Remove(filepath.Join(pdir, segmentFileName(base))); err != nil {
+				return nil, false, err
 			}
+		}
+		if err := fsys.Remove(filepath.Join(pdir, snapshotFile)); err != nil && !os.IsNotExist(err) {
+			return nil, false, err
+		}
+		if err := fsys.SyncDir(pdir); err != nil {
+			return nil, false, err
+		}
+		f, err := fsys.OpenFile(segPath, os.O_WRONLY, fileMode)
+		if err != nil {
+			return nil, false, err
+		}
+		defer f.Close()
+		if err := errors.Join(f.Truncate(int64(pos)), f.Sync()); err != nil {
+			return nil, false, err
 		}
 	}
 
