@@ -2519,6 +2519,28 @@ type uncommit struct {
 	// must be committed.
 	marked bool
 
+	// mayRewind is whether a commit of ours for the partition may reach
+	// the broker after a later commit, and so may rewind the group's
+	// commit behind `committed`. The sequence:
+	//
+	//  1. We commit offset 27; a network partition holds the request
+	//     in our kernel's send queue.
+	//  2. Our read times out and we close the connection. Closing does
+	//     not discard the queued bytes: the kernel keeps sending them.
+	//  3. We commit 27 again on a new connection, then commit 28; both
+	//     succeed, and `committed` is 28.
+	//  4. The request from step 1 reaches the broker, which applies it:
+	//     the group is back at 27.
+	//
+	// We never see a response to step 1, so `committed` stays 28, and
+	// a commit that skips a partition at its commit would never fix
+	// the group. Once set, commits built from head therefore always
+	// include the partition: nothing tells us when the stale request
+	// can no longer arrive. A new assignment of the partition starts
+	// over: the broker rejects a commit from a prior generation or
+	// assignment.
+	mayRewind bool
+
 	// numSets counts the SetOffsets calls that set the partition. A
 	// commit response moves `head` forward only if numSets is unchanged
 	// since the commit read its offsets.
@@ -2685,6 +2707,30 @@ func (g *groupConsumer) undirtyUncommitted() {
 			if uncommit.dirty != uncommit.head {
 				uncommit.head = uncommit.dirty
 				partitions[partition] = uncommit
+			}
+		}
+	}
+}
+
+// markMayRewind sets mayRewind for every partition in topics, the partitions
+// of a commit that had an attempt fail without a response.
+func (g *groupConsumer) markMayRewind(req *kmsg.OffsetCommitRequest, topics []kmsg.OffsetCommitRequestTopic) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	// As in updateCommitted: a commit from a prior session must not
+	// touch this session's offsets. The broker rejects a late request
+	// from a prior session, so it cannot rewind this session's commits.
+	memberID, generation := g.memberGen.load()
+	if g.is848 && req.MemberID != memberID || !g.is848 && req.Generation != generation {
+		return
+	}
+	for _, t := range topics {
+		topicUncommitted := g.uncommitted[t.Topic]
+		for _, p := range t.Partitions {
+			if u, ok := topicUncommitted[p.Partition]; ok {
+				u.mayRewind = true
+				topicUncommitted[p.Partition] = u
 			}
 		}
 	}
@@ -2907,7 +2953,7 @@ func (g *groupConsumer) loopCommit() {
 		g.noCommitDuringJoinAndSync.RLock()
 		g.mu.Lock()
 		if g.blockAuto == 0 {
-			tc := g.toCommitLocked(g.getUncommittedLocked(true, false))
+			tc := g.headsToCommitLocked(false)
 			if len(tc.offsets) == 0 {
 				g.cfg.logger.Log(LogLevelDebug, "skipping autocommit due to no offsets to commit", "group", g.cfg.group)
 				g.noCommitDuringJoinAndSync.RUnlock()
@@ -3149,7 +3195,40 @@ func (g *groupConsumer) toCommitLocked(offsets map[string]map[int32]EpochOffset)
 func (g *groupConsumer) getUncommitted(dirty bool) toCommit {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	return g.toCommitLocked(g.getUncommittedLocked(true, dirty))
+	return g.headsToCommitLocked(dirty)
+}
+
+// headsToCommitLocked returns what a commit of the head (or dirty) offsets
+// commits: every partition whose offset is not yet committed, and every
+// partition whose commit a late request of ours may have rewound (see
+// uncommit.mayRewind). UncommittedOffsets and MarkedOffsets report only the
+// former: as far as we know, the latter are committed. g.mu must be held.
+func (g *groupConsumer) headsToCommitLocked(dirty bool) toCommit {
+	offsets := g.getUncommittedLocked(true, dirty)
+	for topic, partitions := range g.uncommitted {
+		for partition, u := range partitions {
+			pos := u.head
+			if dirty {
+				pos = u.dirty
+			}
+			// A partition whose offset moved is already in offsets.
+			// A partition without a commit has none of ours to
+			// restore.
+			if !u.mayRewind || !u.hasCommit || pos != u.committed {
+				continue
+			}
+			if offsets == nil {
+				offsets = make(map[string]map[int32]EpochOffset)
+			}
+			topicOffsets := offsets[topic]
+			if topicOffsets == nil {
+				topicOffsets = make(map[int32]EpochOffset)
+				offsets[topic] = topicOffsets
+			}
+			topicOffsets[partition] = pos
+		}
+	}
+	return g.toCommitLocked(offsets)
 }
 
 func (g *groupConsumer) getUncommittedLocked(head, dirty bool) map[string]map[int32]EpochOffset {
@@ -3733,6 +3812,8 @@ func (g *groupConsumer) commit(
 	priorDone := g.commitDone
 
 	commitCtx, commitCancel := context.WithCancel(ctx) // enable ours to be canceled and waited for
+	var mayArriveLate atomic.Bool
+	commitCtx = context.WithValue(commitCtx, ctxMayArriveLate, &mayArriveLate)
 	commitDone := make(chan struct{})
 
 	g.commitDone = commitDone
@@ -3861,6 +3942,9 @@ func (g *groupConsumer) commit(
 			}
 			start := time.Now()
 			resp, err = req.RequestWith(commitCtx, g.cl)
+			if mayArriveLate.Load() {
+				g.markMayRewind(req, origReqTopics)
+			}
 			if err != nil {
 				req.Topics = append(origReqTopics, refused...)
 				onDone(g.cl, req, nil, err)

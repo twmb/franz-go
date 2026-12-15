@@ -1747,6 +1747,14 @@ func (cl *Client) shouldRetryNext(tries int, err error) bool {
 	return isSkippableBrokerErr(err) && int64(tries) <= cl.cfg.retries
 }
 
+// ctxMayArriveLate holds an *atomic.Bool that retryable sets when an attempt
+// of a request fails without a response. The broker may still receive such an
+// attempt: once its bytes are queued in the kernel, closing the connection
+// does not discard them, and they can reach the broker after a later attempt
+// or a later request on a new connection. The caller then cannot know which of
+// its requests the broker applied last.
+var ctxMayArriveLate = func() *string { s := "may_arrive_late"; return &s }()
+
 type retryable struct {
 	cl   *Client
 	br   func() (*broker, error)
@@ -1805,6 +1813,11 @@ start:
 	var retryErr error
 	if err == nil {
 		resp, err = r.last.waitResp(ctx, req)
+		if err != nil {
+			if late, ok := ctx.Value(ctxMayArriveLate).(*atomic.Bool); ok {
+				late.Store(true)
+			}
+		}
 		if r.parseRetryErr != nil {
 			retryErr = r.parseRetryErr(resp, err)
 		}

@@ -6313,3 +6313,105 @@ func TestPausedTopicSplitAcrossFetchEntries(t *testing.T) {
 		t.Errorf("second poll got %v, want one record from a/1", fs.Records())
 	}
 }
+
+// Ensure a commit whose request reaches the broker after a later commit
+// does not leave the group rewound. The broker holds the first commit
+// until kgo's read times out; kgo kills the connection and commits the
+// same offset again on a new connection. A real broker can receive the
+// first request this late: a closed socket's kernel still sends its queued
+// bytes. Once the held request lands, the group's commit is behind what kgo
+// committed, and kgo must commit its offset again.
+func TestIssue1644(t *testing.T) {
+	t.Parallel()
+	for _, is848 := range []bool{false, true} {
+		t.Run(map[bool]string{false: "classic", true: "848"}[is848], func(t *testing.T) {
+			t.Parallel()
+			const topic, group = "issue-1644", "issue-1644"
+			c := newCluster(t, NumBrokers(1), SeedTopics(1, topic))
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+
+			prod := newPlainClient(t, c, kgo.DefaultProduceTopic(topic))
+			for _, v := range []string{"a", "b"} {
+				if err := prod.ProduceSync(ctx, kgo.StringRecord(v)).FirstErr(); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			var holding atomic.Bool
+			release := make(chan struct{})
+			held := make(chan struct{})
+			c.ControlKey(int16(kmsg.OffsetCommit), func(kmsg.Request) (kmsg.Response, error, bool) {
+				c.KeepControl()
+				if holding.CompareAndSwap(false, true) {
+					close(held)
+					c.SleepControl(func() { <-release })
+				}
+				return nil, nil, false
+			})
+
+			opts := []kgo.Opt{
+				kgo.ConsumeTopics(topic),
+				kgo.ConsumerGroup(group),
+				kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()),
+				kgo.FetchMaxWait(250 * time.Millisecond),
+				kgo.AutoCommitMarks(),
+				kgo.AutoCommitInterval(time.Hour),
+				kgo.RequestTimeoutOverhead(250 * time.Millisecond),
+			}
+			var cl *kgo.Client
+			if is848 {
+				cl = newClient848(t, c, opts...)
+			} else {
+				cl = newPlainClient(t, c, opts...)
+			}
+
+			poll := func() *kgo.Record {
+				fs := cl.PollRecords(ctx, 1)
+				if errs := fs.Errors(); len(errs) > 0 {
+					t.Fatal(errs)
+				}
+				return fs.Records()[0]
+			}
+
+			// The broker holds this commit, and kgo's retry commits
+			// offset 1 on a new connection.
+			cl.MarkCommitRecords(poll())
+			if err := cl.CommitMarkedOffsets(ctx); err != nil {
+				t.Fatalf("commit offset 1: %v", err)
+			}
+			waitCh(t, held, "the broker never received a commit")
+
+			cl.MarkCommitRecords(poll())
+			if err := cl.CommitMarkedOffsets(ctx); err != nil {
+				t.Fatalf("commit offset 2: %v", err)
+			}
+
+			adm := kadm.NewClient(prod)
+			committed := func() int64 {
+				offsets, err := adm.FetchOffsets(ctx, group)
+				if err != nil {
+					t.Fatal(err)
+				}
+				o, _ := offsets.Lookup(topic, 0)
+				return o.At
+			}
+			if got := committed(); got != 2 {
+				t.Fatalf("group commit before the held commit lands: %d, want 2", got)
+			}
+
+			// The held commit of offset 1 lands and rewinds the group.
+			close(release)
+			for committed() != 1 {
+				time.Sleep(10 * time.Millisecond)
+			}
+
+			if err := cl.CommitMarkedOffsets(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if got := committed(); got != 2 {
+				t.Fatalf("group commit after committing again: %d, want 2", got)
+			}
+		})
+	}
+}
