@@ -1145,6 +1145,14 @@ func TestAlterConfigsAppliesAndReadsBack(t *testing.T) {
 		}
 	}
 
+	// A long interval in milliseconds can be past the longest duration.
+	for v, want := range map[string]time.Duration{"9223372036854775807": 292 * 365 * 24 * time.Hour, "2147483648": 2147483648 * time.Millisecond} {
+		c := newCluster(t, NumBrokers(1), BrokerConfigs(map[string]string{"offsets.retention.check.interval.ms": v}))
+		if got := c.brokerConfigMillis("offsets.retention.check.interval.ms", 1); got < want {
+			t.Errorf("interval of %s ms: got %v, want at least %v", v, got, want)
+		}
+	}
+
 	// Unsupported resource type.
 	req4 := kmsg.NewAlterConfigsRequest()
 	rr4 := kmsg.NewAlterConfigsRequestResource()

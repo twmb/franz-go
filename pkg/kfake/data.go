@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/crc32"
+	"math"
 	"math/rand"
 	"path/filepath"
 	"regexp"
@@ -1290,6 +1291,17 @@ func (c *Cluster) brokerConfigInt(key string, def int) int32 {
 	return int32(def)
 }
 
+// brokerConfigMillis returns a long config of milliseconds as a duration: zero
+// if it is negative, and at most the longest duration, about 292 years.
+func (c *Cluster) brokerConfigMillis(key string, def int64) time.Duration {
+	if v, ok := c.bcfgs[key]; ok && v != nil {
+		if n, err := strconv.ParseInt(*v, 10, 64); err == nil {
+			def = n
+		}
+	}
+	return time.Duration(min(max(def, 0), math.MaxInt64/int64(time.Millisecond))) * time.Millisecond
+}
+
 // connectionsMaxReauthMs returns connections.max.reauth.ms; a positive value
 // enables SASL re-authentication (KIP-368): SaslAuthenticate responses carry
 // the value as SessionLifetimeMillis, and an authenticated connection may
@@ -1389,10 +1401,6 @@ func (c *Cluster) offsetsRetentionMs() int64 {
 	return int64(c.brokerConfigInt("offsets.retention.minutes", defOffsetsRetentionMinutes)) * 60 * 1000
 }
 
-func (c *Cluster) offsetsRetentionCheckIntervalMs() int64 {
-	return int64(c.brokerConfigInt("offsets.retention.check.interval.ms", 600000))
-}
-
 // groupConfigInt returns the group's config key, falling back to the
 // broker's "group."+key and then def, as Kafka does.
 func (c *Cluster) groupConfigInt(group, key string, def int) int32 {
@@ -1410,10 +1418,6 @@ func (c *Cluster) shareHeartbeatIntervalMs(group string) int32 {
 
 func (c *Cluster) shareSessionTimeoutMs(group string) int32 {
 	return c.groupConfigInt(group, "share.session.timeout.ms", 45000)
-}
-
-func (c *Cluster) shareLockSweepIntervalMs() int32 {
-	return c.brokerConfigInt("share.record.lock.sweep.interval.ms", 5000)
 }
 
 func (c *Cluster) shareRecordLockDurationMs(group string) int32 {
