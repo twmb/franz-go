@@ -662,26 +662,28 @@ func (pd *partData) legacyOffsetsBefore(ts int64, maxNum int32) []int64 {
 	return offsets
 }
 
-func (pd *partData) closeActiveFiles(doSync bool) {
+func (pd *partData) closeActiveFiles(doSync bool) (err error) {
 	if pd.activeSegFile != nil {
 		if doSync {
-			pd.activeSegFile.Sync()
+			err = pd.activeSegFile.Sync()
 		}
 		pd.activeSegFile.Close()
 		pd.activeSegFile = nil
 	}
+	return err
 }
 
 // closeAllFiles closes active write handles and all cached read handles.
 // Used on shutdown and topic deletion.
-func (pd *partData) closeAllFiles(doSync bool) {
-	pd.closeActiveFiles(doSync)
+func (pd *partData) closeAllFiles(doSync bool) error {
+	err := pd.closeActiveFiles(doSync)
 	for i := range pd.segments {
 		if pd.segments[i].readFile != nil {
 			pd.segments[i].readFile.Close()
 			pd.segments[i].readFile = nil
 		}
 	}
+	return err
 }
 
 // recalculateLSO recalculates the last stable offset from uncommittedPIDs.

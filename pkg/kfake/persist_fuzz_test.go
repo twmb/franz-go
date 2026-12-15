@@ -2053,6 +2053,30 @@ func TestWriteFailureTruncatesPartialEntry(t *testing.T) {
 	}
 }
 
+// TestRollFsyncFailure verifies that a batch fails if it would roll a segment
+// that we cannot fsync: a power loss could otherwise tear that segment, and the
+// next load would then remove every later one.
+func TestRollFsyncFailure(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, newTestMemFS().opt(), NumBrokers(1), SeedTopics(1, "roll"), BrokerConfigs(map[string]string{"log.segment.bytes": "1"}))
+	pd, _ := c.data.tps.getp("roll", 0)
+	for i, fail := range []bool{false, true, false} {
+		if fail {
+			c.fs.(*memFS).failNextSync = &testError{"injected sync"}
+		}
+		b := makeTestBatch(pd.highWatermark, 1)
+		if failed := c.pushBatch(pd, b.nbytes, b.RecordBatch, false) < 0; failed != fail {
+			t.Errorf("batch %d: failed %v, want %v", i, failed, fail)
+		}
+		if pd.activeSegFile == nil {
+			t.Errorf("batch %d: the segment is closed, so Close will not fsync it", i)
+		}
+	}
+	if len(pd.segments) != 2 || pd.totalBatches() != 2 {
+		t.Errorf("got %d batches in %d segments, want 2 in 2", pd.totalBatches(), len(pd.segments))
+	}
+}
+
 // persistEntry frames data the way the persist writer does: length, CRC
 // over version plus payload, then version.
 func persistEntry(data []byte) []byte {

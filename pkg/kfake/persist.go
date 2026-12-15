@@ -811,7 +811,9 @@ func (c *Cluster) savePartition(fsys fs, pd *partData) error {
 		return err
 	}
 
-	pd.closeAllFiles(true)
+	if err := pd.closeAllFiles(true); err != nil {
+		return err
+	}
 
 	// Build snapshot segment metadata from pd.segments.
 	// Segment files are already on disk (written by persistBatchToSegment
@@ -2070,8 +2072,14 @@ func (c *Cluster) persistBatchToSegment(pd *partData, b *partBatch) int64 {
 	// Roll the segment if needed.
 	active := &pd.segments[len(pd.segments)-1]
 	if active.size >= c.segmentBytes(pd.t) {
+		// If the fsync fails, we keep the segment open so that the next
+		// batch, or Close, tries again.
+		if err := pd.activeSegFile.Sync(); err != nil {
+			c.cfg.logger.Logf(LogLevelWarn, "persist batch roll %s-%d: %v", pd.t, pd.p, err)
+			return -1
+		}
 		active.endOff = b.FirstOffset
-		pd.closeActiveFiles(true)
+		pd.closeActiveFiles(false)
 		pd.segments = append(pd.segments, segmentInfo{base: b.FirstOffset})
 		if err := c.openSegmentFile(pd, pdir); err != nil {
 			c.cfg.logger.Logf(LogLevelWarn, "persist batch open %s-%d: %v", pd.t, pd.p, err)
