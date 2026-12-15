@@ -66,7 +66,7 @@ func readEntries(raw []byte) (entries []entryData, validBytes int) {
 		if length < 2 { // minimum is 2 bytes for version
 			break
 		}
-		if pos+4+4+int(length) > len(raw) {
+		if int64(length) > int64(len(raw)-pos-8) {
 			break
 		}
 

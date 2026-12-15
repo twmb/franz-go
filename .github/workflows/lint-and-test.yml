@@ -46,7 +46,7 @@ jobs:
     container: golang:latest
     steps:
       - uses: actions/checkout@v4
-      - run: cd pkg/kfake && GOWORK=off go build ./... && go work init . ../.. ../kadm ../kmsg && go test ./... && go test -race ./...
+      - run: cd pkg/kfake && GOWORK=off go build ./... && go work init . ../.. ../kadm ../kmsg && go test ./... && go test -race ./... && GOARCH=386 go test -run TestReadEntries .
 
   test-sr:
     if: github.repository == 'twmb/franz-go'

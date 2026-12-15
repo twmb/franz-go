@@ -2014,8 +2014,11 @@ func TestReadEntries(t *testing.T) {
 	tooSmall := make([]byte, 14)
 	binary.LittleEndian.PutUint32(tooSmall[0:4], 1) // below the 2 byte version
 
-	tooLong := make([]byte, 10)
-	binary.LittleEndian.PutUint32(tooLong[0:4], 1000) // claims 1000 bytes of a 10 byte file
+	// Both claim more bytes than the 10 byte file has. The negative length
+	// is -1 as a 32-bit int.
+	tooLong, negative := make([]byte, 10), make([]byte, 10)
+	binary.LittleEndian.PutUint32(tooLong[0:4], 1000)
+	binary.LittleEndian.PutUint32(negative[0:4], 0xffffffff)
 
 	for _, tc := range []struct {
 		name      string
@@ -2027,7 +2030,7 @@ func TestReadEntries(t *testing.T) {
 		{"bad-crc", [][]byte{bad}, 0, 0},
 		{"good-then-bad-crc", [][]byte{append(append([]byte{}, good...), bad...)}, 1, len(good)},
 		{"length-too-small", [][]byte{tooSmall}, 0, 0},
-		{"length-exceeds-file", [][]byte{tooLong}, 0, 0},
+		{"length-exceeds-file", [][]byte{tooLong, negative}, 0, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
