@@ -2008,6 +2008,9 @@ func (c *Cluster) loadSeqWindows(fsys fs, dir string, replayed map[*partData]boo
 			continue
 		}
 
+		if int(w.Count) > len(w.Entries) || int(w.At) >= len(w.Entries) {
+			continue // corrupt; using the window would panic
+		}
 		pw := pidwindow{count: w.Count, at: w.At, seen: w.Seen, epoch: w.Epoch, nextSeq: w.NextSeq, lastTimestamp: w.LastTS}
 		for i, e := range w.Entries {
 			pw.entries[i] = pidEntry{firstSeq: e.FirstSeq, nextSeq: e.NextSeq, offset: e.Offset}

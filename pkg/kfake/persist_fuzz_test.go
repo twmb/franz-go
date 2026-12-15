@@ -857,7 +857,7 @@ func TestPersistSeqWindowsCleanShutdown(t *testing.T) {
 	dir := t.TempDir()
 
 	c := newCluster(t, DataDir(dir), NumBrokers(1),
-		SeedTopics(1, "seq"))
+		SeedTopics(1, "seq", "bad-at", "bad-count"))
 
 	// Create a PID with sequence windows
 	pidinf := &pidinfo{
@@ -876,6 +876,10 @@ func TestPersistSeqWindowsCleanShutdown(t *testing.T) {
 	sw.count = 2
 	sw.at = 2
 	sw.epoch = 0
+
+	// A window whose at or count is past its 5 entries must not load.
+	pidinf.windows.mkpDefault("bad-at", 0).at = 5
+	pidinf.windows.mkpDefault("bad-count", 0).count = 6
 
 	c.Close()
 
@@ -901,6 +905,11 @@ func TestPersistSeqWindowsCleanShutdown(t *testing.T) {
 	}
 	if sw2.entries[1].firstSeq != 2 || sw2.entries[1].nextSeq != 5 {
 		t.Fatalf("unexpected entry 1: %+v", sw2.entries[1])
+	}
+	for _, topic := range []string{"bad-at", "bad-count"} {
+		if _, ok := p2.windows.getp(topic, 0); ok {
+			t.Errorf("loaded the corrupt window of %s", topic)
+		}
 	}
 }
 
