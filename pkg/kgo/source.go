@@ -2206,10 +2206,10 @@ func readRawRecordsDirect(ctx context.Context, rs []Record, in []byte, topic str
 	)
 	for ; n < len(rs); n++ {
 		length, used := kbin.Varint(in)
-		total := used + int(length)
-		if used <= 0 || length < 0 || len(in) < total { // used < 0 is an overflowing varint
+		if used <= 0 || length < 0 || len(in)-used < int(length) { // used < 0 is an overflowing varint
 			break
 		}
+		total := used + int(length)
 		b := kbin.Reader{Src: in[used:total]}
 		b.Int8() // record attributes, unused
 		tsDelta := b.Varlong()

@@ -173,6 +173,19 @@ func TestMergeBacklogMaxDecompressed(t *testing.T) {
 			t.Fatalf("record %d is not the record produced %dth", i, i)
 		}
 	}
+
+	// A backlog of over 2 GiB, past a 32-bit int, merges as well. The
+	// records share a value, so they need little memory.
+	r.maxRecordBatchBytes = 1 << 20
+	r.cl.cfg.maxDecompressBatchBytes = 2 << 20
+	shared := make([]byte, 1<<19)
+	for range 5000 {
+		r.bufferRecord(promisedRec{ctx: context.Background(), promise: func(*Record, error) {}, Record: &Record{Value: shared, Context: context.Background()}}, false)
+	}
+	s.mergeBacklogs()
+	if r.batches[0].stream == nil {
+		t.Fatal("did not merge a backlog of over 2 GiB")
+	}
 }
 
 // renumber must agree with recomputing a record's numbers from scratch at

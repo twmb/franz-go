@@ -2756,11 +2756,12 @@ func (recBuf *recBuf) mergeBacklog(cc *compressor, codec CompressionCodecType) {
 		recBuf.mu.Unlock()
 		return
 	}
-	var total, size int
+	var total int
+	var size int64 // a backlog can pass 2 GiB
 	for _, b := range span {
 		b.frozen = true
 		total += len(b.records)
-		size += int(b.wireLength)
+		size += int64(b.wireLength)
 	}
 	recBuf.merging = true
 	recBuf.mu.Unlock()
@@ -2829,10 +2830,10 @@ func (recBuf *recBuf) mergeBacklog(cc *compressor, codec CompressionCodecType) {
 // on the next drain. Returns how many sources were consumed, the cut one
 // included, and false if the merge must be discarded, in which case the
 // caller recycles m and the tail.
-func (recBuf *recBuf) mergeSpan(span []*recBatch, total, size int, cc *compressor, codec CompressionCodecType) (m, tail *recBatch, consumed int, ok bool) {
+func (recBuf *recBuf) mergeSpan(span []*recBatch, total int, size int64, cc *compressor, codec CompressionCodecType) (m, tail *recBatch, consumed int, ok bool) {
 	buf := byteBuffers.Get().(*bytes.Buffer)
 	buf.Reset()
-	buf.Grow(min(size, int(recBuf.maxRecordBatchBytes))) // the blob's ceiling; one allocation for a fresh buffer rather than doubling up to it
+	buf.Grow(int(min(size, int64(recBuf.maxRecordBatchBytes)))) // the blob's ceiling; one allocation for a fresh buffer rather than doubling up to it
 	sc := cc.newStream(codec, buf)
 	m = recBuf.newRecordBatchN(total)
 	m.frozen = true

@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"regexp"
 	"regexp/syntax"
 	"strconv"
@@ -1628,11 +1629,11 @@ func (r *RecordReader) parseReadLayout(layout string, header bool) error {
 					return errors.New("json has no decoded size to specify with ;decoded")
 				}
 				fn.read = readKind{sizefn: func() int {
-					// An overflowing size goes negative, which
-					// readSize rejects; base64's EncodedLen can
-					// turn a small negative size into 0.
+					if *size > math.MaxInt {
+						return -1 // readSize rejects a negative size
+					}
 					n := int(*size)
-					if encodedLen != nil && n >= 0 {
+					if encodedLen != nil {
 						n = encodedLen(n)
 					}
 					return n
@@ -2201,8 +2202,8 @@ func (r *RecordReader) readRe(re *regexp.Regexp) error {
 func (r *RecordReader) readSize(n int) error {
 	if n < 0 {
 		// A size verb (%T/%K/%V) reads its value from the input as a
-		// uint64; converting to int can wrap negative for values above
-		// math.MaxInt64. Reject rather than panicking in make below.
+		// uint64, which can be too large for an int. Reject rather than
+		// panicking in make below.
 		return fmt.Errorf("invalid negative read size %d", n)
 	}
 	// Read in bounded chunks rather than pre-allocating n bytes up front:

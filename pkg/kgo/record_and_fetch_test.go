@@ -152,11 +152,16 @@ func TestNewRecordAttrs(t *testing.T) {
 
 // A record length whose varint overflows makes kbin.Varint report a negative
 // number of bytes read; that must stop decoding rather than slice in[:total]
-// with a negative total.
+// with a negative total. A max int32 length must stop decoding as well: adding
+// the number of bytes read to it overflows a 32-bit int.
 func TestReadRawRecordsOverflowingLength(t *testing.T) {
-	in := []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0x01, 0x02, 0x03}
-	if n := readRawRecordsDirect(context.Background(), make([]Record, 2), in, "t", 0, new(kmsg.RecordBatch)); n != 0 {
-		t.Errorf("decoded %d records, want none", n)
+	for _, in := range [][]byte{
+		{0xff, 0xff, 0xff, 0xff, 0xff, 0x01, 0x02, 0x03},
+		{0xfe, 0xff, 0xff, 0xff, 0x0f, 0x01, 0x02, 0x03},
+	} {
+		if n := readRawRecordsDirect(context.Background(), make([]Record, 2), in, "t", 0, new(kmsg.RecordBatch)); n != 0 {
+			t.Errorf("decoded %d records from %x, want none", n, in)
+		}
 	}
 }
 
