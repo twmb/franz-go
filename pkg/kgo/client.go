@@ -1844,12 +1844,12 @@ start:
 				} else if r.cl.shouldRetryNext(tries, err) {
 					log(backoff)
 					next, nextErr = r.br()
-					// While we run, other requests also call cl.broker().
-					// If other requests take the remaining brokers between
-					// our failed dial and our r.br() above, r.br() can
-					// return the broker that just failed. We call r.br()
-					// again to get a different broker. We still stop if br
-					// is pinned to one broker.
+					// We retry only if the next broker is different. While we run,
+					// other requests also call cl.broker(). If other requests take
+					// the remaining brokers between our failed dial and our r.br()
+					// above, r.br() can return the broker that just failed, and we
+					// would stop with retries left. We call r.br() again to get a
+					// different broker.
 					for i := 0; i < 3 && br != nil && next == br; i++ {
 						next, nextErr = r.br()
 					}
