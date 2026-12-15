@@ -190,8 +190,18 @@ func rawTestRecords(rng *rand.Rand, n int) ([]kmsg.Record, []byte, []int) {
 			Key:              bytesOrNil(),
 			Value:            bytesOrNil(),
 		}
-		for range rng.IntN(4) {
-			r.Headers = append(r.Headers, kmsg.Header{Key: string(bytesOrNil()), Value: bytesOrNil()})
+		for j := range rng.IntN(4) {
+			key := string(bytesOrNil())
+			// Records often repeat the previous record's header keys;
+			// use the same key, or the same key with one byte changed.
+			if i > 0 && j < len(krs[i-1].Headers) && rng.IntN(2) == 0 {
+				prev := []byte(krs[i-1].Headers[j].Key)
+				if len(prev) > 0 && rng.IntN(2) == 0 {
+					prev[rng.IntN(len(prev))]++
+				}
+				key = string(prev)
+			}
+			r.Headers = append(r.Headers, kmsg.Header{Key: key, Value: bytesOrNil()})
 		}
 		r.Length = int32(len(r.AppendTo(nil)) - 1)
 		raw = r.AppendTo(raw)
