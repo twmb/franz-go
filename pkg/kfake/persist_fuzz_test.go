@@ -1,6 +1,7 @@
 package kfake
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -1123,6 +1124,15 @@ func TestPersistLogEndsBeforeLogStart(t *testing.T) {
 			}
 		})
 		c.Close()
+		if appends > 0 { // a corrupt log start offset is ignored
+			path := filepath.Join(segDir, logStartFile)
+			raw, _ := os.ReadFile(path)
+			corrupt := bytes.Replace(raw, []byte(":7,"), []byte(":9,"), 1)
+			if bytes.Equal(raw, corrupt) {
+				t.Fatalf("no log start offset of 7 in %s", raw)
+			}
+			os.WriteFile(path, corrupt, 0o644)
+		}
 	}
 }
 

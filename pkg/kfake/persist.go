@@ -222,7 +222,8 @@ type (
 	// persistLogStart is a partition's log_start.json, the log start
 	// offset as DeleteRecords or retention last left it.
 	persistLogStart struct {
-		LogStartOffset int64 `json:"log_start_offset"`
+		LogStartOffset int64  `json:"log_start_offset"`
+		CRC            uint32 `json:"crc"` // crc32c of LogStartOffset in decimal
 	}
 
 	persistAbortedTxn struct {
@@ -890,7 +891,7 @@ func (c *Cluster) rebuildSegments(pd *partData, batches []*partBatch) bool {
 		err = c.fs.MkdirAll(tmp, 0o755)
 	}
 	if err == nil {
-		err = writeJSONFile(c.fs, filepath.Join(tmp, logStartFile), persistLogStart{pd.logStartOffset})
+		err = writeJSONFile(c.fs, filepath.Join(tmp, logStartFile), newPersistLogStart(pd.logStartOffset))
 	}
 	var segments []segmentInfo
 	for _, g := range groups {
@@ -1431,6 +1432,8 @@ func (c *Cluster) loadPartition(fsys fs, topic string, part int32, pd *partData,
 	var ls persistLogStart
 	if found, err := readJSONFile(fsys, filepath.Join(pdir, logStartFile), &ls); err != nil {
 		c.cfg.logger.Logf(LogLevelWarn, "partition %s-%d: %v", topic, part, err)
+	} else if found && ls != newPersistLogStart(ls.LogStartOffset) {
+		c.cfg.logger.Logf(LogLevelWarn, "partition %s-%d: ignoring corrupt %s", topic, part, logStartFile)
 	} else if found && ls.LogStartOffset > pd.logStartOffset {
 		// If the log ends before its start, because every record was
 		// deleted or the log was truncated, it continues from its start,
@@ -1448,6 +1451,10 @@ func (c *Cluster) loadPartition(fsys fs, topic string, part int32, pd *partData,
 
 const logStartFile = "log_start.json"
 
+func newPersistLogStart(offset int64) persistLogStart {
+	return persistLogStart{offset, crc32.Checksum(strconv.AppendInt(nil, offset, 10), crc32c)}
+}
+
 // persistLogStart writes the log start offset to log_start.json, for a
 // restart after a crash: a snapshot has it only from a clean shutdown. It
 // returns whether the write succeeded.
@@ -1460,7 +1467,7 @@ func (c *Cluster) persistLogStart(pd *partData) bool {
 	pdir := c.partDir(pd)
 	err := c.fs.MkdirAll(pdir, 0o755)
 	if err == nil {
-		err = writeJSONFile(c.fs, filepath.Join(pdir, logStartFile), persistLogStart{pd.logStartOffset})
+		err = writeJSONFile(c.fs, filepath.Join(pdir, logStartFile), newPersistLogStart(pd.logStartOffset))
 	}
 	if err != nil {
 		c.cfg.logger.Logf(LogLevelWarn, "persist log start %s-%d: %v", pd.t, pd.p, err)
