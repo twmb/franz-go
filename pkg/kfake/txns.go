@@ -1095,11 +1095,10 @@ func nextSeq(firstSeq, numRecs int32) int32 {
 	return int32((int64(firstSeq) + int64(numRecs)) & math.MaxInt32)
 }
 
-// pushAndValidate checks the sequence number against the window and
-// returns whether the batch is valid and whether it is a duplicate.
-// For duplicates, dupOffset is the base offset from the original push.
-// For new (non-dup) batches, baseOffset is stored for future dup
-// detection.
+// validate checks the sequence number against the window and returns
+// whether the batch is valid and whether it is a duplicate. For
+// duplicates, dupOffset is the base offset from the original push. A new
+// batch must be accepted once it is stored.
 //
 // Sequence validation uses s.nextSeq (the authoritative next-expected
 // sequence), not a position in the 5-entry circular buffer. This
@@ -1107,7 +1106,7 @@ func nextSeq(firstSeq, numRecs int32) int32 {
 // survives buffer rotation, so retries of committed-but-evicted
 // batches are correctly identified as dups or gaps rather than
 // false-positive OOOSN.
-func (s *pidwindow) pushAndValidate(epoch int16, firstSeq, numRecs int32, baseOffset, maxTimestamp int64) (ok, dup bool, dupOffset int64) {
+func (s *pidwindow) validate(epoch int16, firstSeq, numRecs int32) (ok, dup bool, dupOffset int64) {
 	if s == nil {
 		return true, false, 0
 	}
@@ -1117,7 +1116,6 @@ func (s *pidwindow) pushAndValidate(epoch int16, firstSeq, numRecs int32, baseOf
 		if s.seen && firstSeq != 0 {
 			return false, false, 0
 		}
-		s.accept(epoch, firstSeq, numRecs, baseOffset, maxTimestamp)
 		return true, false, 0
 	}
 
@@ -1137,7 +1135,6 @@ func (s *pidwindow) pushAndValidate(epoch int16, firstSeq, numRecs int32, baseOf
 		return false, false, 0
 	}
 
-	s.accept(epoch, firstSeq, numRecs, baseOffset, maxTimestamp)
 	return true, false, 0
 }
 

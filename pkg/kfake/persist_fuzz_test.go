@@ -1861,14 +1861,15 @@ func TestMaxTimestampBatchAfterCompaction(t *testing.T) {
 
 // TestWriteFailureTruncatesPartialEntry verifies that when writeEntry
 // fails (e.g., sync error), persistBatchToSegment truncates any partial
-// data so subsequent writes land at correct file positions, and that a
-// failed transaction marker leaves the transaction open.
+// data so subsequent writes land at correct file positions, that a failed
+// transaction marker leaves the transaction open, and that a producer's retry
+// of a batch that failed to write is stored.
 func TestWriteFailureTruncatesPartialEntry(t *testing.T) {
 	t.Parallel()
 
-	// Use memFS (no DataDir) so we can inject faults.
+	// Use a memFS that persists so we can inject faults and restart.
 	tmfs := newTestMemFS()
-	c := newCluster(t, tmfs.opt(), NumBrokers(1), SeedTopics(1, "fail-trunc"), SyncWrites())
+	c := newCluster(t, tmfs.opt(), NumBrokers(1), SeedTopics(1, "fail-trunc", "retry"), SyncWrites())
 
 	mfs := c.fs.(*memFS)
 	pd, _ := c.data.tps.getp("fail-trunc", 0)
@@ -1993,6 +1994,32 @@ func TestWriteFailureTruncatesPartialEntry(t *testing.T) {
 			}
 		}
 	})
+
+	// A producer retries a batch we failed to write: the retry is not a
+	// duplicate. The partition was trimmed before the failure, and the
+	// batches that remain survive a restart.
+	cl := newPlainClient(t, c, kgo.DefaultProduceTopic("retry"), kgo.MetadataMinAge(10*time.Millisecond))
+	for range 3 {
+		produceSync(t, cl, &kgo.Record{})
+	}
+	c.admin(func() {
+		mfs.failPath = nil
+		pd, _ := c.data.tps.getp("retry", 0)
+		c.trimLeft(pd, 2)
+		mfs.failNextWrite = &testError{"injected write"}
+	})
+	produceSync(t, cl, &kgo.Record{})
+	produceSync(t, cl, &kgo.Record{})
+	for _, when := range []string{"before", "after"} {
+		c.admin(func() {
+			pd, _ := c.data.tps.getp("retry", 0)
+			if pd.highWatermark != 5 || pd.totalBatches() != 3 {
+				t.Errorf("%s a restart: got %d batches to high watermark %d, want 3 to 5", when, pd.totalBatches(), pd.highWatermark)
+			}
+		})
+		c.Close()
+		c = newCluster(t, tmfs.opt(), NumBrokers(1))
+	}
 }
 
 // persistEntry frames data the way the persist writer does: length, CRC
