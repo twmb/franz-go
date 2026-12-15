@@ -1829,7 +1829,7 @@ func (c *Cluster) compact(pd *partData, topic string) {
 
 			// Drop expired tombstones (nil value).
 			if rec.Value == nil {
-				recTs := batch.FirstTimestamp + int64(rec.TimestampDelta)
+				recTs := batch.FirstTimestamp + rec.TimestampDelta64
 				if now-recTs >= deleteRetentionMs {
 					return true
 				}
@@ -2001,7 +2001,7 @@ func rebuildBatch(orig *partBatch, kept []kmsg.Record) *partBatch {
 
 	// Recompute timestamps.
 	for _, rec := range kept {
-		ts := orig.FirstTimestamp + int64(rec.TimestampDelta)
+		ts := orig.FirstTimestamp + rec.TimestampDelta64
 		if ts > b.MaxTimestamp {
 			b.MaxTimestamp = ts
 		}

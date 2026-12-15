@@ -1803,9 +1803,16 @@ func TestProduceBatch(t *testing.T) {
 			if got := stored.Attributes&0x0008 != 0; got != tc.wantAppendTime {
 				t.Errorf("stored batch has the LogAppendTime bit %v, want %v", got, tc.wantAppendTime)
 			}
-			// Compaction keeps a LogAppendTime batch's max timestamp.
-			if got := rebuildBatch(stored, []kmsg.Record{{TimestampDelta: 5}}).MaxTimestamp; tc.wantAppendTime && got != stored.MaxTimestamp {
-				t.Errorf("compacted batch's max timestamp: got %d, want the append time %d", got, stored.MaxTimestamp)
+			// Compaction keeps a LogAppendTime batch's max timestamp,
+			// and recomputes another batch's from the records that
+			// remain.
+			const delta = 30 * 24 * 60 * 60 * 1000 // 30 days, past an int32
+			wantMax := stored.FirstTimestamp + delta
+			if tc.wantAppendTime {
+				wantMax = stored.MaxTimestamp
+			}
+			if got := rebuildBatch(stored, []kmsg.Record{{TimestampDelta64: delta}}).MaxTimestamp; got != wantMax {
+				t.Errorf("compacted batch's max timestamp: got %d, want %d", got, wantMax)
 			}
 			// Every record of a LogAppendTime batch lists at the
 			// batch's time.
@@ -5906,6 +5913,7 @@ func TestCompact(t *testing.T) {
 		txn       [][]compactRec // produced in a transaction open across Compact, which aborts after it
 		after     [][]compactRec // produced while txn is open
 		keyless   bool           // the topic turns compacted after batches, so a batch can lack a key
+		firstAge  time.Duration  // how old the first record of each batch is
 		at        kgo.Offset
 		want      map[string]string
 		wantFirst string // key=value of the first record read, for a case that pins the order
@@ -5947,6 +5955,15 @@ func TestCompact(t *testing.T) {
 			batches: [][]compactRec{{{"k", "v"}}, {{"k", tombstoneVal}}, {{"other", "x"}}},
 			at:      kgo.NewOffset().AtStart(),
 			want:    map[string]string{"k": tombstoneVal, "other": "x"},
+		},
+		{
+			// The tombstone is new, but its batch began 30 days ago, which
+			// is past an int32 of milliseconds.
+			name:     "tombstone-retained-long-batch",
+			firstAge: 30 * 24 * time.Hour,
+			batches:  [][]compactRec{{{"k", "v"}, {"k", tombstoneVal}}, {{"other", "x"}}},
+			at:       kgo.NewOffset().AtStart(),
+			want:     map[string]string{"k": tombstoneVal, "other": "x"},
 		},
 		{
 			// Compaction leaves a hole at offset 0. A fetch of offset 0 has
@@ -6010,6 +6027,9 @@ func TestCompact(t *testing.T) {
 						}
 						if cr.val == tombstoneVal {
 							r.Value = nil
+						}
+						if len(rs) == 0 {
+							r.Timestamp = time.Now().Add(-tc.firstAge)
 						}
 						rs = append(rs, r)
 					}
