@@ -244,23 +244,18 @@ type cursorOffset struct {
 
 	// If we receive OFFSET_OUT_OF_RANGE, and we previously *know* we
 	// consumed an offset, we reset to the nearest offset after our prior
-	// known valid consumed offset.
-	lastConsumedTime time.Time
+	// known valid consumed offset. This is the millisecond of the last
+	// record we consumed, at least 1, or zero if we have consumed nothing.
+	lastConsumedMilli int64
 
 	// The current high watermark of the partition. Uninitialized (0) means
 	// we do not know the HWM, or there is no lag.
 	hwm int64
 }
 
-// lastConsumedMilli returns the millisecond of the last record we consumed,
-// or zero if we have consumed nothing. Resetting after an out of range fetch
-// resumes by this millisecond.
-func (o *cursorOffset) lastConsumedMilli() int64 {
-	if o.lastConsumedTime.IsZero() {
-		return 0
-	}
-	return max(o.lastConsumedTime.UnixMilli(), 1) // ensure we lookup a time after 0, not a reserved offset below 0
-}
+// consumedMilli returns lastConsumedMilli for a consumed record: at least 1, so
+// that we look up a time after 0, not a reserved timestamp below 0.
+func consumedMilli(r *Record) int64 { return max(r.Timestamp.UnixMilli(), 1) }
 
 // use, for fetch requests, freezes a view of the cursorOffset.
 func (c *cursor) use() *cursorOffsetNext {
@@ -862,7 +857,7 @@ func (s *source) takeNBuffered(paused pausedTopics, n int, one *pollOne) (Fetch,
 			pCursor.from.setOffset(cursorOffset{
 				offset:            lastReturnedRecord.Offset + 1,
 				lastConsumedEpoch: lastReturnedRecord.LeaderEpoch,
-				lastConsumedTime:  lastReturnedRecord.Timestamp,
+				lastConsumedMilli: consumedMilli(lastReturnedRecord),
 				hwm:               p.HighWatermark,
 			})
 		}
@@ -1589,7 +1584,7 @@ func (s *source) handleReqResp(br *broker, req *fetchRequest, resp *kmsg.FetchRe
 				case s.cl.cfg.resetOffset.noReset:
 					keep = true
 
-				case c.lastConsumedTime.IsZero():
+				case c.lastConsumedMilli == 0:
 					// Nothing consumed: a rewind has nothing to rewind from and
 					// resumes at the log start.
 					reset := s.cl.cfg.resetOffset
@@ -1613,7 +1608,7 @@ func (s *source) handleReqResp(br *broker, req *fetchRequest, resp *kmsg.FetchRe
 					// epoch never reaches the wire on a list load; we carry the epoch we consumed at so
 					// the reset can report it in ErrDataLoss.
 					reloadOffsets.addLoad(topic, partition, loadTypeList, offsetLoad{
-						lastConsumedMilli: c.lastConsumedMilli(),
+						lastConsumedMilli: c.lastConsumedMilli,
 						Offset:            NewOffset().At(partOffset.offset).WithEpoch(c.lastConsumedEpoch),
 					})
 					s.cl.cfg.logger.Log(LogLevelWarn, "received OFFSET_OUT_OF_RANGE while consuming;"+
@@ -1641,7 +1636,7 @@ func (s *source) handleReqResp(br *broker, req *fetchRequest, resp *kmsg.FetchRe
 					reloadOffsets.addLoad(topic, partition, loadTypeEpoch, offsetLoad{
 						// If the validation answers UNDEFINED_EPOCH_OFFSET, the reset it issues follows
 						// ConsumeResetOffset; see loadEpochsForBrokerLoad.
-						lastConsumedMilli: c.lastConsumedMilli(),
+						lastConsumedMilli: c.lastConsumedMilli,
 						Offset: Offset{
 							at:    partOffset.offset,
 							epoch: partOffset.lastConsumedEpoch,
@@ -1690,7 +1685,7 @@ func (o *cursorOffsetNext) processRespPartition(br *broker, rp *kmsg.FetchRespon
 		})
 	})
 	if len(fp.Records) > 0 {
-		o.lastConsumedTime = fp.Records[len(fp.Records)-1].Timestamp
+		o.lastConsumedMilli = consumedMilli(fp.Records[len(fp.Records)-1])
 	}
 
 	return fp
@@ -2262,9 +2257,9 @@ func readRawRecordsDirect(ctx context.Context, rs []Record, in []byte, topic str
 			r.Offset = batch.FirstOffset + int64(offsetDelta)
 		}
 		if attrs.TimestampType() == 0 {
-			r.Timestamp = timeFromMillis(batch.FirstTimestamp + tsDelta)
+			r.Timestamp = time.UnixMilli(batch.FirstTimestamp + tsDelta)
 		} else {
-			r.Timestamp = timeFromMillis(batch.MaxTimestamp)
+			r.Timestamp = time.UnixMilli(batch.MaxTimestamp)
 		}
 		r.Context = ctx //nolint:fatcontext // not a nested context
 		in = in[total:]
@@ -2556,10 +2551,6 @@ func (o *ProcessFetchPartitionOpts) maybeKeepRecord(fp *FetchPartition, record *
 // kmsg.Record to kgo.Record //
 ///////////////////////////////
 
-func timeFromMillis(millis int64) time.Time {
-	return time.Unix(0, millis*1e6)
-}
-
 func messageAttrsToRecordAttrs(attrs int8, v0 bool) RecordAttrs {
 	uattrs := uint8(attrs)
 	if v0 {
@@ -2594,7 +2585,7 @@ func v1MessageToRecord(
 	return &Record{
 		Key:           message.Key,
 		Value:         message.Value,
-		Timestamp:     timeFromMillis(message.Timestamp),
+		Timestamp:     time.UnixMilli(message.Timestamp),
 		Topic:         topic,
 		Partition:     partition,
 		Attrs:         messageAttrsToRecordAttrs(message.Attributes, false),

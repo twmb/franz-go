@@ -2148,7 +2148,7 @@ func (b *recBatch) appendRecord(pr promisedRec, nums recordNumbers) {
 	b.wireLength += nums.wireLength()
 	b.v1wireLength += messageSet1Length(pr.Record)
 	if len(b.records) == 0 {
-		b.firstTimestamp = pr.Timestamp.UnixNano() / 1e6
+		b.firstTimestamp = pr.Timestamp.UnixMilli()
 	} else if nums.tsDelta > b.maxTimestampDelta {
 		b.maxTimestampDelta = nums.tsDelta
 	}
@@ -2571,7 +2571,7 @@ func (b *recBatch) calculateRecordNumbers(r *Record) recordNumbers {
 // recordNumbersAt calculates the numbers for r at position offsetDelta in
 // the batch.
 func (b *recBatch) recordNumbersAt(r *Record, offsetDelta int32) recordNumbers {
-	tsMillis := r.Timestamp.UnixNano() / 1e6
+	tsMillis := r.Timestamp.UnixMilli()
 	tsDelta := tsMillis - b.firstTimestamp
 
 	// If this is to be the first record in the batch, then our timestamp
@@ -2943,7 +2943,7 @@ func (recBuf *recBuf) mergeSpan(span []*recBatch, total int, size int64, cc *com
 // own stamps back.
 func (b *recBatch) renumber(pr promisedRec, oldOff int32) recordNumbers {
 	length, oldTs := pr.lengthAndTimestampDelta()
-	nums := recordNumbers{tsDelta: pr.Timestamp.UnixNano()/1e6 - b.firstTimestamp}
+	nums := recordNumbers{tsDelta: pr.Timestamp.UnixMilli() - b.firstTimestamp}
 	if len(b.records) == 0 {
 		nums.tsDelta = 0
 	}
