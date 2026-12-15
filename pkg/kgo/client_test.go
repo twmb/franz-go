@@ -119,23 +119,25 @@ func TestParseBrokerAddrErrors(t *testing.T) {
 	}
 }
 
-// Two failed FindCoordinator dials both return a nil broker. Comparing
-// the broker pointers must not end the commit while it still has retries.
+// Ensure commit requests use their retries if brokers are down.
 func TestCoordinatorLoadDialRetry(t *testing.T) {
 	t.Parallel()
 	seeds := []string{"a:9092", "b:9092", "c:9092"}
 	for _, tt := range []struct {
-		name      string
-		seeds     []string
-		cause     error
-		retries   int
-		wantDials int32
+		name       string
+		seeds      []string
+		discovered int
+		cause      error
+		retries    int
+		wantDials  int32
 	}{
-		{"refused", seeds, syscall.ECONNREFUSED, 2, 3},
-		{"no retries", seeds, syscall.ECONNREFUSED, 0, 1},
-		// Leave the existing shouldRetryNext probe alone in these cases.
-		{"permanent", seeds, syscall.EACCES, 2, 2},
-		{"lone seed", seeds[:1], syscall.ECONNREFUSED, 2, 2},
+		{"refused", seeds, 0, syscall.ECONNREFUSED, 2, 3},
+		{"refused, one seed and discovered brokers", seeds[:1], 3, syscall.ECONNREFUSED, 2, 3},
+		{"no retries", seeds, 0, syscall.ECONNREFUSED, 0, 1},
+		// For a permanent error or a lone seed, we load the coordinator
+		// once more and do not use the remaining retries.
+		{"permanent", seeds, 0, syscall.EACCES, 2, 2},
+		{"lone seed", seeds[:1], 0, syscall.ECONNREFUSED, 2, 2},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			var dials atomic.Int32
@@ -152,6 +154,12 @@ func TestCoordinatorLoadDialRetry(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer cl.Close()
+
+			var discovered []kmsg.MetadataResponseBroker
+			for i := range tt.discovered {
+				discovered = append(discovered, kmsg.MetadataResponseBroker{NodeID: int32(i), Host: "d", Port: int32(9092 + i)})
+			}
+			cl.updateBrokers(discovered)
 
 			req := kmsg.NewPtrOffsetCommitRequest()
 			req.Group = "g"
