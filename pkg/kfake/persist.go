@@ -1576,8 +1576,8 @@ func (c *Cluster) loadPartitionFullReplay(pd *partData, segFiles []int64, fsys f
 	}
 
 	// Rebuild abortedTxns from control batches. On disk, data batches
-	// are written with inTx=true at produce time; endTx clears it in
-	// memory but not on disk. During full replay we identify completed
+	// are written with inTx=true at produce time, and stay so after the
+	// transaction ends. During full replay we identify completed
 	// transactions by their control batches.
 	activeTxns := make(map[int64]int64) // producerID -> firstOffset
 	r := replay{pd: pd, windows: make(map[int64]*pidwindow)}

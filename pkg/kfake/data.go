@@ -102,7 +102,7 @@ type (
 		nbytes              int32 // serialized batch size (RecordBatch wire bytes)
 		epoch               int32
 		numRecords          int32
-		inTx                bool // in an uncommitted transaction
+		inTx                bool // was produced in a transaction, which may have ended
 		control             bool // a transaction marker
 	}
 

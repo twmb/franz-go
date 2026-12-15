@@ -5560,11 +5560,9 @@ func TestUnreleasedInstanceIDRaceResolves(t *testing.T) {
 	t.Logf("consumed %d records after %d initialJoin attempts", len(records), initialJoinAttempts.Hits())
 }
 
-// TestConsumeRecordHeaders is a regression test for the per-batch
-// RecordHeader slab in processRecordBatch: records with differing header
-// counts in the same batch must each round-trip with their own headers.
-// A bug in the slab sub-slice cursor would cross-contaminate headers
-// between neighboring records.
+// TestConsumeRecordHeaders ensures that records with differing header counts
+// in the same batch each round-trip with their own headers, and never with a
+// neighboring record's.
 func TestConsumeRecordHeaders(t *testing.T) {
 	t.Parallel()
 	topic := "t-record-headers"
@@ -5577,10 +5575,9 @@ func TestConsumeRecordHeaders(t *testing.T) {
 		}),
 	)
 
-	// Mix 0-header and multi-header records so the hot path exercises
-	// both the h==nil branch and the sub-slice branch. Tag each header
-	// with its record index so cross-record aliasing surfaces as a
-	// content mismatch, not a silent pass.
+	// Mix 0-header and multi-header records. Tag each header with its
+	// record index so cross-record aliasing surfaces as a content
+	// mismatch, not a silent pass.
 	const nRecords = 5
 	recs := make([]*kgo.Record, nRecords)
 	for i := range recs {
