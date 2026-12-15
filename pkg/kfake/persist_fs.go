@@ -101,7 +101,7 @@ type memFS struct {
 	failNextSync  error
 	failNextWrite error
 	failRename    func(oldpath, newpath string) error
-	failPath      func(op, path string) error // op is "sync", "syncdir", or "removeall"
+	failPath      func(op, path string) error // op is "sync", "syncdir", "remove", or "removeall"
 
 	syncs int // Sync and SyncDir calls
 }
@@ -188,6 +188,11 @@ func (m *memFS) Rename(oldpath, newpath string) error {
 }
 
 func (m *memFS) Remove(name string) error {
+	if m.failPath != nil {
+		if err := m.failPath("remove", name); err != nil {
+			return err
+		}
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if _, ok := m.files[name]; ok {

@@ -79,7 +79,7 @@ type (
 		compactInterval    time.Duration // compactTicker's period, 0 when it is stopped
 		offsetExpireTicker *time.Ticker
 
-		// storageDir is the root directory for segment and index files.
+		// storageDir is the root directory for segment files.
 		// Always set: "/kfake" for in-memory (memFS) or the user's
 		// DataDir path for on-disk persistence. State files (topics.json,
 		// groups.log, pids.log, etc.) only write when persist().

@@ -93,7 +93,7 @@ type (
 	// batchMeta is the in-memory index entry for a batch stored in a segment file.
 	batchMeta struct {
 		firstOffset         int64 // first record offset
-		segPos              int64 // byte position within segment file
+		segPos              int64 // byte position of the entry within segment file
 		maxEarlierTimestamp int64 // max timestamp of this and all earlier batches, for ListOffsets binary search
 		firstTimestamp      int64
 		maxTimestamp        int64
@@ -156,10 +156,7 @@ type (
 		rolledAt time.Time
 
 		// Segment state - used in all modes (memFS for in-memory, osFS for disk).
-		// Segment files (.dat) contain pure RecordBatch wire bytes.
-		// Index files (.idx) contain per-batch metadata (epoch, timestamp, flags).
 		activeSegFile file          // open handle for active segment
-		activeIdxFile file          // open handle for active index
 		segments      []segmentInfo // all segments, sorted by base offset
 	}
 
@@ -600,7 +597,7 @@ func (c *Cluster) trimLeft(pd *partData, start int64) bool {
 }
 
 // dropBelowLogStart drops the batches below the log start offset from the
-// index, and deletes the segment and index files left with none.
+// index, and deletes the segment files left with none.
 func (c *Cluster) dropBelowLogStart(pd *partData) {
 	pdir := c.partDir(pd)
 outer:
@@ -619,7 +616,6 @@ outer:
 			seg.readFile.Close()
 		}
 		c.fs.Remove(filepath.Join(pdir, segmentFileName(seg.base)))
-		c.fs.Remove(filepath.Join(pdir, indexFileName(seg.base)))
 		pd.segments = pd.segments[1:]
 	}
 	// If all segments were trimmed, close active handles
@@ -673,13 +669,6 @@ func (pd *partData) closeActiveFiles(doSync bool) {
 		}
 		pd.activeSegFile.Close()
 		pd.activeSegFile = nil
-	}
-	if pd.activeIdxFile != nil {
-		if doSync {
-			pd.activeIdxFile.Sync()
-		}
-		pd.activeIdxFile.Close()
-		pd.activeIdxFile = nil
 	}
 }
 

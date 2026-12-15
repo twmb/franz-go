@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"hash/crc32"
 	"math/rand"
 	"os"
@@ -170,7 +171,7 @@ func TestEncodeBatchRoundTrip(t *testing.T) {
 
 	// Test batch encoding round-trip.
 	bp := encodeBatch(batch)
-	decoded, err := decodeBatchRaw(*bp)
+	decoded, err := decodeBatchRaw((*bp)[batchPrefixSize:])
 	*bp = (*bp)[:0]
 	batchPool.Put(bp)
 	if err != nil {
@@ -184,33 +185,6 @@ func TestEncodeBatchRoundTrip(t *testing.T) {
 	}
 	if decoded.ProducerEpoch != batch.ProducerEpoch {
 		t.Fatalf("ProducerEpoch: expected %d, got %d", decoded.ProducerEpoch, batch.ProducerEpoch)
-	}
-
-	// Test index entry round-trip.
-	idx := encodeIndexEntry(batch.epoch, batch.maxEarlierTimestamp, batch.inTx)
-	epoch, maxTS, inTx, ok := decodeIndexEntry(idx[:])
-	if !ok {
-		t.Fatal("decodeIndexEntry failed")
-	}
-	if epoch != batch.epoch {
-		t.Fatalf("epoch: expected %d, got %d", batch.epoch, epoch)
-	}
-	if maxTS != batch.maxEarlierTimestamp {
-		t.Fatalf("maxEarlierTimestamp: expected %d, got %d", batch.maxEarlierTimestamp, maxTS)
-	}
-	if inTx != batch.inTx {
-		t.Fatalf("inTx: expected %v, got %v", batch.inTx, inTx)
-	}
-}
-
-// TestDecodeIndexEntryTooShort verifies short index input returns !ok.
-func TestDecodeIndexEntryTooShort(t *testing.T) {
-	t.Parallel()
-	for size := range indexEntrySize {
-		_, _, _, ok := decodeIndexEntry(make([]byte, size))
-		if ok {
-			t.Fatalf("size %d: expected !ok", size)
-		}
 	}
 }
 
@@ -1142,21 +1116,28 @@ func TestPersistSnapshotLogStartOffsetClamp(t *testing.T) {
 
 // TestPersistCorruptBatch verifies a restart through a segment with a
 // corrupt batch: as Kafka's log recovery does, we truncate the log there,
-// dropping every later segment, and later appends land where the index
-// says. A copy of a segment under another name for its base offset is not
-// loaded.
+// dropping every later segment, and later appends continue from there. A
+// crash while truncating leaves no hole. A copy of a segment under another
+// name for its base offset is not loaded.
 func TestPersistCorruptBatch(t *testing.T) {
 	t.Parallel()
-	for _, tc := range []struct {
+	type test struct {
 		name    string
-		corrupt int    // which of the 5 batches; 3 fit in a segment
+		corrupt int    // which of the 8 batches; 3 fit in a segment
+		flip    int64  // which byte of the batch's segment entry
 		alias   string // instead, copy batch 0's segment to this name
 		want    int    // batches after the restart and one append
-	}{
-		{"sealed", 1, "", 2},
-		{"last", 4, "", 5},
-		{"alias", 0, "00.dat", 6},
-	} {
+	}
+	tests := []test{
+		{"sealed", 1, 45, "", 2},
+		{"last", 7, 45, "", 8},
+		{"alias", 0, 0, "00.dat", 9},
+	}
+	// The prefix, and the bytes of a batch that its CRC does not cover.
+	for flip := range int64(batchPrefixSize + 17) {
+		tests = append(tests, test{fmt.Sprintf("byte-%d", flip), 1, flip, "", 2})
+	}
+	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			mfs := newTestMemFS()
@@ -1164,7 +1145,8 @@ func TestPersistCorruptBatch(t *testing.T) {
 			pd, _ := c.data.tps.getp("c", 0)
 			var path string
 			var at int64
-			for i := range 5 {
+			for i := range 8 {
+				pd.epoch = int32(i)
 				b := makeTestBatch(pd.highWatermark, 1)
 				c.pushBatch(pd, b.nbytes, b.RecordBatch, false)
 				if seg := &pd.segments[len(pd.segments)-1]; i == tc.corrupt {
@@ -1176,24 +1158,46 @@ func TestPersistCorruptBatch(t *testing.T) {
 			if tc.alias != "" {
 				mem.files[filepath.Join(filepath.Dir(path), tc.alias)] = &memFileData{data: slices.Clone(mem.files[path].data)}
 			} else {
-				mem.files[path].data[at+40] ^= 0xff // in the CRC'd bytes, same size
+				mem.files[path].data[at+tc.flip] ^= 0xff
 			}
 
-			c = newCluster(t, mfs.opt(), NumBrokers(1))
-			pd, _ = c.data.tps.getp("c", 0)
-			c.admin(func() {
-				b := makeTestBatch(pd.highWatermark, 1)
-				c.pushBatch(pd, b.nbytes, b.RecordBatch, false)
-				if n := pd.totalBatches(); n != tc.want {
-					t.Errorf("got %d batches, want %d", n, tc.want)
+			// The first restart truncates. We then restart from where each
+			// of its removals could have crashed, and last from where it
+			// closed, which has one more batch.
+			var crashes []*testMemFS
+			mem.failPath = func(op, path string) error {
+				if op == "remove" && filepath.Ext(path) == ".dat" {
+					crashes = append(crashes, mfs.clone())
 				}
-				pd.eachBatchMeta(func(si, _ int, m *batchMeta) bool {
-					if _, err := c.readBatchFull(pd, si, m); err != nil {
-						t.Errorf("batch at offset %d: %v", m.firstOffset, err)
+				return nil
+			}
+			restart := func(mfs *testMemFS, want int) {
+				c := newCluster(t, mfs.opt(), NumBrokers(1))
+				pd, _ := c.data.tps.getp("c", 0)
+				c.admin(func() {
+					b := makeTestBatch(pd.highWatermark, 1)
+					c.pushBatch(pd, b.nbytes, b.RecordBatch, false)
+					if n := pd.totalBatches(); n != want || pd.highWatermark != int64(want) {
+						t.Errorf("got %d batches and high watermark %d, want %d", n, pd.highWatermark, want)
 					}
-					return true
+					pd.eachBatchMeta(func(si, _ int, m *batchMeta) bool {
+						if _, err := c.readBatchFull(pd, si, m); err != nil {
+							t.Errorf("batch at offset %d: %v", m.firstOffset, err)
+						}
+						if m.firstOffset < int64(tc.want-1) && int64(m.epoch) != m.firstOffset {
+							t.Errorf("batch at offset %d: got leader epoch %d", m.firstOffset, m.epoch)
+						}
+						return true
+					})
 				})
-			})
+				c.Close()
+			}
+			restart(mfs, tc.want)
+			mem.failPath = nil
+			for _, crash := range crashes {
+				restart(crash, tc.want)
+			}
+			restart(mfs, tc.want+1)
 		})
 	}
 }
@@ -1265,9 +1269,6 @@ func TestTrimLeftAllThenProduce(t *testing.T) {
 	}
 	if pd.activeSegFile != nil {
 		t.Fatal("activeSegFile should be nil after full trim")
-	}
-	if pd.activeIdxFile != nil {
-		t.Fatal("activeIdxFile should be nil after full trim")
 	}
 	if si := pd.maxTimestampSegment(); si != -1 {
 		t.Fatalf("maxTimestampSegment returned %d after full trim, want -1", si)
@@ -1657,9 +1658,8 @@ func TestPersistLoadSweep(t *testing.T) {
 
 // TestPersistFsyncs verifies the fsyncs we make without SyncWrites, so that
 // a power loss leaves whole files: a replaced file and its directory, a
-// rolled segment and its index, a new segment's directory, a new
-// partition's directory, the open segment at shutdown, and a compaction's
-// files and directories.
+// rolled segment, a new segment's directory, a new partition's directory, the
+// open segment at shutdown, and a compaction's files and directories.
 func TestPersistFsyncs(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -1673,8 +1673,8 @@ func TestPersistFsyncs(t *testing.T) {
 		{"roll", func(c *Cluster, pd *partData) {
 			b := makeTestBatch(pd.highWatermark, 1)
 			c.pushBatch(pd, b.nbytes, b.RecordBatch, false)
-		}, 3},
-		{"shutdown", func(c *Cluster, pd *partData) { c.savePartition(c.fs, pd) }, 4},
+		}, 2},
+		{"shutdown", func(c *Cluster, pd *partData) { c.savePartition(c.fs, pd) }, 3},
 		{"new-partition", func(c *Cluster, _ *partData) {
 			pd := c.data.tps["f"][1]
 			b := makeTestBatch(pd.highWatermark, 1)
@@ -1683,7 +1683,7 @@ func TestPersistFsyncs(t *testing.T) {
 		{"rebuild", func(c *Cluster, pd *partData) {
 			b, _ := c.readBatchFull(pd, 0, &pd.segments[0].index[0])
 			c.rebuildSegments(pd, []*partBatch{b})
-		}, 6},
+		}, 5},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -1855,7 +1855,8 @@ func TestWriteFailureTruncatesPartialEntry(t *testing.T) {
 	t.Parallel()
 
 	// Use memFS (no DataDir) so we can inject faults.
-	c := newCluster(t, NumBrokers(1), SeedTopics(1, "fail-trunc"), SyncWrites())
+	tmfs := newTestMemFS()
+	c := newCluster(t, tmfs.opt(), NumBrokers(1), SeedTopics(1, "fail-trunc"), SyncWrites())
 
 	mfs := c.fs.(*memFS)
 	pd, _ := c.data.tps.getp("fail-trunc", 0)
