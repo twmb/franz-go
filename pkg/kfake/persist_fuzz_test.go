@@ -1165,6 +1165,12 @@ func TestPersistCorruptBatch(t *testing.T) {
 					path, at = filepath.Join(c.partDir(pd), segmentFileName(seg.base)), seg.index[len(seg.index)-1].segPos
 				}
 			}
+			// A truncation drops a transaction that was aborted past it.
+			pd.abortedTxns = []abortedTxnEntry{{producerID: 1, firstOffset: 6, lastOffset: 7}}
+			wantAborted := 0
+			if tc.alias != "" {
+				wantAborted = 1
+			}
 			c.Close()
 			mem := mfs.fs.(*memFS)
 			if tc.alias != "" {
@@ -1174,8 +1180,9 @@ func TestPersistCorruptBatch(t *testing.T) {
 			}
 
 			// The first restart truncates. We then restart from where each
-			// of its removals could have crashed, and last from where it
-			// closed, which has one more batch.
+			// of its removals could have crashed, and last from a crash
+			// after its append and from where it closed, which both have
+			// one more batch.
 			var crashes []*testMemFS
 			mem.failPath = func(op, path string) error {
 				if op == "remove" && filepath.Ext(path) == ".dat" {
@@ -1183,12 +1190,17 @@ func TestPersistCorruptBatch(t *testing.T) {
 				}
 				return nil
 			}
+			var appended *testMemFS
 			restart := func(mfs *testMemFS, want int) {
 				c := newCluster(t, mfs.opt(), NumBrokers(1))
 				pd, _ := c.data.tps.getp("c", 0)
 				c.admin(func() {
 					b := makeTestBatch(pd.highWatermark, 1)
 					c.pushBatch(pd, b.nbytes, b.RecordBatch, false)
+					appended = mfs.clone()
+					if n := len(pd.abortedTxns); n != wantAborted {
+						t.Errorf("got %d aborted transactions, want %d", n, wantAborted)
+					}
 					if n := pd.totalBatches(); n != want || pd.highWatermark != int64(want) {
 						t.Errorf("got %d batches and high watermark %d, want %d", n, pd.highWatermark, want)
 					}
@@ -1206,8 +1218,12 @@ func TestPersistCorruptBatch(t *testing.T) {
 			}
 			restart(mfs, tc.want)
 			mem.failPath = nil
+			crashed := appended
 			for _, crash := range crashes {
 				restart(crash, tc.want)
+			}
+			if tc.alias == "" { // a crash replays the log, which has no abort marker
+				restart(crashed, tc.want+1)
 			}
 			restart(mfs, tc.want+1)
 		})

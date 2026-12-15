@@ -1405,11 +1405,19 @@ func (c *Cluster) loadPartition(fsys fs, topic string, part int32, pd *partData,
 	var snap persistPartSnapshot
 	snapOK := snapData != nil && json.Unmarshal(snapData, &snap) == nil &&
 		snap.Version <= currentPersistVersion && snapshotMatchesSegments(snap, segFiles, fsys, pdir)
-	if snapOK && snap.LastStableOffset == snap.HighWatermark {
-		if err := c.loadPartitionFromSnapshot(pd, snap, segFiles, fsys, pdir); err != nil {
+	fullReplay := !snapOK || snap.LastStableOffset != snap.HighWatermark
+	if !fullReplay {
+		truncated, err := c.loadPartitionFromSnapshot(pd, snap, segFiles, fsys, pdir)
+		if err != nil {
 			return err
 		}
-	} else {
+		if truncated { // the snapshot describes the log before the truncation
+			segFiles = segFiles[:len(pd.segments)]
+			pd.segments, pd.highWatermark, pd.lastStableOffset, pd.logStartOffset = nil, 0, 0, 0
+			fullReplay = true
+		}
+	}
+	if fullReplay {
 		if err := c.loadPartitionFullReplay(pd, segFiles, fsys, pdir, addReplay); err != nil {
 			return err
 		}
@@ -1474,7 +1482,10 @@ func snapshotMatchesSegments(snap persistPartSnapshot, segFiles []int64, fsys fs
 	return true
 }
 
-func (c *Cluster) loadPartitionFromSnapshot(pd *partData, snap persistPartSnapshot, segFiles []int64, fsys fs, pdir string) error {
+// loadPartitionFromSnapshot loads a partition's segments and takes the rest of
+// its state from snap. If a segment had to be truncated, this returns true
+// right after, with the partition partly loaded.
+func (c *Cluster) loadPartitionFromSnapshot(pd *partData, snap persistPartSnapshot, segFiles []int64, fsys fs, pdir string) (truncated bool, err error) {
 	pd.highWatermark = snap.HighWatermark
 	pd.lastStableOffset = snap.LastStableOffset
 	pd.logStartOffset = snap.LogStartOffset
@@ -1487,11 +1498,8 @@ func (c *Cluster) loadPartitionFromSnapshot(pd *partData, snap persistPartSnapsh
 			maxEpoch: ss.MaxEpoch,
 		})
 		_, truncated, err := c.loadSegmentBatches(pd, fsys, pdir, base, segFiles[i+1:])
-		if err != nil {
-			return err
-		}
-		if truncated {
-			break
+		if err != nil || truncated {
+			return truncated, err
 		}
 	}
 
@@ -1514,32 +1522,11 @@ func (c *Cluster) loadPartitionFromSnapshot(pd *partData, snap persistPartSnapsh
 
 	pd.rebuildMaxTimestampMeta()
 
-	// Validate HWM, LSO, and logStartOffset against actual loaded
-	// batches. A truncated segment could leave fewer batches than the
-	// snapshot expected.
-	if pd.hasBatches() {
-		lastSeg := &pd.segments[len(pd.segments)-1]
-		last := &lastSeg.index[len(lastSeg.index)-1]
-		maxHWM := last.firstOffset + int64(last.lastOffsetDelta) + 1
-		if pd.highWatermark > maxHWM {
-			pd.highWatermark = maxHWM
-		}
-		if pd.lastStableOffset > maxHWM {
-			pd.lastStableOffset = maxHWM
-		}
-	} else {
-		pd.highWatermark = pd.logStartOffset
-		pd.lastStableOffset = pd.logStartOffset
-	}
-	if pd.logStartOffset > pd.highWatermark {
-		pd.logStartOffset = pd.highWatermark
-	}
-
 	// Initialize active segment state so persistBatchToSegment
 	// appends to the last segment instead of segment 0.
 	c.initActiveSegment(pd, fsys, pdir)
 
-	return nil
+	return false, nil
 }
 
 func (c *Cluster) loadPartitionFullReplay(pd *partData, segFiles []int64, fsys fs, pdir string, addReplay func(replay)) error {
@@ -1751,6 +1738,7 @@ func (c *Cluster) loadSegmentBatches(pd *partData, fsys fs, pdir string, base in
 		for _, base := range later {
 			fsys.Remove(filepath.Join(pdir, segmentFileName(base)))
 		}
+		fsys.Remove(filepath.Join(pdir, snapshotFile))
 		path := filepath.Join(pdir, segmentFileName(base))
 		if f, err := fsys.OpenFile(path, os.O_WRONLY, fileMode); err != nil {
 			c.cfg.logger.Logf(LogLevelWarn, "partition %s-%d segment %d: open for truncate: %v", pd.t, pd.p, base, err)
