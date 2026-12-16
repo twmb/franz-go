@@ -3,13 +3,18 @@ package kgo
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"encoding/binary"
 	"errors"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/twmb/franz-go/pkg/kmsg"
@@ -400,9 +405,15 @@ func (h discardExitHook) OnBrokerRead(_ BrokerMetadata, key int16, _ int, _, _ t
 // setup.
 func serveApiVersions(conn net.Conn, retire func()) {
 	defer conn.Close()
+	if answerApiVersions(conn, retire) == nil {
+		io.Copy(io.Discard, conn)
+	}
+}
+
+func answerApiVersions(conn net.Conn, retire func()) error {
 	version, corr, err := readReq(conn)
 	if err != nil {
-		return
+		return err
 	}
 	retire()
 
@@ -414,10 +425,7 @@ func serveApiVersions(conn net.Conn, retire func()) {
 		k.MaxVersion = keyMax[1]
 		resp.ApiKeys = append(resp.ApiKeys, k)
 	}
-	if err := writeResp(conn, corr, resp); err != nil {
-		return
-	}
-	io.Copy(io.Discard, conn)
+	return writeResp(conn, corr, resp)
 }
 
 // An acks=0 produce connection has a discard goroutine, spawned by init before
@@ -701,4 +709,47 @@ func TestIssue1505(t *testing.T) {
 			t.Fatalf("%s retrying on a retired broker: error = %v, want %v", kmsg.NameForKey(req.Key()), err, context.DeadlineExceeded)
 		}
 	}
+}
+
+// Ensure that a timed out write on a TLS connection does not also wait 5s for
+// tls.Conn.Close to write an alert. The broker answers ApiVersions and then
+// stops reading.
+func TestTLSWriteTimeout(t *testing.T) {
+	t.Parallel()
+
+	srv := httptest.NewTLSServer(nil) // for its certificate
+	defer srv.Close()
+	clientTLS := srv.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+	clientTLS.ServerName = "example.com"
+	srv.TLS.SessionTicketsDisabled = true // nothing reads the tickets, so writing them would block the server
+
+	synctest.Test(t, func(t *testing.T) {
+		stop := make(chan struct{})
+		cl, err := NewClient(
+			SeedBrokers("127.0.0.1:9092"),
+			DisableClientMetrics(),
+			RequestTimeoutOverhead(10*time.Second),
+			Dialer(func(context.Context, string, string) (net.Conn, error) {
+				client, server := net.Pipe()
+				go func() {
+					defer server.Close()
+					answerApiVersions(tls.Server(server, srv.TLS), func() {})
+					<-stop
+				}()
+				return tls.Client(client, clientTLS), nil
+			}),
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cl.Close()
+		defer close(stop)
+
+		start := time.Now()
+		_, err = cl.loadSeeds()[0].waitResp(context.Background(), kmsg.NewPtrProduceRequest())
+		// No bytes are written, so handleReq retries once on a new connection.
+		if took := time.Since(start); !errors.Is(err, os.ErrDeadlineExceeded) || took != 20*time.Second {
+			t.Errorf("produce failed after %v with %v, want two 10s write timeouts", took, err)
+		}
+	})
 }
