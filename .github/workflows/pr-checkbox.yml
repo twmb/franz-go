@@ -2,7 +2,9 @@ name: pr-checkbox
 
 # Closes a pull request from an outside contributor whose description lacks
 # the checked evaluation box from the pull request template, and reopens it
-# once the box is checked.
+# once the box is checked. A pull request stays open without the box when the
+# repository's owner reopens or edits it, and once a maintainer has commented
+# on it or reviewed it.
 #
 # This runs on pull_request_target with a token that can write to pull
 # requests, which a repository Actions policy allows for this file only. Never
@@ -29,6 +31,8 @@ jobs:
           STATE: ${{ github.event.pull_request.state }}
           ACTION: ${{ github.event.action }}
           BODY: ${{ github.event.pull_request.body }}
+          SENDER: ${{ github.event.sender.login }}
+          OWNER: ${{ github.repository_owner }}
         run: |
           if printf '%s\n' "$BODY" | grep -qiE '^[[:space:]]*-[[:space:]]*\[x\][[:space:]]*I evaluated this change myself'; then
             closer=$(gh api "repos/$REPO/issues/$NUMBER" --jq '.closed_by.login // ""')
@@ -40,6 +44,16 @@ jobs:
           if [ "$STATE" != open ]; then
             exit 0
           fi
+          if [ "$SENDER" = "$OWNER" ]; then
+            exit 0
+          fi
+          maintainer='.[] | select(.author_association == "OWNER" or .author_association == "MEMBER" or .author_association == "COLLABORATOR") | .id'
+          for path in "issues/$NUMBER/comments" "pulls/$NUMBER/reviews"; do
+            ids=$(gh api --paginate "repos/$REPO/$path" --jq "$maintainer")
+            if [ -n "$ids" ]; then
+              exit 0
+            fi
+          done
           if [ "$ACTION" = opened ]; then
             gh pr close "$NUMBER" --repo "$REPO" --comment "Pull requests from outside contributors need the checked box from the pull request template: \"- [x] I evaluated this change myself.\" Please read the template in .github/pull_request_template.md, then edit this description to include the checked box, and this pull request reopens."
           else
