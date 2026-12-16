@@ -643,3 +643,62 @@ func TestLeaderHintMovesWithoutBackoff(t *testing.T) {
 		t.Errorf("got %d backoffs, want 0", got)
 	}
 }
+
+// Ensure that when a canceled first record stops the producer ID load, the
+// records of another partition whose first record's context hit its deadline
+// fail with context.DeadlineExceeded, not with the other partition's
+// context.Canceled, and that a partition whose context did not end succeeds.
+func TestProduceProducerIDCancelKeepsEachContextsError(t *testing.T) {
+	t.Parallel()
+	const topic = "foo"
+	c := newCluster(t, NumBrokers(1), SeedTopics(3, topic))
+	cl := newPlainClient(t, c, kgo.DefaultProduceTopic(topic), kgo.ManualFlushing(), kgo.RecordPartitioner(kgo.ManualPartitioner()))
+
+	canceled, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	errs := make([]error, 3)
+	failed := make(chan struct{})
+	produce := func(ctx context.Context, p int32) {
+		r := kgo.StringRecord("v")
+		r.Partition = p
+		cl.Produce(ctx, r, func(_ *kgo.Record, err error) {
+			errs[p] = err
+			if p == 0 {
+				close(failed)
+			}
+		})
+	}
+
+	// The producer ID request uses the context of partition 0's record, the
+	// only record buffered when the request is sent. While the request
+	// waits, we buffer a record for partition 1 with a context past its
+	// deadline and one for partition 2 with a live context, then cancel
+	// partition 0's context.
+	c.ControlKey(int16(kmsg.InitProducerID), func(kmsg.Request) (kmsg.Response, error, bool) {
+		c.SleepControl(func() {
+			expired, expire := context.WithDeadline(context.Background(), time.Now())
+			defer expire()
+			produce(expired, 1)
+			produce(context.Background(), 2)
+			cancel()
+			select {
+			case <-failed:
+			case <-time.After(10 * time.Second):
+				t.Error("partition 0's record did not fail")
+			}
+		})
+		return nil, nil, false
+	})
+	produce(canceled, 0)
+
+	ctx, fcancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer fcancel()
+	if err := cl.Flush(ctx); err != nil {
+		t.Fatalf("flush: %v", err)
+	}
+	for p, want := range []error{context.Canceled, context.DeadlineExceeded, nil} {
+		if !errors.Is(errs[p], want) {
+			t.Errorf("partition %d: got %v, want %v", p, errs[p], want)
+		}
+	}
+}

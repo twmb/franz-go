@@ -438,24 +438,20 @@ func (s *sink) produce(sem <-chan struct{}) bool {
 				defer s.recBufsMu.Unlock()
 				for _, recBuf := range s.recBufs {
 					recBuf.mu.Lock()
-					var failAll bool
+					var ctxErr error // this partition's first record's context error, which can differ by partition
 					if len(recBuf.batches) > 0 {
 						batch0 := recBuf.batches[0]
 						batch0.mu.Lock()
 						if batch0.canFailFromLoadErrs && (!batch0.unsureIfProduced || s.cl.cfg.allowIdempotentProduceCancellation) && len(batch0.records) > 0 {
 							r0 := batch0.records[0]
 							if rctx := r0.cancelingCtx(); rctx != nil {
-								select {
-								case <-rctx.Done():
-									failAll = true // we must not call failAllRecords here, because failAllRecords locks batches!
-								default:
-								}
+								ctxErr = rctx.Err()
 							}
 						}
 						batch0.mu.Unlock()
 					}
-					if failAll {
-						recBuf.failAllRecords(err)
+					if ctxErr != nil { // after unlocking batch0, because failAllRecords locks batches
+						recBuf.failAllRecords(&errProducerIDLoadFail{ctxErr})
 					}
 					recBuf.mu.Unlock()
 				}
