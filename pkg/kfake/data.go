@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/crc32"
+	"math"
 	"math/rand"
 	"path/filepath"
 	"regexp"
@@ -93,7 +94,7 @@ type (
 	// batchMeta is the in-memory index entry for a batch stored in a segment file.
 	batchMeta struct {
 		firstOffset         int64 // first record offset
-		segPos              int64 // byte position within segment file
+		segPos              int64 // byte position of the entry within segment file
 		maxEarlierTimestamp int64 // max timestamp of this and all earlier batches, for ListOffsets binary search
 		firstTimestamp      int64
 		maxTimestamp        int64
@@ -102,7 +103,7 @@ type (
 		nbytes              int32 // serialized batch size (RecordBatch wire bytes)
 		epoch               int32
 		numRecords          int32
-		inTx                bool // in an uncommitted transaction
+		inTx                bool // was produced in a transaction, which may have ended
 		control             bool // a transaction marker
 	}
 
@@ -156,10 +157,7 @@ type (
 		rolledAt time.Time
 
 		// Segment state - used in all modes (memFS for in-memory, osFS for disk).
-		// Segment files (.dat) contain pure RecordBatch wire bytes.
-		// Index files (.idx) contain per-batch metadata (epoch, timestamp, flags).
 		activeSegFile file          // open handle for active segment
-		activeIdxFile file          // open handle for active index
 		segments      []segmentInfo // all segments, sorted by base offset
 	}
 
@@ -600,7 +598,7 @@ func (c *Cluster) trimLeft(pd *partData, start int64) bool {
 }
 
 // dropBelowLogStart drops the batches below the log start offset from the
-// index, and deletes the segment and index files left with none.
+// index, and deletes the segment files left with none.
 func (c *Cluster) dropBelowLogStart(pd *partData) {
 	pdir := c.partDir(pd)
 outer:
@@ -619,7 +617,6 @@ outer:
 			seg.readFile.Close()
 		}
 		c.fs.Remove(filepath.Join(pdir, segmentFileName(seg.base)))
-		c.fs.Remove(filepath.Join(pdir, indexFileName(seg.base)))
 		pd.segments = pd.segments[1:]
 	}
 	// If all segments were trimmed, close active handles
@@ -666,33 +663,28 @@ func (pd *partData) legacyOffsetsBefore(ts int64, maxNum int32) []int64 {
 	return offsets
 }
 
-func (pd *partData) closeActiveFiles(doSync bool) {
+func (pd *partData) closeActiveFiles(doSync bool) (err error) {
 	if pd.activeSegFile != nil {
 		if doSync {
-			pd.activeSegFile.Sync()
+			err = pd.activeSegFile.Sync()
 		}
 		pd.activeSegFile.Close()
 		pd.activeSegFile = nil
 	}
-	if pd.activeIdxFile != nil {
-		if doSync {
-			pd.activeIdxFile.Sync()
-		}
-		pd.activeIdxFile.Close()
-		pd.activeIdxFile = nil
-	}
+	return err
 }
 
 // closeAllFiles closes active write handles and all cached read handles.
 // Used on shutdown and topic deletion.
-func (pd *partData) closeAllFiles(doSync bool) {
-	pd.closeActiveFiles(doSync)
+func (pd *partData) closeAllFiles(doSync bool) error {
+	err := pd.closeActiveFiles(doSync)
 	for i := range pd.segments {
 		if pd.segments[i].readFile != nil {
 			pd.segments[i].readFile.Close()
 			pd.segments[i].readFile = nil
 		}
 	}
+	return err
 }
 
 // recalculateLSO recalculates the last stable offset from uncommittedPIDs.
@@ -1299,6 +1291,17 @@ func (c *Cluster) brokerConfigInt(key string, def int) int32 {
 	return int32(def)
 }
 
+// brokerConfigMillis returns a long config of milliseconds as a duration: zero
+// if it is negative, and at most the longest duration, about 292 years.
+func (c *Cluster) brokerConfigMillis(key string, def int64) time.Duration {
+	if v, ok := c.bcfgs[key]; ok && v != nil {
+		if n, err := strconv.ParseInt(*v, 10, 64); err == nil {
+			def = n
+		}
+	}
+	return time.Duration(min(max(def, 0), math.MaxInt64/int64(time.Millisecond))) * time.Millisecond
+}
+
 // connectionsMaxReauthMs returns connections.max.reauth.ms; a positive value
 // enables SASL re-authentication (KIP-368): SaslAuthenticate responses carry
 // the value as SessionLifetimeMillis, and an authenticated connection may
@@ -1398,10 +1401,6 @@ func (c *Cluster) offsetsRetentionMs() int64 {
 	return int64(c.brokerConfigInt("offsets.retention.minutes", defOffsetsRetentionMinutes)) * 60 * 1000
 }
 
-func (c *Cluster) offsetsRetentionCheckIntervalMs() int64 {
-	return int64(c.brokerConfigInt("offsets.retention.check.interval.ms", 600000))
-}
-
 // groupConfigInt returns the group's config key, falling back to the
 // broker's "group."+key and then def, as Kafka does.
 func (c *Cluster) groupConfigInt(group, key string, def int) int32 {
@@ -1419,10 +1418,6 @@ func (c *Cluster) shareHeartbeatIntervalMs(group string) int32 {
 
 func (c *Cluster) shareSessionTimeoutMs(group string) int32 {
 	return c.groupConfigInt(group, "share.session.timeout.ms", 45000)
-}
-
-func (c *Cluster) shareLockSweepIntervalMs() int32 {
-	return c.brokerConfigInt("share.record.lock.sweep.interval.ms", 5000)
 }
 
 func (c *Cluster) shareRecordLockDurationMs(group string) int32 {
@@ -1840,7 +1835,7 @@ func (c *Cluster) compact(pd *partData, topic string) {
 
 			// Drop expired tombstones (nil value).
 			if rec.Value == nil {
-				recTs := batch.FirstTimestamp + int64(rec.TimestampDelta)
+				recTs := batch.FirstTimestamp + rec.TimestampDelta64
 				if now-recTs >= deleteRetentionMs {
 					return true
 				}
@@ -2012,7 +2007,7 @@ func rebuildBatch(orig *partBatch, kept []kmsg.Record) *partBatch {
 
 	// Recompute timestamps.
 	for _, rec := range kept {
-		ts := orig.FirstTimestamp + int64(rec.TimestampDelta)
+		ts := orig.FirstTimestamp + rec.TimestampDelta64
 		if ts > b.MaxTimestamp {
 			b.MaxTimestamp = ts
 		}

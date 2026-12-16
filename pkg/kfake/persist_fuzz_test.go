@@ -1,9 +1,11 @@
 package kfake
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"hash/crc32"
 	"math/rand"
 	"os"
@@ -170,7 +172,7 @@ func TestEncodeBatchRoundTrip(t *testing.T) {
 
 	// Test batch encoding round-trip.
 	bp := encodeBatch(batch)
-	decoded, err := decodeBatchRaw(*bp)
+	decoded, err := decodeBatchRaw((*bp)[batchPrefixSize:])
 	*bp = (*bp)[:0]
 	batchPool.Put(bp)
 	if err != nil {
@@ -184,33 +186,6 @@ func TestEncodeBatchRoundTrip(t *testing.T) {
 	}
 	if decoded.ProducerEpoch != batch.ProducerEpoch {
 		t.Fatalf("ProducerEpoch: expected %d, got %d", decoded.ProducerEpoch, batch.ProducerEpoch)
-	}
-
-	// Test index entry round-trip.
-	idx := encodeIndexEntry(batch.epoch, batch.maxEarlierTimestamp, batch.inTx)
-	epoch, maxTS, inTx, ok := decodeIndexEntry(idx[:])
-	if !ok {
-		t.Fatal("decodeIndexEntry failed")
-	}
-	if epoch != batch.epoch {
-		t.Fatalf("epoch: expected %d, got %d", batch.epoch, epoch)
-	}
-	if maxTS != batch.maxEarlierTimestamp {
-		t.Fatalf("maxEarlierTimestamp: expected %d, got %d", batch.maxEarlierTimestamp, maxTS)
-	}
-	if inTx != batch.inTx {
-		t.Fatalf("inTx: expected %v, got %v", batch.inTx, inTx)
-	}
-}
-
-// TestDecodeIndexEntryTooShort verifies short index input returns !ok.
-func TestDecodeIndexEntryTooShort(t *testing.T) {
-	t.Parallel()
-	for size := range indexEntrySize {
-		_, _, _, ok := decodeIndexEntry(make([]byte, size))
-		if ok {
-			t.Fatalf("size %d: expected !ok", size)
-		}
 	}
 }
 
@@ -883,7 +858,7 @@ func TestPersistSeqWindowsCleanShutdown(t *testing.T) {
 	dir := t.TempDir()
 
 	c := newCluster(t, DataDir(dir), NumBrokers(1),
-		SeedTopics(1, "seq"))
+		SeedTopics(1, "seq", "bad-at", "bad-count"))
 
 	// Create a PID with sequence windows
 	pidinf := &pidinfo{
@@ -902,6 +877,10 @@ func TestPersistSeqWindowsCleanShutdown(t *testing.T) {
 	sw.count = 2
 	sw.at = 2
 	sw.epoch = 0
+
+	// A window whose at or count is past its 5 entries must not load.
+	pidinf.windows.mkpDefault("bad-at", 0).at = 5
+	pidinf.windows.mkpDefault("bad-count", 0).count = 6
 
 	c.Close()
 
@@ -927,6 +906,11 @@ func TestPersistSeqWindowsCleanShutdown(t *testing.T) {
 	}
 	if sw2.entries[1].firstSeq != 2 || sw2.entries[1].nextSeq != 5 {
 		t.Fatalf("unexpected entry 1: %+v", sw2.entries[1])
+	}
+	for _, topic := range []string{"bad-at", "bad-count"} {
+		if _, ok := p2.windows.getp(topic, 0); ok {
+			t.Errorf("loaded the corrupt window of %s", topic)
+		}
 	}
 }
 
@@ -1091,11 +1075,10 @@ func TestPersistSnapshotFullReplayConvergence(t *testing.T) {
 	}
 }
 
-// TestPersistSnapshotLogStartOffsetClamp verifies that logStartOffset is
-// clamped to HWM when segment truncation leaves fewer batches than the
-// snapshot expected. Without clamping, logStartOffset > HWM makes the
-// partition inaccessible via searchOffset.
-func TestPersistSnapshotLogStartOffsetClamp(t *testing.T) {
+// TestPersistLogEndsBeforeLogStart verifies that a log truncated to end before
+// its log start offset continues from its log start offset. If it continued
+// from its end, the next restart would drop the records appended in between.
+func TestPersistLogEndsBeforeLogStart(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 
@@ -1108,8 +1091,7 @@ func TestPersistSnapshotLogStartOffsetClamp(t *testing.T) {
 			b := makeTestBatch(pd.highWatermark, 1)
 			c.pushBatch(pd, b.nbytes, b.RecordBatch, false)
 		}
-		// Simulate DeleteRecords advancing logStartOffset.
-		pd.logStartOffset = 7
+		c.admin(func() { c.trimLeft(pd, 7) })
 		c.Close()
 	}
 
@@ -1125,38 +1107,59 @@ func TestPersistSnapshotLogStartOffsetClamp(t *testing.T) {
 		}
 	}
 
-	// Phase 2: reopen via snapshot, verify logStartOffset <= HWM.
-	{
+	// Phase 2: reopen twice, appending 3 records the first time.
+	for _, appends := range []int64{3, 0} {
 		c := newCluster(t, DataDir(dir), NumBrokers(1))
-
 		pd, ok := c.data.tps.getp("lso", 0)
 		if !ok {
 			t.Fatal("partition missing after restart")
 		}
-		if pd.logStartOffset > pd.highWatermark {
-			t.Fatalf("logStartOffset %d > HWM %d after truncation",
-				pd.logStartOffset, pd.highWatermark)
+		c.admin(func() {
+			for range appends {
+				b := makeTestBatch(pd.highWatermark, 1)
+				c.pushBatch(pd, b.nbytes, b.RecordBatch, false)
+			}
+			if pd.logStartOffset != 7 || pd.highWatermark != 10 || pd.totalBatches() != 3 {
+				t.Errorf("got %d batches in offsets [%d, %d), want 3 in [7, 10)", pd.totalBatches(), pd.logStartOffset, pd.highWatermark)
+			}
+		})
+		c.Close()
+		if appends > 0 { // a corrupt log start offset is ignored
+			path := filepath.Join(segDir, logStartFile)
+			raw, _ := os.ReadFile(path)
+			corrupt := bytes.Replace(raw, []byte(":7,"), []byte(":9,"), 1)
+			if bytes.Equal(raw, corrupt) {
+				t.Fatalf("no log start offset of 7 in %s", raw)
+			}
+			os.WriteFile(path, corrupt, 0o644)
 		}
 	}
 }
 
 // TestPersistCorruptBatch verifies a restart through a segment with a
 // corrupt batch: as Kafka's log recovery does, we truncate the log there,
-// dropping every later segment, and later appends land where the index
-// says. A copy of a segment under another name for its base offset is not
-// loaded.
+// dropping every later segment, and later appends continue from there. A
+// crash while truncating leaves no hole. A copy of a segment under another
+// name for its base offset is not loaded.
 func TestPersistCorruptBatch(t *testing.T) {
 	t.Parallel()
-	for _, tc := range []struct {
+	type test struct {
 		name    string
-		corrupt int    // which of the 5 batches; 3 fit in a segment
+		corrupt int    // which of the 8 batches; 3 fit in a segment
+		flip    int64  // which byte of the batch's segment entry
 		alias   string // instead, copy batch 0's segment to this name
 		want    int    // batches after the restart and one append
-	}{
-		{"sealed", 1, "", 2},
-		{"last", 4, "", 5},
-		{"alias", 0, "00.dat", 6},
-	} {
+	}
+	tests := []test{
+		{"sealed", 1, 45, "", 2},
+		{"last", 7, 45, "", 8},
+		{"alias", 0, 0, "00.dat", 9},
+	}
+	// The prefix, and the bytes of a batch that its CRC does not cover.
+	for flip := range int64(batchPrefixSize + 17) {
+		tests = append(tests, test{fmt.Sprintf("byte-%d", flip), 1, flip, "", 2})
+	}
+	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			mfs := newTestMemFS()
@@ -1164,36 +1167,90 @@ func TestPersistCorruptBatch(t *testing.T) {
 			pd, _ := c.data.tps.getp("c", 0)
 			var path string
 			var at int64
-			for i := range 5 {
+			for i := range 8 {
+				pd.epoch = int32(i)
 				b := makeTestBatch(pd.highWatermark, 1)
 				c.pushBatch(pd, b.nbytes, b.RecordBatch, false)
 				if seg := &pd.segments[len(pd.segments)-1]; i == tc.corrupt {
 					path, at = filepath.Join(c.partDir(pd), segmentFileName(seg.base)), seg.index[len(seg.index)-1].segPos
 				}
 			}
+			// A truncation drops a transaction that was aborted past it.
+			pd.abortedTxns = []abortedTxnEntry{{producerID: 1, firstOffset: 6, lastOffset: 7}}
+			wantAborted := 0
+			if tc.alias != "" {
+				wantAborted = 1
+			}
 			c.Close()
 			mem := mfs.fs.(*memFS)
 			if tc.alias != "" {
 				mem.files[filepath.Join(filepath.Dir(path), tc.alias)] = &memFileData{data: slices.Clone(mem.files[path].data)}
 			} else {
-				mem.files[path].data[at+40] ^= 0xff // in the CRC'd bytes, same size
+				mem.files[path].data[at+tc.flip] ^= 0xff
 			}
 
-			c = newCluster(t, mfs.opt(), NumBrokers(1))
-			pd, _ = c.data.tps.getp("c", 0)
-			c.admin(func() {
-				b := makeTestBatch(pd.highWatermark, 1)
-				c.pushBatch(pd, b.nbytes, b.RecordBatch, false)
-				if n := pd.totalBatches(); n != tc.want {
-					t.Errorf("got %d batches, want %d", n, tc.want)
-				}
-				pd.eachBatchMeta(func(si, _ int, m *batchMeta) bool {
-					if _, err := c.readBatchFull(pd, si, m); err != nil {
-						t.Errorf("batch at offset %d: %v", m.firstOffset, err)
+			// A load that cannot remove a later segment fails, and leaves
+			// the corrupt batch for the next load to find.
+			if tc.alias == "" && tc.corrupt == 1 {
+				mem.failPath = func(op, path string) error {
+					if op == "remove" && filepath.Ext(path) == ".dat" {
+						return &testError{"injected remove"}
 					}
-					return true
+					return nil
+				}
+				if c, err := NewCluster(mfs.opt(), NumBrokers(1)); err == nil {
+					c.Close()
+					t.Error("loaded a log we could not truncate")
+				}
+			}
+
+			// The first restart truncates. We then restart from where each
+			// of its removals could have crashed, and last from a crash
+			// after its append and from where it closed, which both have
+			// one more batch.
+			var crashes []*testMemFS
+			mem.failPath = func(op, path string) error {
+				if op == "remove" && filepath.Ext(path) == ".dat" {
+					crashes = append(crashes, mfs.clone())
+				}
+				return nil
+			}
+			var appended *testMemFS
+			restart := func(mfs *testMemFS, want int) {
+				c := newCluster(t, mfs.opt(), NumBrokers(1))
+				pd, _ := c.data.tps.getp("c", 0)
+				c.admin(func() {
+					b := makeTestBatch(pd.highWatermark, 1)
+					c.pushBatch(pd, b.nbytes, b.RecordBatch, false)
+					appended = mfs.clone()
+					if n := len(pd.abortedTxns); n != wantAborted {
+						t.Errorf("got %d aborted transactions, want %d", n, wantAborted)
+					}
+					if n := pd.totalBatches(); n != want || pd.highWatermark != int64(want) {
+						t.Errorf("got %d batches and high watermark %d, want %d", n, pd.highWatermark, want)
+					}
+					pd.eachBatchMeta(func(si, _ int, m *batchMeta) bool {
+						if _, err := c.readBatchFull(pd, si, m); err != nil {
+							t.Errorf("batch at offset %d: %v", m.firstOffset, err)
+						}
+						if m.firstOffset < int64(tc.want-1) && int64(m.epoch) != m.firstOffset {
+							t.Errorf("batch at offset %d: got leader epoch %d", m.firstOffset, m.epoch)
+						}
+						return true
+					})
 				})
-			})
+				c.Close()
+			}
+			restart(mfs, tc.want)
+			mem.failPath = nil
+			crashed := appended
+			for _, crash := range crashes {
+				restart(crash, tc.want)
+			}
+			if tc.alias == "" { // a crash replays the log, which has no abort marker
+				restart(crashed, tc.want+1)
+			}
+			restart(mfs, tc.want+1)
 		})
 	}
 }
@@ -1265,9 +1322,6 @@ func TestTrimLeftAllThenProduce(t *testing.T) {
 	}
 	if pd.activeSegFile != nil {
 		t.Fatal("activeSegFile should be nil after full trim")
-	}
-	if pd.activeIdxFile != nil {
-		t.Fatal("activeIdxFile should be nil after full trim")
 	}
 	if si := pd.maxTimestampSegment(); si != -1 {
 		t.Fatalf("maxTimestampSegment returned %d after full trim, want -1", si)
@@ -1657,9 +1711,8 @@ func TestPersistLoadSweep(t *testing.T) {
 
 // TestPersistFsyncs verifies the fsyncs we make without SyncWrites, so that
 // a power loss leaves whole files: a replaced file and its directory, a
-// rolled segment and its index, a new segment's directory, a new
-// partition's directory, the open segment at shutdown, and a compaction's
-// files and directories.
+// rolled segment, a new segment's directory, a new partition's directory, the
+// open segment at shutdown, and a compaction's files and directories.
 func TestPersistFsyncs(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -1673,8 +1726,8 @@ func TestPersistFsyncs(t *testing.T) {
 		{"roll", func(c *Cluster, pd *partData) {
 			b := makeTestBatch(pd.highWatermark, 1)
 			c.pushBatch(pd, b.nbytes, b.RecordBatch, false)
-		}, 3},
-		{"shutdown", func(c *Cluster, pd *partData) { c.savePartition(c.fs, pd) }, 4},
+		}, 2},
+		{"shutdown", func(c *Cluster, pd *partData) { c.savePartition(c.fs, pd) }, 3},
 		{"new-partition", func(c *Cluster, _ *partData) {
 			pd := c.data.tps["f"][1]
 			b := makeTestBatch(pd.highWatermark, 1)
@@ -1683,7 +1736,7 @@ func TestPersistFsyncs(t *testing.T) {
 		{"rebuild", func(c *Cluster, pd *partData) {
 			b, _ := c.readBatchFull(pd, 0, &pd.segments[0].index[0])
 			c.rebuildSegments(pd, []*partBatch{b})
-		}, 6},
+		}, 5},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -1849,13 +1902,15 @@ func TestMaxTimestampBatchAfterCompaction(t *testing.T) {
 
 // TestWriteFailureTruncatesPartialEntry verifies that when writeEntry
 // fails (e.g., sync error), persistBatchToSegment truncates any partial
-// data so subsequent writes land at correct file positions, and that a
-// failed transaction marker leaves the transaction open.
+// data so subsequent writes land at correct file positions, that a failed
+// transaction marker leaves the transaction open, and that a producer's retry
+// of a batch that failed to write is stored.
 func TestWriteFailureTruncatesPartialEntry(t *testing.T) {
 	t.Parallel()
 
-	// Use memFS (no DataDir) so we can inject faults.
-	c := newCluster(t, NumBrokers(1), SeedTopics(1, "fail-trunc"), SyncWrites())
+	// Use a memFS that persists so we can inject faults and restart.
+	tmfs := newTestMemFS()
+	c := newCluster(t, tmfs.opt(), NumBrokers(1), SeedTopics(1, "fail-trunc", "retry"), SyncWrites())
 
 	mfs := c.fs.(*memFS)
 	pd, _ := c.data.tps.getp("fail-trunc", 0)
@@ -1980,6 +2035,73 @@ func TestWriteFailureTruncatesPartialEntry(t *testing.T) {
 			}
 		}
 	})
+
+	// A producer retries a batch we failed to write: the retry is not a
+	// duplicate. The partition was trimmed before the failure, and the
+	// batches that remain survive a restart.
+	cl := newPlainClient(t, c, kgo.DefaultProduceTopic("retry"), kgo.MetadataMinAge(10*time.Millisecond))
+	for range 3 {
+		produceSync(t, cl, &kgo.Record{})
+	}
+	c.admin(func() {
+		mfs.failPath = nil
+		pd, _ := c.data.tps.getp("retry", 0)
+		c.trimLeft(pd, 2)
+		mfs.failNextWrite = &testError{"injected write"}
+	})
+	produceSync(t, cl, &kgo.Record{})
+	c.admin(func() { // we write the batch, but cannot fsync it nor truncate it away
+		mfs.failNextSync = &testError{"injected sync"}
+		mfs.failPath = func(op, _ string) error {
+			if op != "truncate" {
+				return nil
+			}
+			mfs.failPath = nil
+			return &testError{"injected truncate"}
+		}
+	})
+	produceSync(t, cl, &kgo.Record{})
+	produceSync(t, cl, &kgo.Record{})
+	for _, when := range []string{"before", "after"} {
+		c.admin(func() {
+			pd, _ := c.data.tps.getp("retry", 0)
+			if pd.highWatermark != 6 || pd.totalBatches() != 4 {
+				t.Errorf("%s a restart: got %d batches to high watermark %d, want 4 to 6", when, pd.totalBatches(), pd.highWatermark)
+			}
+			pd.eachBatchMeta(func(si, _ int, m *batchMeta) bool {
+				if b, err := c.readBatchFull(pd, si, m); err != nil || b.FirstOffset != m.firstOffset {
+					t.Errorf("%s a restart: the batch at offset %d does not read back: %v", when, m.firstOffset, err)
+				}
+				return true
+			})
+		})
+		c.Close()
+		c = newCluster(t, tmfs.opt(), NumBrokers(1))
+	}
+}
+
+// TestRollFsyncFailure verifies that a batch fails if it would roll a segment
+// that we cannot fsync: a power loss could otherwise tear that segment, and the
+// next load would then remove every later one.
+func TestRollFsyncFailure(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, newTestMemFS().opt(), NumBrokers(1), SeedTopics(1, "roll"), BrokerConfigs(map[string]string{"log.segment.bytes": "1"}))
+	pd, _ := c.data.tps.getp("roll", 0)
+	for i, fail := range []bool{false, true, false} {
+		if fail {
+			c.fs.(*memFS).failNextSync = &testError{"injected sync"}
+		}
+		b := makeTestBatch(pd.highWatermark, 1)
+		if failed := c.pushBatch(pd, b.nbytes, b.RecordBatch, false) < 0; failed != fail {
+			t.Errorf("batch %d: failed %v, want %v", i, failed, fail)
+		}
+		if pd.activeSegFile == nil {
+			t.Errorf("batch %d: the segment is closed, so Close will not fsync it", i)
+		}
+	}
+	if len(pd.segments) != 2 || pd.totalBatches() != 2 {
+		t.Errorf("got %d batches in %d segments, want 2 in 2", pd.totalBatches(), len(pd.segments))
+	}
 }
 
 // persistEntry frames data the way the persist writer does: length, CRC
@@ -2013,8 +2135,11 @@ func TestReadEntries(t *testing.T) {
 	tooSmall := make([]byte, 14)
 	binary.LittleEndian.PutUint32(tooSmall[0:4], 1) // below the 2 byte version
 
-	tooLong := make([]byte, 10)
-	binary.LittleEndian.PutUint32(tooLong[0:4], 1000) // claims 1000 bytes of a 10 byte file
+	// Both claim more bytes than the 10 byte file has. The negative length
+	// is -1 as a 32-bit int.
+	tooLong, negative := make([]byte, 10), make([]byte, 10)
+	binary.LittleEndian.PutUint32(tooLong[0:4], 1000)
+	binary.LittleEndian.PutUint32(negative[0:4], 0xffffffff)
 
 	for _, tc := range []struct {
 		name      string
@@ -2026,7 +2151,7 @@ func TestReadEntries(t *testing.T) {
 		{"bad-crc", [][]byte{bad}, 0, 0},
 		{"good-then-bad-crc", [][]byte{append(append([]byte{}, good...), bad...)}, 1, len(good)},
 		{"length-too-small", [][]byte{tooSmall}, 0, 0},
-		{"length-exceeds-file", [][]byte{tooLong}, 0, 0},
+		{"length-exceeds-file", [][]byte{tooLong, negative}, 0, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

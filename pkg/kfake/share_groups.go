@@ -454,9 +454,7 @@ func (sgs *shareGroups) sweepTickerC() <-chan time.Time {
 func (sgs *shareGroups) refreshSweepTicker() {
 	var want time.Duration
 	if len(sgs.gs) > 0 {
-		if ms := sgs.c.shareLockSweepIntervalMs(); ms > 0 {
-			want = time.Duration(ms) * time.Millisecond
-		}
+		want = sgs.c.brokerConfigMillis("share.record.lock.sweep.interval.ms", 5000)
 	}
 	if want == sgs.sweepInterval {
 		return

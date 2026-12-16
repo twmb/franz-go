@@ -298,7 +298,7 @@ func DataDir(dir string) Opt {
 	return opt{func(cfg *cfg) { cfg.dataDir = dir }}
 }
 
-// SyncWrites enables per-batch fsync for segment and index files, so every
+// SyncWrites enables per-batch fsync for segment files, so every
 // produce is durable immediately, at the cost of throughput. Without this,
 // we fsync a segment when it rolls, when compaction rewrites it, and at
 // Close: a crash of the process keeps every write, and a power loss can lose

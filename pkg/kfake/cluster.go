@@ -79,7 +79,7 @@ type (
 		compactInterval    time.Duration // compactTicker's period, 0 when it is stopped
 		offsetExpireTicker *time.Ticker
 
-		// storageDir is the root directory for segment and index files.
+		// storageDir is the root directory for segment files.
 		// Always set: "/kfake" for in-memory (memFS) or the user's
 		// DataDir path for on-disk persistence. State files (topics.json,
 		// groups.log, pids.log, etc.) only write when persist().
@@ -505,7 +505,7 @@ func (c *Cluster) run() {
 	}()
 	// A non-positive interval would panic NewTicker. AlterConfigs and
 	// NewCluster refuse one, but an older data dir can still hold it.
-	c.offsetExpireTicker = time.NewTicker(time.Duration(max(c.offsetsRetentionCheckIntervalMs(), 1)) * time.Millisecond)
+	c.offsetExpireTicker = time.NewTicker(max(c.brokerConfigMillis("offsets.retention.check.interval.ms", 600000), time.Millisecond))
 	// Loading from disk can create share groups, and it also loads the
 	// broker configs the interval comes from.
 	c.shareGroups.refreshSweepTicker()
@@ -1664,18 +1664,6 @@ func (c *Cluster) compactTickerC() <-chan time.Time {
 	return nil
 }
 
-// compactIntervalMs returns log.cleaner.backoff.ms. Kafka accepts 0, which
-// means the cleaner does not wait between runs; a ticker needs a positive
-// period, so we run every millisecond.
-func (c *Cluster) compactIntervalMs() int64 {
-	if v, ok := c.bcfgs["log.cleaner.backoff.ms"]; ok && v != nil {
-		if n, err := strconv.ParseInt(*v, 10, 64); err == nil {
-			return max(n, 1)
-		}
-	}
-	return 3600000
-}
-
 // refreshCompactTicker starts, stops, or reschedules the compaction ticker
 // based on whether any topic has cleanup.policy=compact or a retention
 // limit, and on log.cleaner.backoff.ms, which is dynamic in Kafka. Like
@@ -1686,7 +1674,10 @@ func (c *Cluster) refreshCompactTicker() {
 	var want time.Duration
 	for t := range c.data.tps {
 		if c.data.isCompactTopic(t) || c.data.retentionMs(t) >= 0 || c.data.retentionBytes(t) >= 0 {
-			want = time.Duration(c.compactIntervalMs()) * time.Millisecond
+			// Kafka accepts 0, which means the cleaner does not wait
+			// between runs; a ticker needs a positive period, so we
+			// run every millisecond.
+			want = max(c.brokerConfigMillis("log.cleaner.backoff.ms", 3600000), time.Millisecond)
 			break
 		}
 	}

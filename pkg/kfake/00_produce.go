@@ -442,11 +442,11 @@ func (c *Cluster) handleProduce(creq *clientReq) (kmsg.Response, error) {
 						// itself (KIP-360), so a partition that has not
 						// yet seen the bump accepts the old epoch. A
 						// higher epoch must restart at sequence 0, see
-						// pushAndValidate.
+						// pidwindow.validate.
 						errCode = kerr.InvalidProducerEpoch.Code
 					default:
 						var seqOk bool
-						seqOk, dup, baseOffset = window.pushAndValidate(b.ProducerEpoch, b.FirstSequence, b.NumRecords, pd.highWatermark, b.MaxTimestamp)
+						seqOk, dup, baseOffset = window.validate(b.ProducerEpoch, b.FirstSequence, b.NumRecords)
 						if !seqOk {
 							errCode = kerr.OutOfOrderSequenceNumber.Code
 						}
@@ -470,7 +470,10 @@ func (c *Cluster) handleProduce(creq *clientReq) (kmsg.Response, error) {
 
 					if c.pushBatch(pd, len(rp.Records), b, txnal) < 0 {
 						errCode = kerr.KafkaStorageError.Code
-					} else if txnal {
+					} else if window != nil {
+						window.accept(b.ProducerEpoch, b.FirstSequence, b.NumRecords, baseOffset, b.MaxTimestamp)
+					}
+					if errCode == 0 && txnal {
 						pidinf.txBatchCount++
 						// Track bytes for readCommitted watcher accounting at commit time
 						bytesPtr := pidinf.txPartBytes.mkp(rt.Topic, rp.Partition, func() *int { return new(int) })

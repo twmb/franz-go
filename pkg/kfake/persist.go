@@ -20,9 +20,8 @@ import (
 	"github.com/twmb/franz-go/pkg/kmsg"
 )
 
-// currentPersistVersion is the version we write into append log entries,
-// index (.idx) entries, and the JSON files that have a Version field.
-// Segment files (.dat) are raw Kafka RecordBatch wire format and have no
+// currentPersistVersion is the version we write into append log entries and
+// the JSON files that have a Version field. Segment files (.dat) have no
 // version. We refuse a data dir whose meta.json has a newer version.
 const currentPersistVersion = 2
 
@@ -67,7 +66,7 @@ func readEntries(raw []byte) (entries []entryData, validBytes int) {
 		if length < 2 { // minimum is 2 bytes for version
 			break
 		}
-		if pos+4+4+int(length) > len(raw) {
+		if int64(length) > int64(len(raw)-pos-8) {
 			break
 		}
 
@@ -223,7 +222,8 @@ type (
 	// persistLogStart is a partition's log_start.json, the log start
 	// offset as DeleteRecords or retention last left it.
 	persistLogStart struct {
-		LogStartOffset int64 `json:"log_start_offset"`
+		LogStartOffset int64  `json:"log_start_offset"`
+		CRC            uint32 `json:"crc"` // crc32c of LogStartOffset in decimal
 	}
 
 	persistAbortedTxn struct {
@@ -241,29 +241,23 @@ type (
 )
 
 /////////////////////
-// SEGMENT + INDEX
+// SEGMENTS
 /////////////////////
 
-// Segment files (.dat) contain pure RecordBatch wire bytes concatenated.
-// Entry boundaries are found via RecordBatch Length (big-endian int32 at byte 8).
-// RecordBatch has its own CRC for integrity.
-//
-// Index files (.idx) sit alongside each segment file and contain per-batch
-// metadata as fixed-size 15-byte entries:
-//   [1 byte: version]
-//   [1 byte: checksum (low byte of crc32c of remaining 13 bytes)]
-//   [4 bytes: epoch, little-endian]
-//   [8 bytes: maxEarlierTimestamp, little-endian]
+// Segment files (.dat) contain one entry per batch:
+//   [4 bytes: crc32c of the next 18 bytes, little-endian]
 //   [1 byte: flags (bit 0 = inTx)]
+//   [N bytes: RecordBatch wire bytes]
 //
-// maxEarlierTimestamp is a running max that goes stale when earlier
-// batches are dropped, so load recomputes it from the batch headers
-// (rebuildMaxTimestampMeta) rather than trusting the stored value.
+// The RecordBatch has its own CRC, which does not cover its first 17 bytes:
+// the first offset, length, leader epoch, and magic. Our checksum covers the
+// flags and those 17 bytes. Entry boundaries are found via the RecordBatch
+// Length (big-endian int32 at byte 8 of the batch).
 
-const indexEntrySize = 15
+const batchPrefixSize = 5
 
-func indexFileName(baseOffset int64) string {
-	return fmt.Sprintf("%d.idx", baseOffset)
+func batchPrefixSum(entry []byte) uint32 {
+	return crc32.Checksum(entry[4:batchPrefixSize+17], crc32c)
 }
 
 // batchPool pools []byte buffers for batch encoding (encodeBatch) and
@@ -277,35 +271,16 @@ var batchPool = sync.Pool{
 	},
 }
 
+// encodeBatch encodes b as a segment entry.
 func encodeBatch(b *partBatch) *[]byte {
 	bp := batchPool.Get().(*[]byte)
-	*bp = b.RecordBatch.AppendTo((*bp)[:0])
+	var prefix [batchPrefixSize]byte
+	if b.inTx {
+		prefix[4] = 1
+	}
+	*bp = b.RecordBatch.AppendTo(append((*bp)[:0], prefix[:]...))
+	binary.LittleEndian.PutUint32(*bp, batchPrefixSum(*bp))
 	return bp
-}
-
-func encodeIndexEntry(epoch int32, maxEarlierTS int64, inTx bool) [indexEntrySize]byte {
-	var buf [indexEntrySize]byte
-	buf[0] = currentPersistVersion
-	binary.LittleEndian.PutUint32(buf[2:6], uint32(epoch))
-	binary.LittleEndian.PutUint64(buf[6:14], uint64(maxEarlierTS))
-	if inTx {
-		buf[14] = 1
-	}
-	buf[1] = byte(crc32.Checksum(buf[2:], crc32c))
-	return buf
-}
-
-func decodeIndexEntry(buf []byte) (epoch int32, maxEarlierTS int64, inTx, ok bool) {
-	if len(buf) < indexEntrySize {
-		return 0, 0, false, false
-	}
-	if byte(crc32.Checksum(buf[2:indexEntrySize], crc32c)) != buf[1] {
-		return 0, 0, false, false
-	}
-	epoch = int32(binary.LittleEndian.Uint32(buf[2:6]))
-	maxEarlierTS = int64(binary.LittleEndian.Uint64(buf[6:14]))
-	inTx = buf[14]&1 != 0
-	return epoch, maxEarlierTS, inTx, true
 }
 
 // decodeBatchRaw validates a RecordBatch CRC and parses it.
@@ -325,7 +300,7 @@ func decodeBatchRaw(raw []byte) (*kmsg.RecordBatch, error) {
 
 // readBatchRaw reads the raw RecordBatch wire bytes for a batch from its
 // segment file. The returned bytes can be appended directly to a fetch
-// response. Segment files contain pure RecordBatch bytes.
+// response.
 func (c *Cluster) readBatchRaw(pd *partData, segIdx int, meta *batchMeta) ([]byte, error) {
 	if meta.segPos < 0 {
 		return nil, fmt.Errorf("batch at offset %d was not persisted", meta.firstOffset)
@@ -334,7 +309,7 @@ func (c *Cluster) readBatchRaw(pd *partData, segIdx int, meta *batchMeta) ([]byt
 	if err != nil {
 		return nil, err
 	}
-	if _, err := f.Seek(meta.segPos, io.SeekStart); err != nil {
+	if _, err := f.Seek(meta.segPos+batchPrefixSize, io.SeekStart); err != nil {
 		return nil, err
 	}
 	buf := make([]byte, meta.nbytes)
@@ -837,7 +812,9 @@ func (c *Cluster) savePartition(fsys fs, pd *partData) error {
 		return err
 	}
 
-	pd.closeAllFiles(true)
+	if err := pd.closeAllFiles(true); err != nil {
+		return err
+	}
 
 	// Build snapshot segment metadata from pd.segments.
 	// Segment files are already on disk (written by persistBatchToSegment
@@ -906,16 +883,15 @@ func (c *Cluster) rebuildSegments(pd *partData, batches []*partBatch) bool {
 		nbytes += int64(b.nbytes)
 	}
 
-	// Write segment (.dat) and index (.idx) files, and the log start
-	// offset, which DeleteRecords or retention may have left past the
-	// first batch, into a fresh tmp: a leftover there must not be swapped
-	// in.
+	// Write segment files, and the log start offset, which DeleteRecords
+	// or retention may have left past the first batch, into a fresh tmp: a
+	// leftover there must not be swapped in.
 	err := errors.Join(c.fs.RemoveAll(old), c.fs.RemoveAll(tmp))
 	if err == nil {
 		err = c.fs.MkdirAll(tmp, 0o755)
 	}
 	if err == nil {
-		err = writeJSONFile(c.fs, filepath.Join(tmp, logStartFile), persistLogStart{pd.logStartOffset})
+		err = writeJSONFile(c.fs, filepath.Join(tmp, logStartFile), newPersistLogStart(pd.logStartOffset))
 	}
 	var segments []segmentInfo
 	for _, g := range groups {
@@ -923,12 +899,8 @@ func (c *Cluster) rebuildSegments(pd *partData, batches []*partBatch) bool {
 			break
 		}
 		si := segmentInfo{base: g.base, lastModified: time.Now().UnixMilli()}
-		var sf, xf file
+		var sf file
 		if sf, err = c.fs.OpenFile(filepath.Join(tmp, segmentFileName(g.base)), os.O_CREATE|os.O_EXCL|os.O_WRONLY, fileMode); err != nil {
-			break
-		}
-		if xf, err = c.fs.OpenFile(filepath.Join(tmp, indexFileName(g.base)), os.O_CREATE|os.O_EXCL|os.O_WRONLY, fileMode); err != nil {
-			sf.Close()
 			break
 		}
 		var pos int64
@@ -936,23 +908,19 @@ func (c *Cluster) rebuildSegments(pd *partData, batches []*partBatch) bool {
 			bp := encodeBatch(b)
 			meta := b.meta(pos)
 			_, err = sf.Write(*bp)
-			batchSize := int64(len(*bp))
+			entrySize := int64(len(*bp))
 			*bp = (*bp)[:0]
 			batchPool.Put(bp)
-			if err == nil {
-				idx := encodeIndexEntry(b.epoch, b.maxEarlierTimestamp, b.inTx)
-				_, err = xf.Write(idx[:])
-			}
 			if err != nil {
 				break
 			}
 			si.index = append(si.index, meta)
 			si.updateEpochRange(b.epoch)
 			si.updateMaxBatch(meta, pos == 0)
-			pos += batchSize
-			si.size += batchSize
+			pos += entrySize
+			si.size += entrySize
 		}
-		err = errors.Join(err, sf.Sync(), sf.Close(), xf.Sync(), xf.Close())
+		err = errors.Join(err, sf.Sync(), sf.Close())
 		segments = append(segments, si)
 	}
 
@@ -1440,11 +1408,19 @@ func (c *Cluster) loadPartition(fsys fs, topic string, part int32, pd *partData,
 	var snap persistPartSnapshot
 	snapOK := snapData != nil && json.Unmarshal(snapData, &snap) == nil &&
 		snap.Version <= currentPersistVersion && snapshotMatchesSegments(snap, segFiles, fsys, pdir)
-	if snapOK && snap.LastStableOffset == snap.HighWatermark {
-		if err := c.loadPartitionFromSnapshot(pd, snap, segFiles, fsys, pdir); err != nil {
+	fullReplay := !snapOK || snap.LastStableOffset != snap.HighWatermark
+	if !fullReplay {
+		truncated, err := c.loadPartitionFromSnapshot(pd, snap, segFiles, fsys, pdir)
+		if err != nil {
 			return err
 		}
-	} else {
+		if truncated { // the snapshot describes the log before the truncation
+			segFiles = segFiles[:len(pd.segments)]
+			pd.segments, pd.highWatermark, pd.lastStableOffset, pd.logStartOffset = nil, 0, 0, 0
+			fullReplay = true
+		}
+	}
+	if fullReplay {
 		if err := c.loadPartitionFullReplay(pd, segFiles, fsys, pdir, addReplay); err != nil {
 			return err
 		}
@@ -1456,11 +1432,15 @@ func (c *Cluster) loadPartition(fsys fs, topic string, part int32, pd *partData,
 	var ls persistLogStart
 	if found, err := readJSONFile(fsys, filepath.Join(pdir, logStartFile), &ls); err != nil {
 		c.cfg.logger.Logf(LogLevelWarn, "partition %s-%d: %v", topic, part, err)
+	} else if found && ls != newPersistLogStart(ls.LogStartOffset) {
+		c.cfg.logger.Logf(LogLevelWarn, "partition %s-%d: ignoring corrupt %s", topic, part, logStartFile)
 	} else if found && ls.LogStartOffset > pd.logStartOffset {
-		if !pd.hasBatches() { // every record was deleted: the log ends where it starts
-			pd.highWatermark = max(pd.highWatermark, ls.LogStartOffset)
-		}
-		pd.logStartOffset = min(ls.LogStartOffset, pd.highWatermark)
+		// If the log ends before its start, because every record was
+		// deleted or the log was truncated, it continues from its start,
+		// as in Kafka. Records appended any earlier would be dropped by
+		// the next load.
+		pd.highWatermark = max(pd.highWatermark, ls.LogStartOffset)
+		pd.logStartOffset = ls.LogStartOffset
 		pd.recalculateLSO()
 	}
 	if pd.hasBatches() {
@@ -1470,6 +1450,10 @@ func (c *Cluster) loadPartition(fsys fs, topic string, part int32, pd *partData,
 }
 
 const logStartFile = "log_start.json"
+
+func newPersistLogStart(offset int64) persistLogStart {
+	return persistLogStart{offset, crc32.Checksum(strconv.AppendInt(nil, offset, 10), crc32c)}
+}
 
 // persistLogStart writes the log start offset to log_start.json, for a
 // restart after a crash: a snapshot has it only from a clean shutdown. It
@@ -1483,7 +1467,7 @@ func (c *Cluster) persistLogStart(pd *partData) bool {
 	pdir := c.partDir(pd)
 	err := c.fs.MkdirAll(pdir, 0o755)
 	if err == nil {
-		err = writeJSONFile(c.fs, filepath.Join(pdir, logStartFile), persistLogStart{pd.logStartOffset})
+		err = writeJSONFile(c.fs, filepath.Join(pdir, logStartFile), newPersistLogStart(pd.logStartOffset))
 	}
 	if err != nil {
 		c.cfg.logger.Logf(LogLevelWarn, "persist log start %s-%d: %v", pd.t, pd.p, err)
@@ -1507,7 +1491,10 @@ func snapshotMatchesSegments(snap persistPartSnapshot, segFiles []int64, fsys fs
 	return true
 }
 
-func (c *Cluster) loadPartitionFromSnapshot(pd *partData, snap persistPartSnapshot, segFiles []int64, fsys fs, pdir string) error {
+// loadPartitionFromSnapshot loads a partition's segments and takes the rest of
+// its state from snap. If a segment had to be truncated, this returns true
+// right after, with the partition partly loaded.
+func (c *Cluster) loadPartitionFromSnapshot(pd *partData, snap persistPartSnapshot, segFiles []int64, fsys fs, pdir string) (truncated bool, err error) {
 	pd.highWatermark = snap.HighWatermark
 	pd.lastStableOffset = snap.LastStableOffset
 	pd.logStartOffset = snap.LogStartOffset
@@ -1519,13 +1506,9 @@ func (c *Cluster) loadPartitionFromSnapshot(pd *partData, snap persistPartSnapsh
 			minEpoch: ss.MinEpoch,
 			maxEpoch: ss.MaxEpoch,
 		})
-		_, truncated, err := c.loadSegmentBatches(pd, fsys, pdir, base)
-		if err != nil {
-			return err
-		}
-		if truncated {
-			removeSegments(fsys, pdir, segFiles[i+1:])
-			break
+		_, truncated, err := c.loadSegmentBatches(pd, fsys, pdir, base, segFiles[i+1:])
+		if err != nil || truncated {
+			return truncated, err
 		}
 	}
 
@@ -1548,32 +1531,11 @@ func (c *Cluster) loadPartitionFromSnapshot(pd *partData, snap persistPartSnapsh
 
 	pd.rebuildMaxTimestampMeta()
 
-	// Validate HWM, LSO, and logStartOffset against actual loaded
-	// batches. A truncated segment could leave fewer batches than the
-	// snapshot expected.
-	if pd.hasBatches() {
-		lastSeg := &pd.segments[len(pd.segments)-1]
-		last := &lastSeg.index[len(lastSeg.index)-1]
-		maxHWM := last.firstOffset + int64(last.lastOffsetDelta) + 1
-		if pd.highWatermark > maxHWM {
-			pd.highWatermark = maxHWM
-		}
-		if pd.lastStableOffset > maxHWM {
-			pd.lastStableOffset = maxHWM
-		}
-	} else {
-		pd.highWatermark = pd.logStartOffset
-		pd.lastStableOffset = pd.logStartOffset
-	}
-	if pd.logStartOffset > pd.highWatermark {
-		pd.logStartOffset = pd.highWatermark
-	}
-
 	// Initialize active segment state so persistBatchToSegment
 	// appends to the last segment instead of segment 0.
 	c.initActiveSegment(pd, fsys, pdir)
 
-	return nil
+	return false, nil
 }
 
 func (c *Cluster) loadPartitionFullReplay(pd *partData, segFiles []int64, fsys fs, pdir string, addReplay func(replay)) error {
@@ -1581,13 +1543,12 @@ func (c *Cluster) loadPartitionFullReplay(pd *partData, segFiles []int64, fsys f
 	var batches []*partBatch
 	for i, base := range segFiles {
 		pd.segments = append(pd.segments, segmentInfo{base: base})
-		loaded, truncated, err := c.loadSegmentBatches(pd, fsys, pdir, base)
+		loaded, truncated, err := c.loadSegmentBatches(pd, fsys, pdir, base, segFiles[i+1:])
 		if err != nil {
 			return err
 		}
 		batches = append(batches, loaded...)
 		if truncated {
-			removeSegments(fsys, pdir, segFiles[i+1:])
 			break
 		}
 	}
@@ -1611,8 +1572,8 @@ func (c *Cluster) loadPartitionFullReplay(pd *partData, segFiles []int64, fsys f
 	}
 
 	// Rebuild abortedTxns from control batches. On disk, data batches
-	// are written with inTx=true at produce time; endTx clears it in
-	// memory but not on disk. During full replay we identify completed
+	// are written with inTx=true at produce time, and stay so after the
+	// transaction ends. During full replay we identify completed
 	// transactions by their control batches.
 	activeTxns := make(map[int64]int64) // producerID -> firstOffset
 	r := replay{pd: pd, windows: make(map[int64]*pidwindow)}
@@ -1710,21 +1671,16 @@ func (c *Cluster) initActiveSegment(pd *partData, fsys fs, pdir string) {
 	}
 }
 
-// loadSegmentBatches reads batches from a segment file (.dat) and metadata
-// from the parallel index file (.idx). Segment files contain pure RecordBatch
-// wire bytes; entry boundaries are found via RecordBatch Length (big-endian
-// int32 at byte 8). Index entries are fixed-size (15 bytes each).
+// loadSegmentBatches reads batches from a segment file (.dat).
 //
 // Like Kafka's log recovery, we truncate the log at the first bad batch: we
-// truncate this segment there and return truncated, and the caller removes
-// every later segment.
-func (c *Cluster) loadSegmentBatches(pd *partData, fsys fs, pdir string, base int64) (batches []*partBatch, truncated bool, err error) {
+// remove every later segment, truncate this one there, and return truncated.
+func (c *Cluster) loadSegmentBatches(pd *partData, fsys fs, pdir string, base int64, later []int64) (batches []*partBatch, truncated bool, err error) {
 	segPath := filepath.Join(pdir, segmentFileName(base))
 	raw, err := fsys.ReadFile(segPath)
 	if err != nil {
 		return nil, false, err
 	}
-	idxRaw, _ := fsys.ReadFile(filepath.Join(pdir, indexFileName(base)))
 	var lastModified int64
 	if info, err := fsys.Stat(segPath); err == nil {
 		lastModified = info.ModTime().UnixMilli()
@@ -1743,42 +1699,33 @@ func (c *Cluster) loadSegmentBatches(pd *partData, fsys fs, pdir string, base in
 		}
 	}
 
-	// Parse RecordBatch entries from segment file.
+	// Parse entries from the segment file.
 	pos := 0
-	batchIdx := 0
 	for {
-		// Need at least FirstOffset(8) + Length(4) = 12 bytes.
-		if pos+12 > len(raw) {
+		// Need at least the prefix, FirstOffset(8), and Length(4).
+		const minSize = batchPrefixSize + 12
+		if pos+minSize > len(raw) {
 			break
 		}
-		batchLength := int(binary.BigEndian.Uint32(raw[pos+8 : pos+12]))
+		batchLength := int(binary.BigEndian.Uint32(raw[pos+minSize-4 : pos+minSize]))
 		if batchLength < 0 || batchLength > 1<<30 {
 			break
 		}
-		batchSize := 12 + batchLength
-		if pos+batchSize > len(raw) {
+		entrySize := minSize + batchLength
+		if entrySize > len(raw)-pos { // pos+entrySize could overflow a 32-bit int
 			break
 		}
-		rb, err := decodeBatchRaw(raw[pos : pos+batchSize])
-		if err != nil {
+		entry := raw[pos : pos+entrySize]
+		rb, err := decodeBatchRaw(entry[batchPrefixSize:])
+		if err != nil || binary.LittleEndian.Uint32(entry) != batchPrefixSum(entry) {
 			break // corruption - truncate
-		}
-
-		// Read metadata from index file (if available). The stored
-		// maxEarlierTimestamp is not used: rebuildMaxTimestampMeta
-		// recomputes it once every segment is loaded.
-		var epoch int32
-		var inTx bool
-		idxOff := batchIdx * indexEntrySize
-		if idxOff+indexEntrySize <= len(idxRaw) {
-			epoch, _, inTx, _ = decodeIndexEntry(idxRaw[idxOff : idxOff+indexEntrySize])
 		}
 
 		batch := &partBatch{
 			RecordBatch: *rb,
-			nbytes:      batchSize,
-			epoch:       epoch,
-			inTx:        inTx,
+			nbytes:      entrySize - batchPrefixSize,
+			epoch:       rb.PartitionLeaderEpoch,
+			inTx:        entry[4]&1 != 0,
 		}
 		batches = append(batches, batch)
 		if seg != nil {
@@ -1787,8 +1734,7 @@ func (c *Cluster) loadSegmentBatches(pd *partData, fsys fs, pdir string, base in
 			seg.updateEpochRange(batch.epoch)
 			seg.updateMaxBatch(meta, pos == 0)
 		}
-		pos += batchSize
-		batchIdx++
+		pos += entrySize
 	}
 
 	size := len(raw)
@@ -1796,14 +1742,26 @@ func (c *Cluster) loadSegmentBatches(pd *partData, fsys fs, pdir string, base in
 		size = pos
 		c.cfg.logger.Logf(LogLevelWarn, "partition %s-%d segment %d: truncating %d corrupt bytes",
 			pd.t, pd.p, base, len(raw)-pos)
-		path := filepath.Join(pdir, segmentFileName(base))
-		if f, err := fsys.OpenFile(path, os.O_WRONLY, fileMode); err != nil {
-			c.cfg.logger.Logf(LogLevelWarn, "partition %s-%d segment %d: open for truncate: %v", pd.t, pd.p, base, err)
-		} else {
-			defer f.Close()
-			if err := f.Truncate(int64(pos)); err != nil {
-				c.cfg.logger.Logf(LogLevelWarn, "partition %s-%d segment %d: truncate: %v", pd.t, pd.p, base, err)
+		// We truncate last: if we crash before, the next load finds the
+		// bad batch again and removes the segments we did not.
+		for _, base := range later {
+			if err := fsys.Remove(filepath.Join(pdir, segmentFileName(base))); err != nil {
+				return nil, false, err
 			}
+		}
+		if err := fsys.Remove(filepath.Join(pdir, snapshotFile)); err != nil && !os.IsNotExist(err) {
+			return nil, false, err
+		}
+		if err := fsys.SyncDir(pdir); err != nil {
+			return nil, false, err
+		}
+		f, err := fsys.OpenFile(segPath, os.O_WRONLY, fileMode)
+		if err != nil {
+			return nil, false, err
+		}
+		defer f.Close()
+		if err := errors.Join(f.Truncate(int64(pos)), f.Sync()); err != nil {
+			return nil, false, err
 		}
 	}
 
@@ -1811,26 +1769,7 @@ func (c *Cluster) loadSegmentBatches(pd *partData, fsys fs, pdir string, base in
 		seg.size = int64(size)
 	}
 
-	// Truncate orphaned index entries that may remain from a prior
-	// crash where the index write succeeded but the segment did not.
-	expectedIdxBytes := int64(batchIdx * indexEntrySize)
-	if int64(len(idxRaw)) > expectedIdxBytes {
-		idxPath := filepath.Join(pdir, indexFileName(base))
-		if f, err := fsys.OpenFile(idxPath, os.O_WRONLY, fileMode); err == nil {
-			f.Truncate(expectedIdxBytes)
-			f.Close()
-		}
-	}
-
 	return batches, truncated, nil
-}
-
-// removeSegments removes the segment and index files of the given bases.
-func removeSegments(fsys fs, pdir string, bases []int64) {
-	for _, base := range bases {
-		fsys.Remove(filepath.Join(pdir, segmentFileName(base)))
-		fsys.Remove(filepath.Join(pdir, indexFileName(base)))
-	}
 }
 
 // loadPIDsLog loads the producers, and returns the prepare entry of each
@@ -2074,6 +2013,9 @@ func (c *Cluster) loadSeqWindows(fsys fs, dir string, replayed map[*partData]boo
 			continue
 		}
 
+		if int(w.Count) > len(w.Entries) || int(w.At) >= len(w.Entries) {
+			continue // corrupt; using the window would panic
+		}
 		pw := pidwindow{count: w.Count, at: w.At, seen: w.Seen, epoch: w.Epoch, nextSeq: w.NextSeq, lastTimestamp: w.LastTS}
 		for i, e := range w.Entries {
 			pw.entries[i] = pidEntry{firstSeq: e.FirstSeq, nextSeq: e.NextSeq, offset: e.Offset}
@@ -2087,28 +2029,24 @@ func (c *Cluster) loadSeqWindows(fsys fs, dir string, replayed map[*partData]boo
 // LIVE SYNC PERSIST HELPERS
 ///////////////////////////////
 
-// openSegmentFiles opens the active segment (O_RDWR for read+write) and
-// index file (O_WRONLY) for the last segment in pd.segments.
-func (c *Cluster) openSegmentFiles(pd *partData, pdir string) error {
-	base := pd.segments[len(pd.segments)-1].base
-	segPath := filepath.Join(pdir, segmentFileName(base))
+// openSegmentFile opens the active segment, the last in pd.segments, for
+// reading and writing.
+func (c *Cluster) openSegmentFile(pd *partData, pdir string) error {
+	seg := &pd.segments[len(pd.segments)-1]
+	segPath := filepath.Join(pdir, segmentFileName(seg.base))
 	sf, err := c.fs.OpenFile(segPath, os.O_CREATE|os.O_APPEND|os.O_RDWR, fileMode)
 	if err != nil {
 		return err
 	}
-	idxPath := filepath.Join(pdir, indexFileName(base))
-	idxF, err := c.fs.OpenFile(idxPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, fileMode)
+	err = c.fs.SyncDir(pdir) // the file may be new
+	if info, serr := c.fs.Stat(segPath); serr == nil && info.Size() > seg.size {
+		err = errors.Join(err, sf.Truncate(seg.size)) // a failed write we could not truncate
+	}
 	if err != nil {
 		sf.Close()
 		return err
 	}
-	if err := c.fs.SyncDir(pdir); err != nil { // the files may be new
-		sf.Close()
-		idxF.Close()
-		return err
-	}
 	pd.activeSegFile = sf
-	pd.activeIdxFile = idxF
 	return nil
 }
 
@@ -2136,7 +2074,7 @@ func (c *Cluster) persistBatchToSegment(pd *partData, b *partBatch) int64 {
 			c.cfg.logger.Logf(LogLevelWarn, "persist batch mkdir %s: %v", pdir, err)
 			return -1
 		}
-		if err := c.openSegmentFiles(pd, pdir); err != nil {
+		if err := c.openSegmentFile(pd, pdir); err != nil {
 			c.cfg.logger.Logf(LogLevelWarn, "persist batch open %s-%d: %v", pd.t, pd.p, err)
 			return -1
 		}
@@ -2145,42 +2083,41 @@ func (c *Cluster) persistBatchToSegment(pd *partData, b *partBatch) int64 {
 	// Roll the segment if needed.
 	active := &pd.segments[len(pd.segments)-1]
 	if active.size >= c.segmentBytes(pd.t) {
+		// If the fsync fails, we keep the segment open so that the next
+		// batch, or Close, tries again.
+		if err := pd.activeSegFile.Sync(); err != nil {
+			c.cfg.logger.Logf(LogLevelWarn, "persist batch roll %s-%d: %v", pd.t, pd.p, err)
+			return -1
+		}
 		active.endOff = b.FirstOffset
-		pd.closeActiveFiles(true)
+		pd.closeActiveFiles(false)
 		pd.segments = append(pd.segments, segmentInfo{base: b.FirstOffset})
-		if err := c.openSegmentFiles(pd, pdir); err != nil {
+		if err := c.openSegmentFile(pd, pdir); err != nil {
 			c.cfg.logger.Logf(LogLevelWarn, "persist batch open %s-%d: %v", pd.t, pd.p, err)
 			return -1
 		}
 		active = &pd.segments[len(pd.segments)-1]
 	}
 
-	// Write RecordBatch to segment file, then index entry.
 	segPos := active.size
 	bp := encodeBatch(b)
 	defer func() { *bp = (*bp)[:0]; batchPool.Put(bp) }()
-	batchSize := int64(len(*bp))
 	_, segErr := pd.activeSegFile.Write(*bp)
-	if segErr == nil {
-		idx := encodeIndexEntry(b.epoch, b.maxEarlierTimestamp, b.inTx)
-		_, segErr = pd.activeIdxFile.Write(idx[:])
-	}
 	// With SyncWrites, fsync every batch for immediate durability, and a
 	// batch we cannot fsync fails as one we cannot write. Without it, we
 	// fsync a segment when it rolls, when compaction rewrites it, and at
 	// Close: a crash keeps every write, and power loss can lose recent ones.
 	if segErr == nil && c.cfg.syncWrites {
-		segErr = errors.Join(pd.activeSegFile.Sync(), pd.activeIdxFile.Sync())
+		segErr = pd.activeSegFile.Sync()
 	}
 	if segErr != nil {
 		c.cfg.logger.Logf(LogLevelWarn, "persist batch %s-%d: %v", pd.t, pd.p, segErr)
 		pd.activeSegFile.Truncate(active.size)
-		pd.activeIdxFile.Truncate(int64(len(active.index)) * indexEntrySize)
-		pd.closeActiveFiles(false)
+		pd.closeActiveFiles(true) // Close no longer has the file to fsync
 		return -1
 	}
 
-	active.size += batchSize
+	active.size += int64(len(*bp))
 	return segPos
 }
 
