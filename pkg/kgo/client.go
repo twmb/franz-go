@@ -2959,7 +2959,7 @@ type sharder interface {
 	//
 	// This takes the last error if the request is being retried. A sharder
 	// splits a batched request after errBrokerTooOld, and skips cached
-	// metadata after a dial error because the cached leader is down.
+	// metadata if the last try could not reach the cached leader.
 	shard(context.Context, kmsg.Request, error) ([]issueShard, bool, error)
 
 	// onResp is called on a successful response to investigate the
@@ -3009,7 +3009,7 @@ func (cl *Client) handleShardedReq(ctx context.Context, req kmsg.Request) ([]Res
 	case *kmsg.DescribeLogDirsRequest:
 		sharder = &describeLogDirsSharder{cl}
 	case *kmsg.DeleteGroupsRequest:
-		sharder, byCoordinator = &deleteGroupsSharder{cl}, true
+		sharder, byCoordinator = &deleteGroupsSharder{Client: cl}, true
 	case *kmsg.IncrementalAlterConfigsRequest:
 		sharder = &incrementalAlterConfigsSharder{cl}
 	case *kmsg.DescribeProducersRequest:
@@ -3114,9 +3114,15 @@ func (cl *Client) handleShardedReq(ctx context.Context, req kmsg.Request) ([]Res
 				tries++
 
 				var br *broker
+				var leaderRemoved bool
 				err := myIssue.err
 				if err == nil && !myIssue.any {
 					br, err = cl.brokerOrErr(ctx, myIssue.broker, errUnknownBroker)
+					// While we run, a metadata update can remove the
+					// leader from cl.brokers after the sharder loaded
+					// the leader and before brokerOrErr. The retry loads
+					// the new leader.
+					leaderRemoved = byLeader && errors.Is(err, errUnknownBroker)
 				} else if err == nil {
 					// Only consume an any-broker rotation slot for
 					// shards that actually go to any broker.
@@ -3127,7 +3133,7 @@ func (cl *Client) handleShardedReq(ctx context.Context, req kmsg.Request) ([]Res
 						}
 					}
 				}
-				if err != nil && !byCoordinator {
+				if err != nil && !byCoordinator && !leaderRemoved {
 					addShard(shard(nil, myIssue.req, nil, err)) // failure to load a broker is a failure to issue a request
 					return
 				}
@@ -3135,7 +3141,9 @@ func (cl *Client) handleShardedReq(ctx context.Context, req kmsg.Request) ([]Res
 				var resp kmsg.Response
 				var retryErr error
 				var errIsFromResp bool
-				if err != nil {
+				if leaderRemoved {
+					retryErr = errChosenBrokerDead // errUnknownBroker is not retryable
+				} else if err != nil {
 					retryErr = cl.parseCoordinatorLoadErr(err)
 				} else {
 					resp, err = br.waitResp(reqCtx, myIssue.req)
@@ -3144,6 +3152,10 @@ func (cl *Client) handleShardedReq(ctx context.Context, req kmsg.Request) ([]Res
 						if _, ok := errors.AsType[*kerr.Error](err); ok {
 							errIsFromResp = true
 						}
+					} else if del, ok := sharder.(*deleteGroupsSharder); ok && !isAnyDialErr(err) {
+						// We may have lost the reply after Kafka
+						// deleted every group in the request.
+						del.markMaybeDeleted(myIssue.req.(*kmsg.DeleteGroupsRequest).Groups...)
 					}
 					retryErr = err
 					if (byCoordinator || byLeader) && !myIssue.any {
@@ -3180,7 +3192,7 @@ func (cl *Client) handleShardedReq(ctx context.Context, req kmsg.Request) ([]Res
 				// If we retry at all, we need to clear `avoidBroker` in
 				// case it's already set. however, if we *do* need to retry
 				// on a different broker, then we set it.
-				if avoidBroker != -1 && br.meta.NodeID == avoidBroker {
+				if avoidBroker != -1 && br != nil && br.meta.NodeID == avoidBroker {
 					shouldRetryNext = false
 				}
 				avoidBroker = -1
@@ -3628,7 +3640,7 @@ func (cl *listOffsetsSharder) shard(ctx context.Context, kreq kmsg.Request, last
 	for _, topic := range req.Topics {
 		need = append(need, topic.Topic)
 	}
-	mapping, err := cl.resolveTopicMeta(ctx, need, !isAnyDialErr(lastErr), 0)
+	mapping, err := cl.resolveTopicMeta(ctx, need, !leaderUnreachable(lastErr), 0)
 	if err != nil {
 		return nil, false, err
 	}
@@ -4296,7 +4308,7 @@ func (cl *deleteRecordsSharder) shard(ctx context.Context, kreq kmsg.Request, la
 	for _, topic := range req.Topics {
 		need = append(need, topic.Topic)
 	}
-	mapping, err := cl.resolveTopicMeta(ctx, need, !isAnyDialErr(lastErr), 0)
+	mapping, err := cl.resolveTopicMeta(ctx, need, !leaderUnreachable(lastErr), 0)
 	if err != nil {
 		return nil, false, err
 	}
@@ -4417,7 +4429,7 @@ func (cl *offsetForLeaderEpochSharder) shard(ctx context.Context, kreq kmsg.Requ
 	for _, topic := range req.Topics {
 		need = append(need, topic.Topic)
 	}
-	mapping, err := cl.resolveTopicMeta(ctx, need, !isAnyDialErr(lastErr), 0)
+	mapping, err := cl.resolveTopicMeta(ctx, need, !leaderUnreachable(lastErr), 0)
 	if err != nil {
 		return nil, false, err
 	}
@@ -4742,7 +4754,7 @@ func (cl *writeTxnMarkersSharder) shard(ctx context.Context, kreq kmsg.Request, 
 			need = append(need, topic.Topic)
 		}
 	}
-	mapping, err := cl.resolveTopicMeta(ctx, need, !isAnyDialErr(lastErr), 0)
+	mapping, err := cl.resolveTopicMeta(ctx, need, !leaderUnreachable(lastErr), 0)
 	if err != nil {
 		return nil, false, err
 	}
@@ -5300,7 +5312,28 @@ func (*describeLogDirsSharder) merge(sresps []ResponseShard) (kmsg.Response, err
 }
 
 // handles sharding DeleteGroupsRequest
-type deleteGroupsSharder struct{ *Client }
+type deleteGroupsSharder struct {
+	*Client
+
+	// Kafka can delete a group and still fail the request, such as if
+	// replicating the delete times out. We can also lose the reply after
+	// Kafka deletes the group. In both cases, a retry fails with
+	// GROUP_ID_NOT_FOUND. onResp reads maybeDeleted to answer such a group
+	// as deleted, even if the group never existed.
+	mu           xsync.Mutex
+	maybeDeleted map[string]bool
+}
+
+func (cl *deleteGroupsSharder) markMaybeDeleted(groups ...string) {
+	cl.mu.Lock()
+	defer cl.mu.Unlock()
+	if cl.maybeDeleted == nil {
+		cl.maybeDeleted = make(map[string]bool)
+	}
+	for _, group := range groups {
+		cl.maybeDeleted[group] = true
+	}
+}
 
 func (cl *deleteGroupsSharder) shard(ctx context.Context, kreq kmsg.Request, _ error) ([]issueShard, bool, error) {
 	req := kreq.(*kmsg.DeleteGroupsRequest)
@@ -5318,6 +5351,15 @@ func (cl *deleteGroupsSharder) onResp(_ context.Context, _ kmsg.Request, kresp k
 	for i := range resp.Groups {
 		group := &resp.Groups[i]
 		err := kerr.ErrorForCode(group.ErrorCode)
+		if kerr.IsRetriable(err) {
+			cl.markMaybeDeleted(group.Group)
+		} else if errors.Is(err, kerr.GroupIDNotFound) {
+			cl.mu.Lock()
+			if cl.maybeDeleted[group.Group] {
+				group.ErrorCode, group.ErrorMessage, err = 0, nil, nil
+			}
+			cl.mu.Unlock()
+		}
 		cl.maybeDeleteStaleCoordinator(group.Group, coordinatorTypeGroup, err)
 		onRespShardErr(&retErr, err)
 	}
@@ -5430,7 +5472,7 @@ func (cl *describeProducersSharder) shard(ctx context.Context, kreq kmsg.Request
 	for _, topic := range req.Topics {
 		need = append(need, topic.Topic)
 	}
-	mapping, err := cl.resolveTopicMeta(ctx, need, !isAnyDialErr(lastErr), 0)
+	mapping, err := cl.resolveTopicMeta(ctx, need, !leaderUnreachable(lastErr), 0)
 	if err != nil {
 		return nil, false, err
 	}
