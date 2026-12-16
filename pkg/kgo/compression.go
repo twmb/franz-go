@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/bits"
 	"runtime"
 	"slices"
 	"sync"
@@ -193,23 +194,31 @@ out:
 			c.gzPool = sync.Pool{New: func() any { c, _ := gzip.NewWriterLevel(nil, level); return c }}
 		case CodecSnappy: // (no pool needed for snappy)
 		case CodecLz4:
-			level := max(codec.level, 0)
-			fn := func() any { return lz4.NewWriter(new(bytes.Buffer)) }
+			// We use 1MiB blocks rather than the 4MiB default: an lz4
+			// writer and reader each allocate two buffers of the block
+			// size, and a batch of the default ProducerBatchMaxBytes
+			// fits in one block.
+			opts := []lz4.Option{lz4.BlockSizeOption(lz4.Block1Mb)}
+			level := lz4.CompressionLevelOption(lz4.CompressionLevel(max(codec.level, 0)))
 			w := lz4.NewWriter(new(bytes.Buffer))
-			if err := w.Apply(lz4.CompressionLevelOption(lz4.CompressionLevel(level))); err == nil {
-				fn = func() any {
-					w := lz4.NewWriter(new(bytes.Buffer))
-					w.Apply(lz4.CompressionLevelOption(lz4.CompressionLevel(level)))
-					return w
-				}
+			if err := w.Apply(level); err == nil {
+				opts = append(opts, level)
 			}
 			w.Close()
-			c.lz4Pool = sync.Pool{New: fn}
+			c.lz4Pool = sync.Pool{New: func() any {
+				w := lz4.NewWriter(new(bytes.Buffer))
+				w.Apply(opts...)
+				return w
+			}}
 		case CodecZstd:
 			opts := []zstd.EOption{
 				zstd.WithWindowSize(64 << 10),
 				zstd.WithEncoderConcurrency(1),
 				zstd.WithZeroFrames(true),
+				// The history buffer is at least 1MiB by default,
+				// whatever the window size. With lower memory and our
+				// 64KiB window, the buffer is 192KiB.
+				zstd.WithLowerEncoderMem(true),
 			}
 			fn := func() any {
 				zstdEnc, _ := zstd.NewWriter(nil, opts...)
@@ -544,6 +553,7 @@ func (d *decompressor) Decompress(src []byte, codecType CompressionCodecType) (_
 	// and the fresh allocation is what we return: it is not shared with
 	// anything, so there is nothing to clone.
 	var lim *io.LimitedReader
+	var reserve int
 	switch codecType {
 	case CodecSnappy:
 		return decompressSnappy(dst, src, max)
@@ -557,6 +567,7 @@ func (d *decompressor) Decompress(src []byte, codecType CompressionCodecType) (_
 			return nil, err
 		}
 		lim = &ungz.lim
+		reserve = gzipReserve(src, max)
 	case CodecLz4:
 		unlz4 := d.unlz4Pool.Get().(*lz4Decoder)
 		defer d.unlz4Pool.Put(unlz4)
@@ -572,7 +583,7 @@ func (d *decompressor) Decompress(src []byte, codecType CompressionCodecType) (_
 	// before the deferred Put.
 	if userPooled {
 		out := bytes.NewBuffer(dst)
-		if err := readBounded(out, lim, max); err != nil {
+		if err := readBounded(out, lim, reserve, max); err != nil {
 			return nil, err
 		}
 		return out.Bytes(), nil
@@ -580,16 +591,51 @@ func (d *decompressor) Decompress(src []byte, codecType CompressionCodecType) (_
 	out := byteBuffers.Get().(*bytes.Buffer)
 	out.Reset()
 	defer byteBuffers.Put(out)
-	if err := readBounded(out, lim, max); err != nil {
+	if err := readBounded(out, lim, reserve, max); err != nil {
 		return nil, err
 	}
 	return slices.Clone(out.Bytes()), nil
 }
 
+// A gzip stream ends with the decompressed length of its last member, mod
+// 2^32. We reserve that much, but the length is only a hint, so we cap it
+// at `max` and at the most that src can decompress to. We add
+// bytes.MinRead because ReadFrom grows the buffer again when fewer bytes
+// than that are free.
+func gzipReserve(src []byte, max int) int {
+	// Deflate can say "repeat up to 258 earlier bytes" in two bits, and
+	// nothing in deflate is denser, so one compressed byte decompresses
+	// to at most 4*258 = 1032 bytes.
+	const maxDeflateRatio = 1032
+	if len(src) < 4 {
+		return 0
+	}
+	n := int64(binary.LittleEndian.Uint32(src[len(src)-4:])) + bytes.MinRead
+	// n is under 2^33, so capping the length at n keeps the product from
+	// overflowing and changes no result.
+	most := maxDeflateRatio * min(int64(len(src)), n)
+	return int(min(n, most, int64(max)))
+}
+
 // readBounded streams lim into out, rejecting more than max bytes. We call
 // ReadFrom directly rather than io.Copy so that a stack allocated out does
 // not escape through the io.Writer interface.
-func readBounded(out *bytes.Buffer, lim *io.LimitedReader, max int) error {
+//
+// A bytes.Buffer panics with ErrTooLarge when it cannot grow. With max at
+// most math.MaxInt32, only a 32 bit build can hit the panic, for a batch
+// near a 1GiB max, before we can check max. We return ErrMaxDecompress
+// rather than panic.
+func readBounded(out *bytes.Buffer, lim *io.LimitedReader, reserve, max int) (err error) {
+	if bits.UintSize == 32 {
+		defer func() {
+			if r := recover(); r == bytes.ErrTooLarge {
+				err = ErrMaxDecompress
+			} else if r != nil {
+				panic(r)
+			}
+		}()
+	}
+	out.Grow(reserve)
 	lim.N = int64(max) + 1
 	if n, err := out.ReadFrom(lim); err != nil {
 		return err
