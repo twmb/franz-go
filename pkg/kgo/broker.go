@@ -1720,6 +1720,14 @@ func (cxn *brokerCxn) writeConn(
 	timeToWrite = readEnqueue.Sub(writeStart)
 	ctxInterrupted := stop()
 	if writeErr != nil {
+		// The broker cannot decrypt an alert after a failed write, but
+		// tls.Conn.Close still writes an alert, and can wait 5s for space
+		// in the kernel's send queue. All callers kill the connection
+		// next, so we close the inner conn here and the alert fails
+		// immediately.
+		if t, ok := cxn.conn.(*tls.Conn); ok {
+			t.NetConn().Close()
+		}
 		if cxn.cl.ctx.Err() != nil {
 			writeErr = ErrClientClosed
 		} else if ctxInterrupted && ctx.Err() != nil {
