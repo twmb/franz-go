@@ -43,7 +43,7 @@ jobs:
     if: github.repository == 'twmb/franz-go'
     runs-on: ubuntu-latest
     name: "test kfake"
-    container: golang:latest
+    container: mirror.gcr.io/library/golang:latest
     steps:
       - uses: actions/checkout@v4
       - run: cd pkg/kfake && GOWORK=off go build ./... && go work init . ../.. ../kadm ../kmsg && go test ./... && go test -race ./... && GOARCH=386 go test -run TestReadEntries .
@@ -52,7 +52,7 @@ jobs:
     if: github.repository == 'twmb/franz-go'
     runs-on: ubuntu-latest
     name: "test sr"
-    container: golang:latest
+    container: mirror.gcr.io/library/golang:latest
     steps:
       - uses: actions/checkout@v4
       - run: cd pkg/sr && go work init ../.. . && go test ./... && go test -race ./...
@@ -61,7 +61,7 @@ jobs:
     if: github.repository == 'twmb/franz-go'
     runs-on: ubuntu-latest
     name: "test kadm"
-    container: golang:latest
+    container: mirror.gcr.io/library/golang:latest
     steps:
       - uses: actions/checkout@v4
       - run: cd pkg/kadm && go work init ../.. . ../kmsg && go test ./... && go test -race ./...
@@ -70,7 +70,7 @@ jobs:
     if: github.repository == 'twmb/franz-go'
     runs-on: ubuntu-latest
     name: "test kmsg"
-    container: golang:latest
+    container: mirror.gcr.io/library/golang:latest
     steps:
       - uses: actions/checkout@v4
       - run: cd pkg/kmsg && go test ./... && go test -race ./...
@@ -79,7 +79,7 @@ jobs:
     if: github.repository == 'twmb/franz-go'
     runs-on: ubuntu-latest
     name: "test plugins and examples"
-    container: golang:latest
+    container: mirror.gcr.io/library/golang:latest
     steps:
       - uses: actions/checkout@v4
       - run: for d in plugin/*/; do (cd $d && go work init ../.. . && go test ./... && go test -race ./...) || exit 1; done
@@ -91,7 +91,7 @@ jobs:
     # https://github.com/actions/runner-images/issues/14790.
     runs-on: ${{ matrix.goarch && 'ubuntu-24.04' || 'ubuntu-latest' }}
     name: "integration test kfake ${{ matrix.version }}${{ matrix.data-dir && ' (persist)' || '' }}${{ matrix.goarch && format(' ({0})', matrix.goarch) || '' }}"
-    container: golang:latest
+    container: mirror.gcr.io/library/golang:latest
     strategy:
       fail-fast: false
       matrix:
@@ -147,9 +147,9 @@ jobs:
             | sed -n 's|.*href="\([0-9]*\.[0-9]*\.[0-9]*-rc[0-9]*\)/".*|\1|p' \
             | sort -V | tail -1 || true)
           VER=${RC%-rc*}
-          MATRIX='[{"name":"","image":"apache/kafka:latest","rc":""}]'
+          MATRIX='[{"name":"","image":"mirror.gcr.io/apache/kafka:latest","rc":""}]'
           if [ -n "$RC" ] && [ "$VER" != "$REL" ] && [ "$(printf '%s\n%s\n' "$REL" "$VER" | sort -V | tail -1)" = "$VER" ]; then
-            MATRIX="[{\"name\":\"\",\"image\":\"apache/kafka:latest\",\"rc\":\"\"},{\"name\":\" $RC\",\"image\":\"kafka:$RC\",\"rc\":\"$RC\"}]"
+            MATRIX="[{\"name\":\"\",\"image\":\"mirror.gcr.io/apache/kafka:latest\",\"rc\":\"\"},{\"name\":\" $RC\",\"image\":\"kafka:$RC\",\"rc\":\"$RC\"}]"
           fi
           echo "release ${REL:-unknown}, release candidate ${RC:-none}: $MATRIX"
           echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
@@ -266,16 +266,16 @@ jobs:
     if: github.repository == 'twmb/franz-go'
     runs-on: ubuntu-latest
     name: "integration test kafka 3.8"
-    container: golang:latest
+    container: mirror.gcr.io/library/golang:latest
     services:
       zookeeper:
-        image: bitnamilegacy/zookeeper:latest
+        image: mirror.gcr.io/bitnamilegacy/zookeeper:latest
         ports:
           - 2181:2181
         env:
           ALLOW_ANONYMOUS_LOGIN: yes
       kafka:
-        image: bitnamilegacy/kafka:3.8
+        image: mirror.gcr.io/bitnamilegacy/kafka:3.8
         ports:
           - 9092:9092
         env:
@@ -296,10 +296,10 @@ jobs:
     if: github.repository == 'twmb/franz-go'
     runs-on: ubuntu-latest
     name: "integration test redpanda"
-    container: golang:latest
+    container: mirror.gcr.io/library/golang:latest
     services:
       redpanda:
-        image: redpandadata/redpanda
+        image: mirror.gcr.io/redpandadata/redpanda
         ports:
           - 9092:9092
         env:

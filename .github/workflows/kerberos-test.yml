@@ -66,7 +66,7 @@ jobs:
           cat > ${{ github.workspace }}/docker-compose.yml << 'EOF'
           services:
             kdc:
-              image: gcavalcante8808/krb5-server
+              image: mirror.gcr.io/gcavalcante8808/krb5-server
               hostname: kdc
               ports:
                 - "88:88"
@@ -85,7 +85,7 @@ jobs:
                 retries: 10
 
             kafka:
-              image: apache/kafka:latest
+              image: mirror.gcr.io/apache/kafka:latest
               hostname: kafka
               depends_on:
                 kdc:
