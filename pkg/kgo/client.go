@@ -755,6 +755,7 @@ func (cl *Client) PurgeTopicsFromClient(topics ...string) {
 					delete(cl.metaCache.byID, ct.id)
 				}
 				delete(cl.metaCache.topics, t)
+				cl.metaCache.allAt = time.Time{}
 			}
 		}
 		cl.metaCache.mu.Unlock()
@@ -3322,6 +3323,7 @@ func (cl *Client) maybeDeleteCachedMeta(unknownTopic bool, ts ...string) (should
 		ct, exists := cl.metaCache.topics[t]
 		if exists && (min == 0 || now.Sub(ct.when) > min) {
 			shouldRetry = true
+			cl.metaCache.allAt = time.Time{}
 			delete(cl.metaCache.topics, t)
 			if ct.id != noID {
 				delete(cl.metaCache.byID, ct.id)
@@ -3543,6 +3545,9 @@ func (cl *Client) storeCachedMeta(req *kmsg.MetadataRequest, meta *kmsg.Metadata
 			}
 			if when.Sub(ct.when) > cl.cfg.metadataMinAge {
 				delete(cl.metaCache.topics, topic)
+				if !all {
+					cl.metaCache.allAt = time.Time{}
+				}
 				if ct.id != noID {
 					delete(cl.metaCache.byID, ct.id)
 				}

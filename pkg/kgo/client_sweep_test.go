@@ -177,9 +177,10 @@ func TestStoreCachedMetaEviction(t *testing.T) {
 		{"broker only request", mkreq(), true, true},
 		{"targeted fetch of another topic", mkreq("bar"), false, true},
 		{"interested request for another topic", mkreq("bar"), true, false},
+		{"all topics", new(kmsg.MetadataRequest), true, false},
 	} {
 		cl := &Client{cfg: defaultCfg()}
-		cl.storeCachedMeta(mkreq("foo"), foo(), true, nil)
+		cl.storeCachedMeta(new(kmsg.MetadataRequest), foo(), true, nil)
 
 		// Age the entry past metadataMinAge; a fresh entry is never
 		// pruned.
@@ -199,9 +200,22 @@ func TestStoreCachedMetaEviction(t *testing.T) {
 
 		cl.metaCache.mu.Lock()
 		_, got := cl.metaCache.topics["foo"]
+		hasAll := !cl.metaCache.allAt.IsZero()
 		cl.metaCache.mu.Unlock()
 		if got != test.exp {
 			t.Errorf("%s: foo cached = %v, expected %v", test.name, got, test.exp)
 		}
+		// If we evict a topic, we no longer have all topics, unless we
+		// evict because a response for all topics did not have the topic.
+		if exp := test.exp || test.req.Topics == nil; hasAll != exp {
+			t.Errorf("%s: all topics cached = %v, expected %v", test.name, hasAll, exp)
+		}
+	}
+
+	cl := &Client{cfg: defaultCfg()}
+	cl.storeCachedMeta(new(kmsg.MetadataRequest), foo(), true, nil)
+	cl.maybeDeleteCachedMeta(false, "foo")
+	if !cl.metaCache.allAt.IsZero() {
+		t.Error("all topics are still cached after deleting foo")
 	}
 }

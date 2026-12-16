@@ -2285,6 +2285,26 @@ func TestRequestCachedMetadata(t *testing.T) {
 			t.Fatalf("expected topic1, got %v", resp.Topics)
 		}
 	})
+
+	// Ensure a request for all topics is not served from a cache that a
+	// topic was deleted from.
+	t.Run("AllTopicsAfterPurge", func(t *testing.T) {
+		defer metadataRequests.Store(0)
+		all := kmsg.NewPtrMetadataRequest()
+		all.Topics = nil
+		before, err := cl.RequestCachedMetadata(ctx, all, 5*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cl.PurgeTopicsFromClient("topic1")
+		after, err := cl.RequestCachedMetadata(ctx, all, 5*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(after.Topics) != len(before.Topics) {
+			t.Errorf("%d topics after a purge, want %d", len(after.Topics), len(before.Topics))
+		}
+	})
 }
 
 // Ensure every leader RequestCachedMetadata returns is in its Brokers, that
