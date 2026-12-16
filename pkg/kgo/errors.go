@@ -33,6 +33,11 @@ func isRetryableBrokerErr(err error) bool {
 	if err == nil {
 		return false
 	}
+	// Before the os.SyscallError check below, which does not retry a
+	// failed dial that Authenticate's error can wrap.
+	if _, ok := errors.AsType[*errSASLAuthenticate](err); ok {
+		return true
+	}
 	// https://github.com/golang/go/issues/45729
 	//
 	// Temporary is relatively useless. We will still check for the
@@ -92,9 +97,7 @@ func isRetryableBrokerErr(err error) bool {
 	// netErr=false, insta-failing buffered records on a transient
 	// network event.
 	if errors.Is(err, net.ErrClosed) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-		// If the FIRST read is EOF, that is usually not a good sign,
-		// often it's from bad SASL. We err on the side of pessimism
-		// and do not retry.
+		// If the FIRST read is EOF, that is often from bad TLS or SASL.
 		if ee, ok := errors.AsType[*ErrFirstReadEOF](err); ok && !ee.retry {
 			return false
 		}
@@ -137,6 +140,18 @@ func isRetryableBrokerErr(err error) bool {
 func isDialNonTimeoutErr(err error) bool {
 	ne, ok := errors.AsType[*net.OpError](err)
 	return ok && ne.Op == "dial" && !ne.Timeout()
+}
+
+func isNetworkErr(err error) bool {
+	return isRetryableBrokerErr(err) || isDialNonTimeoutErr(err)
+}
+
+func isRetryableMetadataErr(err error) bool {
+	return kerr.IsRetriable(err) || errors.Is(err, errMissingMetadataPartition)
+}
+
+func isFatalMetadataErr(err error) bool {
+	return err != nil && !isNetworkErr(err) && !isRetryableMetadataErr(err)
 }
 
 func isAnyDialErr(err error) bool {
@@ -328,10 +343,12 @@ var (
 
 // ErrFirstReadEOF is returned for responses that immediately error with
 // io.EOF. This is the client's guess as to why a read from a broker is
-// failing with io.EOF. Two cases are currently handled,
+// failing with io.EOF. Three cases are currently handled,
 //
 //   - When the client is using TLS but brokers are not, brokers close
 //     connections immediately because the incoming request looks wrong.
+//   - When brokers require TLS but the client is not using it, brokers close
+//     connections immediately during api versions negotiation.
 //   - When SASL is required but missing, brokers close connections immediately.
 //
 // There may be other reasons that an immediate io.EOF is encountered (perhaps
@@ -356,6 +373,12 @@ func (e *errProducerIDLoadFail) Error() string {
 
 func (e *errProducerIDLoadFail) Unwrap() error { return e.err }
 
+// Marks an Authenticate error as retryable.
+type errSASLAuthenticate struct{ err error }
+
+func (e *errSASLAuthenticate) Error() string { return e.err.Error() }
+func (e *errSASLAuthenticate) Unwrap() error { return e.err }
+
 const (
 	firstReadDial uint8 = iota
 	firstReadTLS
@@ -363,6 +386,9 @@ const (
 )
 
 func (e *ErrFirstReadEOF) Error() string {
+	if e.retry {
+		return "broker closed a new connection immediately, which often happens while the broker is restarting"
+	}
 	switch e.kind {
 	case firstReadDial:
 		return "broker closed the connection immediately after a dial, which often happens if the client is using TLS when the broker is not expecting it: is TLS misconfigured on the client or the broker?"

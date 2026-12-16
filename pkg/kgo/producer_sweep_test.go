@@ -5,9 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
+	"os"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -33,9 +37,9 @@ func batchPromisesLen(cl *Client) int {
 //
 //  1. The bound holds: a TryProduce failure spin-loop plateaus the ring at
 //     exactly maxLen (the spinner parks); it must not push past it.
-//  2. Internal pushes never park: purgeTopics/failBufferedRecords push under
-//     topicsMu+unknownTopicsMu, storePartitionsUpdate under unknownTopicsMu,
-//     and recBuf failure paths under recBuf.mu. The promise worker is the
+//  2. Internal pushes never park: purgeTopics pushes under
+//     topicsMu+unknownTopicsMu, failBufferedRecords and storePartitionsUpdate
+//     under unknownTopicsMu, and recBuf failure paths under recBuf.mu. The promise worker is the
 //     ring's only drainer and re-enters those locks through user promises,
 //     so a parked lock-holder deadlocks the client. Internal pushes are
 //     bounded by the max-buffered admission instead, so forcing them does
@@ -657,5 +661,184 @@ func TestAuditFlushWokenByBlockedProduceCancel(t *testing.T) {
 			t.Fatalf("iteration %d: Flush hung after a blocked produce was canceled - lost wakeup on the drainBuffered cancel path", i)
 		}
 		<-produceDone
+	}
+}
+
+// A fatal metadata error (a dial returning io.EOF, as with the wrong TLS
+// setting) fails buffered records and reaches polls once it has lasted
+// MetadataMinAge. A network error (a refused dial) never does, and restarts
+// the count.
+func TestFatalMetadataErrFailsRecords(t *testing.T) {
+	t.Parallel()
+	refused := &net.OpError{Op: "dial", Err: os.NewSyscallError("connect", syscall.ECONNREFUSED)}
+	eof := func(time.Duration) error { return io.EOF }
+	const minAge = 5 * time.Second // MetadataMinAge's default
+	lasted := [2]time.Duration{minAge, 2 * minAge}
+	restarted := [2]time.Duration{7500*time.Millisecond + minAge, time.Minute}
+	for _, tc := range []struct {
+		name    string
+		opts    []Opt
+		dialErr func(sinceStart time.Duration) error
+		fail    map[string][2]time.Duration // topic => its record fails at or after [0] and before [1]; zero means never
+	}{
+		{"fatal", []Opt{ConsumeTopics("t")}, eof, map[string][2]time.Duration{"K": lasted, "U": lasted}},
+		{"fatal, MetadataMinAge(2s)", []Opt{MetadataMinAge(2 * time.Second)}, eof, map[string][2]time.Duration{"K": {2 * time.Second, 4 * time.Second}, "U": {2 * time.Second, 4 * time.Second}}},
+		{"fatal, RecordRetries(0)", []Opt{RecordRetries(0)}, eof, map[string][2]time.Duration{"U": {0, time.Second}}},
+		{"refused", nil, func(time.Duration) error { return refused }, map[string][2]time.Duration{"K": {}, "U": {}}},
+		// A regex consumer also names U in its own request; one failed
+		// update is one try, so U's record outlasts the first update.
+		{"refused, regex, RecordRetries(1)", []Opt{ConsumeTopics("^x$"), ConsumeRegex(), RecordRetries(1)}, func(time.Duration) error { return refused }, map[string][2]time.Duration{"U": {time.Second, time.Minute}}},
+		{"refused between fatal", nil, func(d time.Duration) error {
+			if d >= 2500*time.Millisecond && d < 7500*time.Millisecond {
+				return refused
+			}
+			return io.EOF
+		}, map[string][2]time.Duration{"K": restarted, "U": restarted}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				cl, err := NewClient(append([]Opt{
+					SeedBrokers("127.0.0.1:1"),
+					Dialer(func(context.Context, string, string) (net.Conn, error) { return nil, tc.dialErr(time.Since(start)) }),
+					DisableIdempotentWrite(), // without idempotency, the loaded topic's records can fail once the error has lasted
+				}, tc.opts...)...)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer cl.Close()
+
+				// A loaded topic K with one partition on a sink for a
+				// broker the client does not know, so produce requests
+				// never leave and K's records stay buffered.
+				tp := metadataPartition{
+					topic:  "K",
+					leader: 1,
+					sns:    sinkAndSource{sink: cl.newSink(1)},
+				}.newPartition(cl, partitionKindProduce)
+				tp.records.sink.addRecBuf(tp.records)
+				p := &cl.producer
+				p.topics.storeTopics([]string{"K"})
+				p.topics.load()["K"].v.Store(&topicPartitionsData{
+					topic:              "K",
+					partitions:         []*topicPartition{tp},
+					writablePartitions: []*topicPartition{tp},
+				})
+
+				type result struct {
+					at  time.Duration
+					err error
+				}
+				// The client's first metadata request fails before we
+				// produce, so U's first try is the update that the
+				// produce triggers.
+				synctest.Wait()
+				results := make(map[string]chan result)
+				for topic := range tc.fail {
+					c := make(chan result, 1)
+					results[topic] = c
+					cl.Produce(context.Background(), &Record{Topic: topic, Value: []byte("v")}, func(_ *Record, err error) {
+						c <- result{time.Since(start), err}
+					})
+				}
+				time.Sleep(time.Minute)
+
+				for topic, want := range tc.fail {
+					var r result
+					select {
+					case r = <-results[topic]:
+					default:
+						if want != [2]time.Duration{} {
+							t.Errorf("%s's record did not fail, want it to fail in [%v, %v)", topic, want[0], want[1])
+						}
+						continue
+					}
+					if want == [2]time.Duration{} {
+						t.Errorf("%s's record failed at %v, want it to never fail: %v", topic, r.at, r.err)
+						continue
+					}
+					if !errors.Is(r.err, io.EOF) && !errors.Is(r.err, refused) { // an *ErrFirstReadEOF unwraps to io.EOF
+						t.Errorf("%s's record error = %v, want the dial error as its cause", topic, r.err)
+					}
+					if r.at < want[0] || r.at >= want[1] {
+						t.Errorf("%s's record failed at %v, want in [%v, %v)", topic, r.at, want[0], want[1])
+					}
+				}
+
+				// The "fatal" row's client consumes t, and its poll
+				// gets the error as well.
+				if _, consuming := cl.cfg.topics["t"]; consuming {
+					ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+					errs := cl.PollFetches(ctx).Errors()
+					cancel()
+					if len(errs) != 1 || !errors.Is(errs[0].Err, io.EOF) {
+						t.Errorf("poll errors = %v, want one *ErrFirstReadEOF", errs)
+					}
+				}
+			})
+		})
+	}
+}
+
+// A produce between failBufferedRecords and an in-flight metadata update must
+// wait on the topic the update stores through, or the topic's partitions get
+// a second set of record buffers.
+func TestFailBufferedRecordsKeepsTopics(t *testing.T) {
+	t.Parallel()
+
+	cl, err := NewClient(SeedBrokers("127.0.0.1:1"), ManualFlushing()) // metadata never loads; the record stays buffered
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cl.Close()
+	p := &cl.producer
+
+	results := make(chan error, 2)
+	produce := func() {
+		cl.Produce(context.Background(), &Record{Topic: "T", Value: []byte("v")}, func(_ *Record, err error) { results <- err })
+	}
+	produce()
+
+	// We stand in for an update, which runs on the metadata goroutine and
+	// read T before its request.
+	var (
+		l, after *topicPartitions
+		firstErr error
+		batches  int
+	)
+	cl.blockingMetadataFn(func() {
+		l = p.topics.load()["T"]
+		cl.failBufferedRecords(ErrAborting)
+		firstErr = <-results
+		produce()
+
+		// The update's response gives T one partition.
+		tp := metadataPartition{
+			topic:  "T",
+			leader: 1,
+			sns:    sinkAndSource{sink: cl.newSink(1)},
+		}.newPartition(cl, partitionKindProduce)
+		tp.records.sink.addRecBuf(tp.records)
+		cl.storePartitionsUpdate("T", l, &topicPartitionsData{
+			topic:              "T",
+			partitions:         []*topicPartition{tp},
+			writablePartitions: []*topicPartition{tp},
+		}, false)
+
+		after = p.topics.load()["T"]
+		tp.records.mu.Lock()
+		batches = len(tp.records.batches)
+		tp.records.mu.Unlock()
+	})
+
+	if !errors.Is(firstErr, ErrAborting) {
+		t.Fatalf("first record error = %v, want %v", firstErr, ErrAborting)
+	}
+	if after != l {
+		t.Error("the second produce added T again, so the next update gives T's partitions a second set of record buffers")
+	}
+	if batches != 1 {
+		t.Errorf("T's record buffer has %d batches, want 1 for the second record", batches)
 	}
 }

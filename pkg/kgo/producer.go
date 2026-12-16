@@ -53,6 +53,9 @@ type producer struct {
 	unknownTopicsMu xsync.Mutex
 	unknownTopics   map[string]*unknownTopicProduces
 
+	// The topics removeUnloadedTopics checks; guarded by unknownTopicsMu.
+	failedUnknownTopics map[string]struct{}
+
 	id           atomic.Value
 	producingTxn atomic.Bool
 
@@ -220,7 +223,7 @@ func (cl *Client) EnsureProduceConnectionIsOpen(ctx context.Context, brokers ...
 
 type unknownTopicProduces struct {
 	buffered []promisedRec
-	wait     chan error // retryable errors
+	wait     chan error // load errors
 	fatal    chan error // must-signal quit errors; capacity 1
 }
 
@@ -791,8 +794,8 @@ type batchPromise struct {
 // promiseBatch finishes a batch of records. This never parks on the ring's
 // maxLen: every caller either carries records already admitted under the
 // max-buffered accounting (sink responses, fail/purge paths) or holds a
-// client lock (purgeTopics and failBufferedRecords under topicsMu and
-// unknownTopicsMu, storePartitionsUpdate under unknownTopicsMu, recBuf
+// client lock (purgeTopics under topicsMu and unknownTopicsMu,
+// failBufferedRecords and storePartitionsUpdate under unknownTopicsMu, recBuf
 // failure paths under recBuf.mu). A parked lock-holder can deadlock: the
 // promise worker is the only goroutine that frees ring space, and a user
 // promise may re-enter the client (TryProduce) and need the very lock the
@@ -1342,15 +1345,16 @@ func (cl *Client) partitionsForTopicProduce(pr promisedRec) (*topicPartitions, *
 		// Re-resolve the topic now that we hold the mu. Both sides of
 		// the entry's lifecycle change only under unknownTopicsMu:
 		// storePartitionsUpdate stores loaded partitions before
-		// releasing it, and purgeTopics stores the topic's removal
-		// from p.topics before releasing it. Without the re-check we
-		// could add a waiter for a topic a concurrent purge already
-		// swept: the purge then removes the topic from p.topics, no
-		// metadata update ever requests it (the request set is built
-		// from p.topics), and the waiter - and its records - silently
-		// hang forever. Re-resolving from the current map (not the
-		// `parts` pointer loaded above) also covers a purge+recreate
-		// swapping the topicPartitions object in between.
+		// releasing it, and purgeTopics and removeUnloadedTopics store
+		// a topic's removal from p.topics before releasing it. Without
+		// the re-check we could add a waiter for a topic a concurrent
+		// purge already swept: the purge then removes the topic from
+		// p.topics, no metadata update ever requests it (the request
+		// set is built from p.topics), and the waiter - and its
+		// records - silently hang forever. Re-resolving from the
+		// current map (not the `parts` pointer loaded above) also
+		// covers a purge+recreate swapping the topicPartitions object
+		// in between.
 		parts, exists = p.topics.load()[topic]
 		if !exists {
 			// Purged between our load and the lock; retry from the
@@ -1389,10 +1393,10 @@ func (cl *Client) addUnknownTopicRecord(pr promisedRec) {
 }
 
 // waitUnknownTopic waits for the topic to be resolved by a metadata update
-// (the wait channel is closed, or receives retryable load errors that count
-// toward the retry limits), or for the record/produce contexts, the client,
-// the record timeout, or an abort (the fatal channel) to end the wait and
-// fail all buffered records.
+// (the wait channel is closed, or receives load errors that count toward the
+// retry limits), or for the record/produce contexts, the client, the record
+// timeout, an abort, or a lasting fatal metadata error (the fatal channel) to
+// end the wait and fail all buffered records.
 func (cl *Client) waitUnknownTopic(
 	pctx context.Context, // context passed to Produce
 	rctx context.Context, // context on the record itself
@@ -1483,6 +1487,7 @@ func (cl *Client) waitUnknownTopic(
 		recs: unknown.buffered,
 		err:  err,
 	})
+	cl.queueUnloadedTopicRemoval(topic)
 }
 
 func (cl *Client) unlingerDueToMaxRecsBuffered() {
@@ -1584,19 +1589,80 @@ func (cl *Client) bumpRepeatedLoadErr(err error) {
 	}
 }
 
+// Queues a topic whose waiting records failed before it loaded, for
+// removeUnloadedTopics to remove on the metadata goroutine. The caller must
+// hold unknownTopicsMu, which guards failedUnknownTopics; the removal takes
+// topicsMu itself. Queueing a topic that has partitions or waiting records by
+// the time the removal runs does nothing. The first topic queued starts the
+// removal, which takes every topic queued by the time it runs.
+func (cl *Client) queueUnloadedTopicRemoval(topic string) {
+	p := &cl.producer
+	if p.failedUnknownTopics == nil {
+		p.failedUnknownTopics = make(map[string]struct{})
+		go cl.blockingMetadataFn(p.removeUnloadedTopics)
+	}
+	p.failedUnknownTopics[topic] = struct{}{}
+}
+
+// Removes the queued topics that still have no partitions and no records
+// waiting, so that metadata updates stop requesting them. This runs on the
+// metadata goroutine: an update writes through the topics it read before its
+// request, and a topic removed and added back in between would get a second
+// set of record buffers.
+func (p *producer) removeUnloadedTopics() {
+	p.topicsMu.Lock()
+	defer p.topicsMu.Unlock()
+	p.unknownTopicsMu.Lock()
+	defer p.unknownTopicsMu.Unlock()
+
+	toStore := p.topics.clone()
+	for topic := range p.failedUnknownTopics {
+		_, waiting := p.unknownTopics[topic]
+		if parts, ok := toStore[topic]; ok && !waiting && len(parts.load().partitions) == 0 {
+			delete(toStore, topic)
+		}
+	}
+	p.failedUnknownTopics = nil
+	p.topics.storeData(toStore)
+}
+
+// Counts a failed metadata request as a try for records waiting on a topic
+// that never loaded.
+func (cl *Client) bumpUnknownTopics(err error) {
+	p := &cl.producer
+	p.unknownTopicsMu.Lock()
+	defer p.unknownTopicsMu.Unlock()
+	for _, unknown := range p.unknownTopics {
+		select {
+		case unknown.wait <- err:
+		default:
+		}
+	}
+}
+
+func (cl *Client) failUnknownTopics(err error) {
+	p := &cl.producer
+	p.unknownTopicsMu.Lock()
+	defer p.unknownTopicsMu.Unlock()
+	for _, unknown := range p.unknownTopics {
+		select {
+		case unknown.fatal <- err:
+		default:
+		}
+	}
+}
+
 // Clears all buffered records in the client with the given error.
 //
 // - closing client
-// - aborting transaction
-// - fatal AddPartitionsToTxn
+// - unsafely aborting buffered records
+// - a fatal InitProducerID error or an unconfirmed EndTransaction
 //
-// Because the error fails everything, we also empty our unknown topics and
-// delete any topics that were still unknown from the producer's topics.
+// Because the error fails everything, we also empty our unknown topics, and
+// have the metadata goroutine remove them from the producer's topics.
 func (cl *Client) failBufferedRecords(err error) {
 	p := &cl.producer
 
-	p.topicsMu.Lock()
-	defer p.topicsMu.Unlock()
 	p.unknownTopicsMu.Lock()
 	defer p.unknownTopicsMu.Unlock()
 
@@ -1609,15 +1675,12 @@ func (cl *Client) failBufferedRecords(err error) {
 		}
 	}
 
-	toStore := p.topics.clone()
-	defer p.topics.storeData(toStore)
-
 	var toFail [][]promisedRec
 	for topic, unknown := range p.unknownTopics {
-		delete(toStore, topic)
 		delete(p.unknownTopics, topic)
 		close(unknown.wait)
 		toFail = append(toFail, unknown.buffered)
+		cl.queueUnloadedTopicRemoval(topic)
 	}
 
 	for _, fail := range toFail {

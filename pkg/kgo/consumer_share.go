@@ -443,8 +443,7 @@ func (sc *shareConsumer) poll(ctx context.Context, maxPollRecords int) Fetches {
 				}
 			}
 		}
-		fetches = append(fetches, sc.c.fakeReadyForDraining...)
-		sc.c.fakeReadyForDraining = nil
+		fetches = sc.c.takeFakeFetches(fetches)
 		sc.c.sourcesReadyMu.Unlock()
 
 		if len(fetches) > 0 {
