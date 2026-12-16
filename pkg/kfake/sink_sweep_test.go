@@ -16,6 +16,7 @@ import (
 	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"github.com/twmb/franz-go/pkg/kmsg"
+	"github.com/twmb/franz-go/pkg/kversion"
 )
 
 // downgradeToTxnV0 sets the cluster's transaction.version feature to 0 so
@@ -351,6 +352,247 @@ wait:
 	}
 	if n := endTxns.Hits(); n != 1 {
 		t.Fatalf("EndTxns issued = %d; want 1 to commit the next transaction", n)
+	}
+}
+
+// Ensure the sink retries AddPartitionsToTxn with a backoff while the
+// transaction coordinator is unavailable, and stops if we abort. An add that
+// succeeds after EndTransaction begins a new transaction, and the next commit
+// could commit the aborted records.
+func TestTxnV1AddPartitionsCoordinatorUnavailable(t *testing.T) {
+	t.Parallel()
+	for _, abort := range []bool{false, true} {
+		t.Run(map[bool]string{false: "commit", true: "abort"}[abort], func(t *testing.T) {
+			t.Parallel()
+			const topic = "txn-v1-coordinator-unavailable"
+			c := newCluster(t, NumBrokers(1), SeedTopics(1, topic))
+			downgradeToTxnV0(t, c)
+			var failures atomic.Int64 // the highest failure count passed to RetryBackoffFn
+			cl := newPlainClient(t, c,
+				kgo.TransactionalID("x"),
+				kgo.RequestRetries(1<<20),
+				kgo.RetryBackoffFn(func(n int) time.Duration {
+					failures.Store(max(failures.Load(), int64(n)))
+					return 10 * time.Millisecond
+				}),
+			)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			warmTxnTopics(t, cl, topic)
+
+			c.Fault(Fault{Keys: []kmsg.Key{kmsg.AddPartitionsToTxn}, TxnID: "x", Err: kerr.NotCoordinator, Count: 1})
+			finds := c.Fault(Fault{Keys: []kmsg.Key{kmsg.FindCoordinator}, TxnID: "x", Err: kerr.CoordinatorNotAvailable, Count: -1})
+			failures.Store(0)
+			if err := cl.BeginTransaction(); err != nil {
+				t.Fatal(err)
+			}
+			r := produceCh(ctx, cl, topic, "v")
+			if err := finds.Wait(ctx, 5); err != nil {
+				t.Fatalf("%d FindCoordinator requests, want at least 5: %v", finds.Hits(), err)
+			}
+			if n := failures.Load(); n < 3 {
+				t.Errorf("the sink backed off for %d consecutive failures after 5 failures, want at least 3", n)
+			}
+
+			end := kgo.TryCommit
+			if abort {
+				end = kgo.TryAbort
+				if err := cl.AbortBufferedRecords(ctx); err != nil {
+					t.Fatalf("AbortBufferedRecords: %v", err)
+				}
+			}
+			finds.Remove()
+			if err := <-r; !abort && err != nil || abort && !errors.Is(err, kgo.ErrAborting) {
+				t.Errorf("record err %v, want ErrAborting: %t", err, abort)
+			}
+			if err := cl.EndTransaction(ctx, end); err != nil {
+				t.Errorf("EndTransaction: %v", err)
+			}
+			wantNotOngoing(t, cl, "x")
+		})
+	}
+}
+
+// Ensure an abort ends the transaction if Kafka may have begun the transaction
+// without telling us, and that the next transaction works if Kafka did not. The
+// prior transaction commits, so Kafka answers an abort of nothing with
+// INVALID_TXN_STATE.
+func TestTxnV1AbortAfterUnconfirmedAdd(t *testing.T) {
+	t.Parallel()
+	const topic = "txn-v1-unconfirmed-add"
+	for _, test := range []struct {
+		name      string
+		applied   bool
+		reply     *kerr.Error // nil closes the connection
+		retry     int16       // if non-zero, the error code that answers the sink's retry
+		loseAbort bool        // the first EndTransaction gets no answer
+		endTxns   bool        // whether the abort sends EndTxn
+	}{
+		{"lost reply", true, nil, 0, false, true},
+		{"lost reply, lost abort", true, nil, 0, true, true},
+		{"lost request", false, nil, 0, false, true},
+		{"lost request, lost abort", false, nil, 0, true, true},
+		{"lost request, failed producer ID", false, nil, kerr.UnknownProducerID.Code, false, true},
+		{"applied, coordinator not available", true, kerr.CoordinatorNotAvailable, 0, false, true},
+		{"applied, coordinator loading", true, kerr.CoordinatorLoadInProgress, 0, false, true},
+		{"not applied, unknown topic", false, kerr.UnknownTopicOrPartition, 0, false, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			c := newCluster(t, NumBrokers(1), SeedTopics(1, topic))
+			downgradeToTxnV0(t, c)
+			other := newPlainClient(t, c, kgo.MaxVersions(kversion.V3_5_0())) // AddPartitionsToTxn v3
+			cl := newPlainClient(t, c,
+				kgo.TransactionalID("x"),
+				kgo.RetryBackoffFn(func(int) time.Duration { return 200 * time.Millisecond }),
+			)
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			warmTxnTopics(t, cl, topic)
+			endTxns := observeEndTxns(c)
+
+			// We answer each add from cl ourselves. If the add is applied,
+			// the same add runs from the other client first.
+			var fromOther atomic.Bool
+			var adds atomic.Int32
+			answered := make(chan struct{}, 10)
+			c.ControlKey(int16(kmsg.AddPartitionsToTxn), func(req kmsg.Request) (kmsg.Response, error, bool) {
+				c.KeepControl()
+				if fromOther.Load() {
+					return nil, nil, false
+				}
+				if test.applied {
+					c.SleepControl(func() {
+						fromOther.Store(true)
+						defer fromOther.Store(false)
+						resp, err := other.Broker(0).Request(ctx, req)
+						if err != nil || resp.(*kmsg.AddPartitionsToTxnResponse).Topics[0].Partitions[0].ErrorCode != 0 {
+							t.Errorf("applying the add: %v, err %v", resp, err)
+						}
+					})
+				}
+				select {
+				case answered <- struct{}{}:
+				default:
+				}
+				if adds.Add(1) > 1 && test.retry != 0 {
+					return addPartitionsErrResp(req, test.retry), nil, true
+				}
+				if test.reply == nil {
+					return nil, errors.New("close the connection"), true
+				}
+				return addPartitionsErrResp(req, test.reply.Code), nil, true
+			})
+
+			if err := cl.BeginTransaction(); err != nil {
+				t.Fatal(err)
+			}
+			produceCh(ctx, cl, topic, "aborted")
+			<-answered
+			if test.retry != 0 {
+				<-answered
+			}
+			if err := cl.AbortBufferedRecords(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if test.loseAbort {
+				fault := c.Fault(Fault{Keys: []kmsg.Key{kmsg.EndTxn}, Err: kerr.CoordinatorNotAvailable, Count: -1})
+				actx, acancel := context.WithTimeout(ctx, 300*time.Millisecond)
+				err := cl.EndTransaction(actx, kgo.TryAbort)
+				acancel()
+				if err == nil {
+					t.Fatal("EndTransaction returned nil without an answer")
+				}
+				fault.Remove()
+			}
+			if err := cl.EndTransaction(ctx, kgo.TryAbort); err != nil {
+				t.Fatalf("EndTransaction: %v", err)
+			}
+			if sent := endTxns.Hits() > 0; sent != test.endTxns {
+				t.Errorf("%d EndTxn requests, want any: %v", endTxns.Hits(), test.endTxns)
+			}
+			wantNotOngoing(t, other, "x")
+
+			fromOther.Store(true) // the broker answers the next adds
+			if err := cl.BeginTransaction(); err != nil {
+				t.Fatalf("next BeginTransaction: %v", err)
+			}
+			if err := <-produceCh(ctx, cl, topic, "next"); err != nil {
+				t.Errorf("next record: %v", err)
+			}
+			if err := cl.EndTransaction(ctx, kgo.TryCommit); err != nil {
+				t.Errorf("next EndTransaction: %v", err)
+			}
+
+			// A transaction that adds nothing sends no EndTxn.
+			sent := endTxns.Hits()
+			if err := errors.Join(cl.BeginTransaction(), cl.EndTransaction(ctx, kgo.TryAbort)); err != nil {
+				t.Errorf("empty transaction: %v", err)
+			}
+			if n := endTxns.Hits() - sent; n != 0 {
+				t.Errorf("%d EndTxn requests for an empty transaction, want 0", n)
+			}
+		})
+	}
+
+	// GroupTransactSession.End aborts if AddOffsetsToTxn fails.
+	t.Run("lost offsets reply", func(t *testing.T) {
+		t.Parallel()
+		c := newCluster(t, NumBrokers(1), SeedTopics(1, topic))
+		downgradeToTxnV0(t, c)
+		other := newPlainClient(t, c)
+		produceNStrings(t, other, topic, 1)
+		sess, err := kgo.NewGroupTransactSession(
+			kgo.SeedBrokers(c.ListenAddrs()...),
+			kgo.TransactionalID("x"),
+			kgo.ConsumerGroup("g"),
+			kgo.ConsumeTopics(topic),
+			kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()),
+			kgo.RequestRetries(0),
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sess.Close()
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if err := sess.Begin(); err != nil {
+			t.Fatal(err)
+		}
+		if fs := sess.PollFetches(ctx); fs.NumRecords() != 1 {
+			t.Fatalf("polled %d records, want 1: %v", fs.NumRecords(), fs.Errors())
+		}
+		var first atomic.Bool
+		first.Store(true)
+		c.ControlKey(int16(kmsg.AddOffsetsToTxn), func(req kmsg.Request) (kmsg.Response, error, bool) {
+			c.KeepControl()
+			if !first.Swap(false) {
+				return nil, nil, false
+			}
+			c.SleepControl(func() {
+				if _, err := other.Broker(0).Request(ctx, req); err != nil {
+					t.Errorf("applying the add: %v", err)
+				}
+			})
+			return nil, errors.New("close the connection"), true
+		})
+		if committed, err := sess.End(ctx, kgo.TryCommit); committed {
+			t.Fatalf("committed without adding the offsets, err %v", err)
+		}
+		wantNotOngoing(t, other, "x")
+	})
+}
+
+func wantNotOngoing(t *testing.T, cl *kgo.Client, txnID string) {
+	t.Helper()
+	req := kmsg.NewPtrDescribeTransactionsRequest()
+	req.TransactionalIDs = []string{txnID}
+	resp, err := req.RequestWith(context.Background(), cl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state := resp.TransactionStates[0].State; state == "Ongoing" {
+		t.Error("the transaction is open after the abort")
 	}
 }
 

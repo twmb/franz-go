@@ -115,6 +115,14 @@ type producer struct {
 	// on produce success).
 	producedInTxn atomic.Bool
 
+	// addUnconfirmed tells EndTransaction to abort a transaction that nothing
+	// was confirmed as added to, because Kafka may have begun the transaction
+	// without telling us. We set addUnconfirmed if we lose the reply to an
+	// AddPartitionsToTxn or an AddOffsetsToTxn, or if Kafka replies with an
+	// error that Kafka can return after beginning the transaction.
+	// BeginTransaction resets addUnconfirmed.
+	addUnconfirmed atomic.Bool
+
 	// addingToTxn counts built AddPartitionsToTxn requests that have not
 	// finished. Flush waits for it: a metadata load error can fail the
 	// batches of an add that is still retrying. We increment under the

@@ -638,6 +638,7 @@ func (cl *Client) BeginTransaction() error {
 
 	cl.producer.inTxn = true
 	cl.producer.producedInTxn.Store(false)
+	cl.producer.addUnconfirmed.Store(false)
 	cl.producer.clearRecreatedInTxn()
 	if !cl.producer.tx890p2.Load() && cl.supportsKIP890p2() {
 		cl.producer.tx890p2.Store(true)
@@ -775,8 +776,10 @@ func errUnconfirmedRecreated(topics []string) error {
 //
 // EndTransaction does not flush: call Flush before committing, or
 // AbortBufferedRecords before aborting, so that no buffered record joins the
-// next transaction. If no record has added a partition to the transaction,
-// EndTransaction does nothing and returns nil.
+// next transaction. If nothing was added to the transaction, EndTransaction
+// does nothing and returns nil. If Kafka may have begun the transaction without
+// telling us, such as if we lost the reply to an AddPartitionsToTxn,
+// EndTransaction aborts the transaction.
 //
 // TryCommit returns kerr.OperationNotAttempted if the producer ID has an
 // error, and kerr.TransactionAbortable if the transaction must abort; for
@@ -878,6 +881,7 @@ func (cl *Client) EndTransaction(ctx context.Context, commit TransactionEndTry) 
 	// After a commit that we do not know happened, we resend the commit
 	// below even if no partition is left in the transaction, such as after
 	// a purge.
+	var mayHaveBegun bool
 	if u := cl.producer.endUnconfirmed.Load(); !anyAdded && (u == nil || !u.commit) {
 		// Under KIP-890 part 2, a produce request registers its
 		// partition in the broker-side transaction before the data
@@ -892,14 +896,28 @@ func (cl *Client) EndTransaction(ctx context.Context, commit TransactionEndTry) 
 		// regardless of what the caller asked: with zero successful
 		// produces and no committed offsets, there is nothing to
 		// commit anyway.
-		if !cl.producer.tx890p2.Load() || !cl.producer.producedInTxn.Load() {
+		//
+		// Without KIP-890 part 2, we abort only if addUnconfirmed is
+		// set.
+		mayHaveBegun = cl.producer.addUnconfirmed.Load()
+		if !mayHaveBegun && (!cl.producer.tx890p2.Load() || !cl.producer.producedInTxn.Load()) {
 			cl.cfg.logger.Log(LogLevelDebug, "no records were produced during the commit; thus no transaction was began; ending without doing anything")
 			return nil
 		}
-		cl.cfg.logger.Log(LogLevelInfo, "no produce succeeded in this transaction but produces were attempted; issuing an abort to clear any server-side partition registrations",
+		cl.cfg.logger.Log(LogLevelInfo, "nothing was confirmed as added to this transaction, but Kafka may have begun the transaction; issuing an abort",
 			"transactional_id", *cl.cfg.txnID,
 		)
 		commit = TryAbort
+	}
+
+	// If Kafka did not begin the transaction, there is nothing to abort, and
+	// Kafka can answer with INVALID_TXN_STATE.
+	sendEnd := func(id int64, epoch int16) error {
+		err := cl.endTxn(ctx, id, epoch, commit)
+		if mayHaveBegun && errors.Is(err, kerr.InvalidTxnState) {
+			return nil
+		}
+		return err
 	}
 
 	// After an EndTxn that we do not know happened, a later EndTransaction
@@ -926,7 +944,7 @@ func (cl *Client) EndTransaction(ctx context.Context, commit TransactionEndTry) 
 		}
 
 		stored := cl.producer.id.Load().(*producerID)
-		err := cl.endTxn(ctx, u.id, u.epoch, commit)
+		err := sendEnd(u.id, u.epoch)
 		if u.recoverID && (err == nil || errors.Is(err, kerr.InvalidProducerIDMapping)) {
 			// As after the first send of this abort below.
 			cl.producer.endUnconfirmed.Store(nil)
@@ -979,7 +997,7 @@ func (cl *Client) EndTransaction(ctx context.Context, commit TransactionEndTry) 
 		// While the abort is in flight, producerID must not reload the
 		// producer ID, which would abort the transaction too.
 		cl.producer.endUnconfirmed.Store(&sentEndTxn{id: stored.id, epoch: stored.epoch, recoverID: true})
-		err := cl.endTxn(ctx, stored.id, stored.epoch, TryAbort)
+		err := sendEnd(stored.id, stored.epoch)
 		switch {
 		case err != nil && !definitiveTxnErr(err):
 			// A later TryAbort resends the abort.
@@ -1022,7 +1040,7 @@ func (cl *Client) EndTransaction(ctx context.Context, commit TransactionEndTry) 
 		"epoch", epoch,
 	)
 
-	err = cl.endTxn(ctx, id, epoch, commit)
+	err = sendEnd(id, epoch)
 
 	// After an EndTxn error, we fail the producer ID, so that nothing
 	// produces at this id and epoch into a transaction that may still be
@@ -1281,6 +1299,8 @@ func (cl *Client) recoverableProducerIDErr(err error) bool {
 //  2. anyAdded gating stays for TV1: EndTxn on an empty TV1 transaction is
 //     INVALID_TXN_STATE. The TV2 abort-when-every-produce-failed path is
 //     TV2-only and attempted-only; idle Begin/End cycles issue no requests.
+//     The exception for TV1 is addUnconfirmed: Kafka may have begun the
+//     transaction, so EndTransaction aborts and ignores INVALID_TXN_STATE.
 //  3. PRODUCER_FENCED from coordinator paths is not recoverable. We treat
 //     InvalidProducerEpoch from a produce as recoverable only under TV1
 //     semantics, and Kafka 2.6+ fences that re-init after a transaction
@@ -1476,6 +1496,8 @@ func (cl *Client) addOffsetsToTxn(ctx context.Context, group string) error {
 	// coordinator applied nothing.
 	if definitiveTxnErr(err) {
 		cl.failProducerID(id, epoch, err)
+	} else if err != nil && !errors.Is(err, kerr.ConcurrentTransactions) {
+		cl.producer.addUnconfirmed.Store(true)
 	}
 
 	return err
