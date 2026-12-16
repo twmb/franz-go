@@ -293,6 +293,7 @@ loop:
 				case why := <-cl.updateMetadataNowCh:
 					timer.Stop()
 					cl.cfg.logger.Log(LogLevelInfo, "immediate metadata update triggered, bypassing normal wait", "why", why)
+					now = true
 				case <-timer.C:
 				case fn := <-cl.blockingMetadataFnCh:
 					fn()
@@ -335,10 +336,11 @@ loop:
 			// If err is nil, a topic or partition had a load
 			// error and is perhaps still being created. We retry a
 			// few more times to give Kafka a chance to figure
-			// things out. By default this will put us at 2s of
-			// looping+waiting (250ms per wait, 8x), and if things
-			// still fail we will fall into the slower update below
-			// which waits (default) 5s between tries.
+			// things out, waiting the retry backoff between tries,
+			// kept between 250ms and MetadataMinAge. If things still
+			// fail, we fall into the regular update below, which
+			// waits MetadataMinAge between tries. An immediate
+			// trigger during a wait waits for the next re-update.
 			if now && err == nil && nowTries < 8 {
 				// This round merged: the metadata we just fetched was
 				// applied. Signal it and run the consumer's update hook
@@ -347,7 +349,8 @@ loop:
 				// rounds even though each of them updated.
 				cl.metawait.signal()
 				cl.consumer.doOnMetadataUpdate()
-				wait := min(cl.cfg.metadataMinAge, 250*time.Millisecond)
+				consecutiveErrors = 0
+				wait := min(cl.cfg.metadataMinAge, max(250*time.Millisecond, cl.cfg.retryBackoff(nowTries)))
 				cl.cfg.logger.Log(LogLevelDebug, "immediate metadata update had inner errors, re-updating",
 					"errors", retryWhy.reason(""),
 					"update_after", wait,

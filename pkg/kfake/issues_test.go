@@ -500,21 +500,40 @@ func TestProduceToUnknownTopic(t *testing.T) {
 		name         string
 		regex        bool
 		autoCreate   bool
-		fault        *kerr.Error // a Metadata error for the topic
-		abort        bool        // produce to a second topic, then UnsafeAbortBufferedRecords
-		produceAgain bool        // after the requests stop, create the topic and produce again
+		fault        *kerr.Error   // a Metadata error for the topic
+		abort        bool          // produce to a second topic, then UnsafeAbortBufferedRecords
+		produceAgain bool          // after the requests stop, create the topic and produce again
+		createAfter  time.Duration // create the topic this long after the produce
+		zeroBackoff  bool          // a RetryBackoffFn returning 0 still spaces the re-updates 250ms apart
+		consumeMiss  bool          // consume a topic that does not exist, so updates wait MetadataMinAge apart
 		wantErr      error
 	}{
-		{"regex, auto create", true, true, nil, false, false, nil},
-		{"regex", true, false, nil, false, false, kerr.UnknownTopicOrPartition},
-		{"no regex", false, false, nil, false, false, kerr.UnknownTopicOrPartition},
-		{"no regex, TOPIC_AUTHORIZATION_FAILED", false, false, kerr.TopicAuthorizationFailed, false, false, kerr.TopicAuthorizationFailed},
-		{"no regex, aborted", false, false, nil, true, false, kgo.ErrAborting},
-		{"no regex, produce again", false, false, nil, false, true, kerr.UnknownTopicOrPartition},
+		{name: "regex, auto create", regex: true, autoCreate: true},
+		{name: "regex", regex: true, wantErr: kerr.UnknownTopicOrPartition},
+		{name: "no regex", wantErr: kerr.UnknownTopicOrPartition},
+		{name: "no regex, TOPIC_AUTHORIZATION_FAILED", fault: kerr.TopicAuthorizationFailed, wantErr: kerr.TopicAuthorizationFailed},
+		{name: "no regex, aborted", abort: true, wantErr: kgo.ErrAborting},
+		{name: "no regex, produce again", produceAgain: true, wantErr: kerr.UnknownTopicOrPartition},
+		{name: "no regex, created 1.25s later", createAfter: 1250 * time.Millisecond},
+		{name: "no regex, RetryBackoffFn returns 0", zeroBackoff: true, wantErr: kerr.UnknownTopicOrPartition},
+		{name: "no regex, consuming a missing topic, created 300ms later", consumeMiss: true, createAfter: 300 * time.Millisecond},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			opts := []kgo.Opt{kgo.MetadataMinAge(50 * time.Millisecond)} // requests that do not stop come this often
+			// The rows that check the re-update backoff keep the default
+			// MetadataMinAge; the others use a short one, so requests
+			// that do not stop come often.
+			backoffRow := tc.createAfter > 0 || tc.zeroBackoff
+			var opts []kgo.Opt
+			if !backoffRow {
+				opts = append(opts, kgo.MetadataMinAge(50*time.Millisecond))
+			}
+			if tc.zeroBackoff {
+				opts = append(opts, kgo.RetryBackoffFn(func(int) time.Duration { return 0 }))
+			}
+			if tc.consumeMiss {
+				opts = append(opts, kgo.ConsumeTopics("missing"), kgo.MetadataMinAge(3*time.Second), kgo.RetryBackoffFn(func(int) time.Duration { return 0 }))
+			}
 			if tc.regex {
 				opts = append(opts, kgo.ConsumeTopics("^foo.*"), kgo.ConsumeRegex())
 			}
@@ -557,6 +576,16 @@ func TestProduceToUnknownTopic(t *testing.T) {
 			// return, so we produce in a goroutine and close only once
 			// the produce returns.
 			produced := make(chan error, 1)
+			if tc.consumeMiss {
+				// The missing topic's quick re-updates end after about 2s,
+				// after which the client waits MetadataMinAge between
+				// updates; we produce during that wait.
+				time.Sleep(2500 * time.Millisecond)
+			}
+			if tc.createAfter > 0 {
+				time.AfterFunc(tc.createAfter, func() { c.CreateTopic(testTopic, 1, nil) })
+			}
+			start := time.Now()
 			go func() {
 				client.Produce(context.Background(), &kgo.Record{Topic: testTopic, Value: []byte("v")}, func(_ *kgo.Record, err error) { produced <- err })
 				if tc.abort {
@@ -569,10 +598,16 @@ func TestProduceToUnknownTopic(t *testing.T) {
 				if !errors.Is(err, tc.wantErr) {
 					t.Fatalf("produce error = %v, want %v", err, tc.wantErr)
 				}
+				if took := time.Since(start); tc.zeroBackoff && took < 750*time.Millisecond {
+					t.Fatalf("produce failed after %v, want at least 750ms: the re-updates came under 250ms apart", took)
+				}
+				if took := time.Since(start); tc.consumeMiss && took > 2*time.Second {
+					t.Fatalf("produce took %v, want under 2s: the produce's update got no quick re-updates", took)
+				}
 			case <-time.After(10 * time.Second):
 				t.Fatal("produce did not return")
 			}
-			if !autoCreate {
+			if !autoCreate && !backoffRow {
 				// Retries after the failed produce come at most 250ms
 				// apart, so 400ms with no request means requests stopped.
 				for prev, deadline := int64(-1), time.Now().Add(5*time.Second); ; {
