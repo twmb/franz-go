@@ -3572,79 +3572,35 @@ func noLeader(l int32) error {
 
 // This is a helper for the sharded requests below; if mapping metadata fails
 // to load topics or partitions, we group the failures by error.
-//
-// We use a lot of reflect magic to make the actual usage much nicer.
-type unknownErrShards struct {
-	// load err => topic => mystery slice type
-	//
-	// The mystery type is basically just []Partition, where Partition can
-	// be any kmsg type.
-	mapped map[error]map[string]reflect.Value
+type unknownErrShards[R kmsg.Request, P any] struct {
+	// load err => topic => partitions
+	mapped map[error]map[string][]P
 }
 
-// err stores a new failing partition with its failing error.
-//
-// partition's type is equal to the arg1 type of l.fn.
-func (l *unknownErrShards) err(err error, topic string, partition any) {
+// err stores failing partitions with their failing error.
+func (l *unknownErrShards[R, P]) err(err error, topic string, partitions ...P) {
 	if l.mapped == nil {
-		l.mapped = make(map[error]map[string]reflect.Value)
+		l.mapped = make(map[error]map[string][]P)
 	}
 	t := l.mapped[err]
 	if t == nil {
-		t = make(map[string]reflect.Value)
+		t = make(map[string][]P)
 		l.mapped[err] = t
 	}
-	slice, ok := t[topic]
-	if !ok {
-		// We make a slice of the input partition type.
-		slice = reflect.MakeSlice(reflect.SliceOf(reflect.TypeOf(partition)), 0, 1)
-	}
-
-	t[topic] = reflect.Append(slice, reflect.ValueOf(partition))
+	t[topic] = append(t[topic], partitions...)
 }
 
-// errs takes an input slice of partitions and stores each with its failing
-// error.
-//
-// partitions is a slice where each element has type of arg1 of l.fn.
-func (l *unknownErrShards) errs(err error, topic string, partitions any) {
-	v := reflect.ValueOf(partitions)
-	for i := range v.Len() {
-		l.err(err, topic, v.Index(i).Interface())
-	}
-}
-
-// Returns issueShards for each error stored in l.
-//
-// This takes a factory function: the first return is a new kmsg.Request, the
-// second is a function that adds a topic and its partitions to that request.
-//
-// Thus, fn is of type func() (kmsg.Request, func(string, []P))
-func (l *unknownErrShards) collect(mkreq, mergeParts any) []issueShard {
-	if len(l.mapped) == 0 {
-		return nil
-	}
-
+// Returns issueShards for each error stored in l. mkreq creates a request, and
+// addTopic adds a topic and its partitions to the request.
+func (l *unknownErrShards[R, P]) collect(mkreq func() R, addTopic func(R, string, []P)) []issueShard {
 	var shards []issueShard
-
-	factory := reflect.ValueOf(mkreq)
-	perTopic := reflect.ValueOf(mergeParts)
 	for err, topics := range l.mapped {
-		req := factory.Call(nil)[0]
-
-		var ntopics, npartitions int
+		req := mkreq()
 		for topic, partitions := range topics {
-			ntopics++
-			npartitions += partitions.Len()
-			perTopic.Call([]reflect.Value{req, reflect.ValueOf(topic), partitions})
+			addTopic(req, topic, partitions)
 		}
-
-		shards = append(shards, issueShard{
-			req: req.Interface().(kmsg.Request),
-			err: err,
-		})
+		shards = append(shards, issueShard{req: req, err: err})
 	}
-
 	return shards
 }
 
@@ -3669,7 +3625,7 @@ func (cl *listOffsetsSharder) shard(ctx context.Context, kreq kmsg.Request, last
 	}
 
 	brokerReqs := make(map[int32]map[string][]kmsg.ListOffsetsRequestTopicPartition)
-	var unknowns unknownErrShards
+	var unknowns unknownErrShards[*kmsg.ListOffsetsRequest, kmsg.ListOffsetsRequestTopicPartition]
 
 	// For any topic or partition that had an error load, we blindly issue
 	// a load to the first seed broker. We expect the list to fail, but it
@@ -3678,7 +3634,7 @@ func (cl *listOffsetsSharder) shard(ctx context.Context, kreq kmsg.Request, last
 		t := topic.Topic
 		tmapping, exists := mapping[t]
 		if err := unknownOrCode(exists, tmapping.t.ErrorCode); err != nil {
-			unknowns.errs(err, t, topic.Partitions)
+			unknowns.err(err, t, topic.Partitions...)
 			continue
 		}
 		for _, partition := range topic.Partitions {
@@ -4337,13 +4293,13 @@ func (cl *deleteRecordsSharder) shard(ctx context.Context, kreq kmsg.Request, la
 	}
 
 	brokerReqs := make(map[int32]map[string][]kmsg.DeleteRecordsRequestTopicPartition)
-	var unknowns unknownErrShards
+	var unknowns unknownErrShards[*kmsg.DeleteRecordsRequest, kmsg.DeleteRecordsRequestTopicPartition]
 
 	for _, topic := range req.Topics {
 		t := topic.Topic
 		tmapping, exists := mapping[t]
 		if err := unknownOrCode(exists, tmapping.t.ErrorCode); err != nil {
-			unknowns.errs(err, t, topic.Partitions)
+			unknowns.err(err, t, topic.Partitions...)
 			continue
 		}
 		for _, partition := range topic.Partitions {
@@ -4458,13 +4414,13 @@ func (cl *offsetForLeaderEpochSharder) shard(ctx context.Context, kreq kmsg.Requ
 	}
 
 	brokerReqs := make(map[int32]map[string][]kmsg.OffsetForLeaderEpochRequestTopicPartition)
-	var unknowns unknownErrShards
+	var unknowns unknownErrShards[*kmsg.OffsetForLeaderEpochRequest, kmsg.OffsetForLeaderEpochRequestTopicPartition]
 
 	for _, topic := range req.Topics {
 		t := topic.Topic
 		tmapping, exists := mapping[t]
 		if err := unknownOrCode(exists, tmapping.t.ErrorCode); err != nil {
-			unknowns.errs(err, t, topic.Partitions)
+			unknowns.err(err, t, topic.Partitions...)
 			continue
 		}
 		for _, partition := range topic.Partitions {
@@ -5263,13 +5219,13 @@ func (cl *describeLogDirsSharder) shard(ctx context.Context, kreq kmsg.Request, 
 	}
 
 	brokerReqs := make(map[int32]map[string][]int32)
-	var unknowns unknownErrShards
+	var unknowns unknownErrShards[*kmsg.DescribeLogDirsRequest, int32]
 
 	for _, topic := range req.Topics {
 		t := topic.Topic
 		tmapping, exists := mapping[t]
 		if err := unknownOrCode(exists, tmapping.t.ErrorCode); err != nil {
-			unknowns.errs(err, t, topic.Partitions)
+			unknowns.err(err, t, topic.Partitions...)
 			continue
 		}
 		for _, partition := range topic.Partitions {
@@ -5471,13 +5427,13 @@ func (cl *describeProducersSharder) shard(ctx context.Context, kreq kmsg.Request
 	}
 
 	brokerReqs := make(map[int32]map[string][]int32) // broker => topic => partitions
-	var unknowns unknownErrShards
+	var unknowns unknownErrShards[*kmsg.DescribeProducersRequest, int32]
 
 	for _, topic := range req.Topics {
 		t := topic.Topic
 		tmapping, exists := mapping[t]
 		if err := unknownOrCode(exists, tmapping.t.ErrorCode); err != nil {
-			unknowns.errs(err, t, topic.Partitions)
+			unknowns.err(err, t, topic.Partitions...)
 			continue
 		}
 		for _, partition := range topic.Partitions {
