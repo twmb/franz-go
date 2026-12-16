@@ -6254,11 +6254,36 @@ func TestShardedRequestsRetry(t *testing.T) {
 			})
 			finds = c.Fault(Fault{Keys: find, Observe: true, Count: -1})
 			sent := c.Fault(Fault{Keys: key, Observe: true, Count: -1})
-			if err := issue(cl, req); err != nil || movedHits.Hits() == 0 || finds.Hits() != 1 || sent.Hits() != 3 {
-				t.Errorf(`after the coordinators for "b" and "c" moved: err %v, %d NOT_COORDINATOR, %d FindCoordinator, and sent %d times; want no error, at least 1 NOT_COORDINATOR, 1 FindCoordinator, and sent 3 times`, err, movedHits.Hits(), finds.Hits(), sent.Hits())
+			wantSent := 3
+			if _, ok := req.(*kmsg.DeleteGroupsRequest); ok {
+				wantSent = 2 // we do not send "a" again
+			}
+			if err := issue(cl, req); err != nil || movedHits.Hits() == 0 || finds.Hits() != 1 || sent.Hits() != wantSent {
+				t.Errorf(`after the coordinators for "b" and "c" moved: err %v, %d NOT_COORDINATOR, %d FindCoordinator, and sent %d times; want no error, at least 1 NOT_COORDINATOR, 1 FindCoordinator, and sent %d times`, err, movedHits.Hits(), finds.Hits(), sent.Hits(), wantSent)
 			}
 		})
 	}
+
+	// The broker deletes "a" in the first try and "b" in the second. If we
+	// sent "a" again, "a" would fail with GROUP_ID_NOT_FOUND.
+	t.Run("DeleteGroups, one coordinator moved", func(t *testing.T) {
+		t.Parallel()
+		ctx := context.Background()
+		c := newCluster(t, NumBrokers(1), SeedTopics(1, "t"))
+		adm := kadm.NewClient(newPlainClient(t, c, retryFast))
+		for _, group := range names[:2] {
+			var os kadm.Offsets
+			os.AddOffset("t", 0, 1, -1)
+			if err := adm.CommitAllOffsets(ctx, group, os); err != nil {
+				t.Fatal(err)
+			}
+		}
+		c.Fault(Fault{Keys: []kmsg.Key{kmsg.DeleteGroups}, Group: "b", Err: kerr.NotCoordinator, Count: 1})
+		rs, err := adm.DeleteGroups(ctx, "a", "b")
+		if err != nil || len(rs) != 2 || rs.Error() != nil {
+			t.Errorf("responses %v, err %v; want both groups deleted", rs, err)
+		}
+	})
 
 	deleteRecords := kmsg.NewPtrDeleteRecordsRequest()
 	deleteRecords.Topics = []kmsg.DeleteRecordsRequestTopic{{Topic: "t", Partitions: []kmsg.DeleteRecordsRequestTopicPartition{{}}}}

@@ -3190,7 +3190,15 @@ func (cl *Client) handleShardedReq(ctx context.Context, req kmsg.Request) ([]Res
 						goto start
 					}
 					l.Log(LogLevelDebug, "sharded request failed, resharding and reissuing", "req", kmsg.Key(myIssue.req.Key()).Name(), "time_since_start", time.Since(start), "tries", tries, "err", err)
-					issue(reqTry{tries, myIssue.req, err}, avoidBroker)
+					req := myIssue.req
+					if resp, ok := resp.(*kmsg.DeleteGroupsResponse); ok && errIsFromResp {
+						done, retry := splitDeleteGroups(req.(*kmsg.DeleteGroupsRequest), resp)
+						if len(done.Groups) > 0 {
+							addShard(shard(br, done, resp, nil))
+						}
+						req = retry
+					}
+					issue(reqTry{tries, req, err}, avoidBroker)
 					return
 				}
 
@@ -5344,6 +5352,27 @@ func (cl *deleteGroupsSharder) onResp(_ context.Context, _ kmsg.Request, kresp k
 		onRespShardErr(&retErr, err)
 	}
 	return retErr
+}
+
+// Splits req before a retry: done has the groups that resp answers without a
+// retryable error, and retry has the rest. resp keeps only the done groups. If
+// we deleted a group again, the second delete would fail with
+// GROUP_ID_NOT_FOUND.
+func splitDeleteGroups(req *kmsg.DeleteGroupsRequest, resp *kmsg.DeleteGroupsResponse) (done, retry *kmsg.DeleteGroupsRequest) {
+	done, retry = kmsg.NewPtrDeleteGroupsRequest(), kmsg.NewPtrDeleteGroupsRequest()
+	isDone := make(map[string]bool, len(resp.Groups))
+	resp.Groups = slices.DeleteFunc(resp.Groups, func(g kmsg.DeleteGroupsResponseGroup) bool {
+		isDone[g.Group] = !kerr.IsRetriable(kerr.ErrorForCode(g.ErrorCode))
+		return !isDone[g.Group]
+	})
+	for _, group := range req.Groups {
+		if isDone[group] {
+			done.Groups = append(done.Groups, group)
+		} else {
+			retry.Groups = append(retry.Groups, group)
+		}
+	}
+	return done, retry
 }
 
 func (*deleteGroupsSharder) merge(sresps []ResponseShard) (kmsg.Response, error) {
