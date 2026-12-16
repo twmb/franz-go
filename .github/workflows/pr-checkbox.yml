@@ -6,13 +6,19 @@ name: pr-checkbox
 # repository's owner reopens or edits it, and once a maintainer has commented
 # on it or reviewed it.
 #
+# Also closes a pull request from an outside contributor that changes
+# .github/workflows or .github/actions, because a workflow that runs on
+# pull_request runs the pull request's copy. The owner's pushes and reopens
+# are exempt, and so is any push that leaves those directories as the push
+# found them. The checked box does not reopen such a pull request.
+#
 # This runs on pull_request_target with a token that can write to pull
 # requests, which a repository Actions policy allows for this file only. Never
 # check out or run the pull request's code here, and pass event text to the
 # script only through env, never as ${{ }} inside run.
 on:
   pull_request_target:
-    types: [opened, edited, reopened]
+    types: [opened, edited, reopened, synchronize]
 
 permissions:
   pull-requests: write
@@ -33,10 +39,40 @@ jobs:
           BODY: ${{ github.event.pull_request.body }}
           SENDER: ${{ github.event.sender.login }}
           OWNER: ${{ github.repository_owner }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BEFORE: ${{ github.event.before }}
         run: |
+          # Prints the git tree hashes of .github/workflows and
+          # .github/actions at a commit.
+          workflows() {
+            gh api "repos/$REPO/git/trees/$1?recursive=1" --jq '[.tree[] | select(.path == ".github/workflows" or .path == ".github/actions") | .sha] | join(" ")'
+          }
+          base=$(gh api "repos/$REPO/compare/$BASE_SHA...$HEAD_SHA" --jq '.merge_base_commit.sha')
+          at_base=$(workflows "$base")
+          at_head=$(workflows "$HEAD_SHA")
+          changes=false
+          if [ "$at_head" != "$at_base" ]; then
+            changes=true
+          fi
+          # An edit brings no commits, and the owner may bring any.
+          if [ "$changes" = true ] && [ "$ACTION" != edited ] && [ "$SENDER" != "$OWNER" ]; then
+            if [ "$ACTION" = synchronize ]; then
+              at_before=$(workflows "$BEFORE")
+            fi
+            if [ "$ACTION" != synchronize ] || [ "$at_head" != "$at_before" ]; then
+              if [ "$STATE" = open ]; then
+                gh pr close "$NUMBER" --repo "$REPO" --comment "Pull requests from outside contributors cannot change .github/workflows or .github/actions. Please open a new pull request without those changes, or open an issue that describes the change."
+              fi
+              exit 0
+            fi
+          fi
+          if [ "$ACTION" = synchronize ]; then
+            exit 0
+          fi
           if printf '%s\n' "$BODY" | grep -qiE '^[[:space:]]*-[[:space:]]*\[x\][[:space:]]*I evaluated this change myself'; then
             closer=$(gh api "repos/$REPO/issues/$NUMBER" --jq '.closed_by.login // ""')
-            if [ "$STATE" = closed ] && [ "$closer" = "github-actions[bot]" ]; then
+            if [ "$STATE" = closed ] && [ "$closer" = "github-actions[bot]" ] && [ "$changes" = false ]; then
               gh pr reopen "$NUMBER" --repo "$REPO"
             fi
             exit 0
