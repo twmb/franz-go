@@ -193,18 +193,22 @@ out:
 			c.gzPool = sync.Pool{New: func() any { c, _ := gzip.NewWriterLevel(nil, level); return c }}
 		case CodecSnappy: // (no pool needed for snappy)
 		case CodecLz4:
-			level := max(codec.level, 0)
-			fn := func() any { return lz4.NewWriter(new(bytes.Buffer)) }
+			// We use 1MiB blocks rather than the 4MiB default: an lz4
+			// writer and reader each allocate two buffers of the block
+			// size, and a batch of the default ProducerBatchMaxBytes
+			// fits in one block.
+			opts := []lz4.Option{lz4.BlockSizeOption(lz4.Block1Mb)}
+			level := lz4.CompressionLevelOption(lz4.CompressionLevel(max(codec.level, 0)))
 			w := lz4.NewWriter(new(bytes.Buffer))
-			if err := w.Apply(lz4.CompressionLevelOption(lz4.CompressionLevel(level))); err == nil {
-				fn = func() any {
-					w := lz4.NewWriter(new(bytes.Buffer))
-					w.Apply(lz4.CompressionLevelOption(lz4.CompressionLevel(level)))
-					return w
-				}
+			if err := w.Apply(level); err == nil {
+				opts = append(opts, level)
 			}
 			w.Close()
-			c.lz4Pool = sync.Pool{New: fn}
+			c.lz4Pool = sync.Pool{New: func() any {
+				w := lz4.NewWriter(new(bytes.Buffer))
+				w.Apply(opts...)
+				return w
+			}}
 		case CodecZstd:
 			opts := []zstd.EOption{
 				zstd.WithWindowSize(64 << 10),

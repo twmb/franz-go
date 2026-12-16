@@ -59,10 +59,17 @@ func TestNewCompressor(t *testing.T) {
 			{codec: 1, level: 1},
 		}},
 	} {
-		_, err := DefaultCompressor(test.codecs...)
+		c, err := DefaultCompressor(test.codecs...)
 		fail := err != nil
 		if fail != test.fail {
 			t.Errorf("#%d: ok? %v, exp ok? %v", i, !fail, !test.fail)
+		}
+		// The second byte of an lz4 frame descriptor has the block
+		// size: 6 is 1MiB.
+		if !fail && test.codecs[0].codec == CodecLz4 {
+			if out, _ := c.Compress(new(bytes.Buffer), []byte("foo")); out[5]>>4 != 6 {
+				t.Errorf("#%d: lz4 block size %d != exp 6", i, out[5]>>4)
+			}
 		}
 	}
 }
