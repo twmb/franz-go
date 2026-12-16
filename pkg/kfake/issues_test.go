@@ -6293,7 +6293,7 @@ func TestKadmLogDirsRetriedShard(t *testing.T) {
 }
 
 // Ensure sharded requests retry if FindCoordinator fails, if a cached
-// coordinator or leader is down, or if a coordinator moved.
+// coordinator or leader is down or removed, or if a coordinator moved.
 func TestShardedRequestsRetry(t *testing.T) {
 	t.Parallel()
 	names := []string{"a", "b", "c"}
@@ -6430,6 +6430,29 @@ func TestShardedRequestsRetry(t *testing.T) {
 			}
 			if err := issue(cl, req); err != nil {
 				t.Errorf("after the leader died: %v", err)
+			}
+
+			// A metadata update can remove the leader from the client's
+			// brokers after the sharder loads the leader. The Metadata
+			// response below has the same effect: the response names
+			// leader 99, and the response's brokers do not include 99.
+			c = newCluster(t, NumBrokers(3), SeedTopics(1, "t"))
+			metaReq := kmsg.NewPtrMetadataRequest()
+			metaReq.Topics = []kmsg.MetadataRequestTopic{{Topic: kmsg.StringPtr("t")}}
+			meta, err := metaReq.RequestWith(context.Background(), newPlainClient(t, c))
+			if err != nil {
+				t.Fatal(err)
+			}
+			meta.Topics[0].Partitions[0].Leader = 99
+			c.ControlKey(int16(kmsg.Metadata), func(kreq kmsg.Request) (kmsg.Response, error, bool) {
+				if len(kreq.(*kmsg.MetadataRequest).Topics) == 0 {
+					return nil, nil, false
+				}
+				meta.Version = kreq.GetVersion()
+				return meta, nil, true
+			})
+			if err := issue(newPlainClient(t, c, retryFast), req); err != nil {
+				t.Errorf("after the leader was removed: %v", err)
 			}
 		})
 	}

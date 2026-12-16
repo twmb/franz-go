@@ -160,6 +160,13 @@ func isAnyDialErr(err error) bool {
 	return ok && ne.Op == "dial"
 }
 
+// leaderUnreachable reports whether the last try of a request sharded by
+// leader could not reach a cached leader. A sharder reloads the leaders if
+// leaderUnreachable is true.
+func leaderUnreachable(lastErr error) bool {
+	return isAnyDialErr(lastErr) || errors.Is(lastErr, errUnknownBroker)
+}
+
 // isPermanentDialErr reports whether a dial error is a hard configuration
 // problem that no amount of retrying will fix. We treat the following as
 // permanent:

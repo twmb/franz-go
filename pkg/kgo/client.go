@@ -2959,7 +2959,7 @@ type sharder interface {
 	//
 	// This takes the last error if the request is being retried. A sharder
 	// splits a batched request after errBrokerTooOld, and skips cached
-	// metadata after a dial error because the cached leader is down.
+	// metadata if the last try could not reach the cached leader.
 	shard(context.Context, kmsg.Request, error) ([]issueShard, bool, error)
 
 	// onResp is called on a successful response to investigate the
@@ -3114,9 +3114,15 @@ func (cl *Client) handleShardedReq(ctx context.Context, req kmsg.Request) ([]Res
 				tries++
 
 				var br *broker
+				var leaderRemoved bool
 				err := myIssue.err
 				if err == nil && !myIssue.any {
 					br, err = cl.brokerOrErr(ctx, myIssue.broker, errUnknownBroker)
+					// While we run, a metadata update can remove the
+					// leader from cl.brokers after the sharder loaded
+					// the leader and before brokerOrErr. The retry loads
+					// the new leader.
+					leaderRemoved = byLeader && errors.Is(err, errUnknownBroker)
 				} else if err == nil {
 					// Only consume an any-broker rotation slot for
 					// shards that actually go to any broker.
@@ -3127,7 +3133,7 @@ func (cl *Client) handleShardedReq(ctx context.Context, req kmsg.Request) ([]Res
 						}
 					}
 				}
-				if err != nil && !byCoordinator {
+				if err != nil && !byCoordinator && !leaderRemoved {
 					addShard(shard(nil, myIssue.req, nil, err)) // failure to load a broker is a failure to issue a request
 					return
 				}
@@ -3135,7 +3141,9 @@ func (cl *Client) handleShardedReq(ctx context.Context, req kmsg.Request) ([]Res
 				var resp kmsg.Response
 				var retryErr error
 				var errIsFromResp bool
-				if err != nil {
+				if leaderRemoved {
+					retryErr = errChosenBrokerDead // errUnknownBroker is not retryable
+				} else if err != nil {
 					retryErr = cl.parseCoordinatorLoadErr(err)
 				} else {
 					resp, err = br.waitResp(reqCtx, myIssue.req)
@@ -3180,7 +3188,7 @@ func (cl *Client) handleShardedReq(ctx context.Context, req kmsg.Request) ([]Res
 				// If we retry at all, we need to clear `avoidBroker` in
 				// case it's already set. however, if we *do* need to retry
 				// on a different broker, then we set it.
-				if avoidBroker != -1 && br.meta.NodeID == avoidBroker {
+				if avoidBroker != -1 && br != nil && br.meta.NodeID == avoidBroker {
 					shouldRetryNext = false
 				}
 				avoidBroker = -1
@@ -3628,7 +3636,7 @@ func (cl *listOffsetsSharder) shard(ctx context.Context, kreq kmsg.Request, last
 	for _, topic := range req.Topics {
 		need = append(need, topic.Topic)
 	}
-	mapping, err := cl.resolveTopicMeta(ctx, need, !isAnyDialErr(lastErr), 0)
+	mapping, err := cl.resolveTopicMeta(ctx, need, !leaderUnreachable(lastErr), 0)
 	if err != nil {
 		return nil, false, err
 	}
@@ -4296,7 +4304,7 @@ func (cl *deleteRecordsSharder) shard(ctx context.Context, kreq kmsg.Request, la
 	for _, topic := range req.Topics {
 		need = append(need, topic.Topic)
 	}
-	mapping, err := cl.resolveTopicMeta(ctx, need, !isAnyDialErr(lastErr), 0)
+	mapping, err := cl.resolveTopicMeta(ctx, need, !leaderUnreachable(lastErr), 0)
 	if err != nil {
 		return nil, false, err
 	}
@@ -4417,7 +4425,7 @@ func (cl *offsetForLeaderEpochSharder) shard(ctx context.Context, kreq kmsg.Requ
 	for _, topic := range req.Topics {
 		need = append(need, topic.Topic)
 	}
-	mapping, err := cl.resolveTopicMeta(ctx, need, !isAnyDialErr(lastErr), 0)
+	mapping, err := cl.resolveTopicMeta(ctx, need, !leaderUnreachable(lastErr), 0)
 	if err != nil {
 		return nil, false, err
 	}
@@ -4742,7 +4750,7 @@ func (cl *writeTxnMarkersSharder) shard(ctx context.Context, kreq kmsg.Request, 
 			need = append(need, topic.Topic)
 		}
 	}
-	mapping, err := cl.resolveTopicMeta(ctx, need, !isAnyDialErr(lastErr), 0)
+	mapping, err := cl.resolveTopicMeta(ctx, need, !leaderUnreachable(lastErr), 0)
 	if err != nil {
 		return nil, false, err
 	}
@@ -5430,7 +5438,7 @@ func (cl *describeProducersSharder) shard(ctx context.Context, kreq kmsg.Request
 	for _, topic := range req.Topics {
 		need = append(need, topic.Topic)
 	}
-	mapping, err := cl.resolveTopicMeta(ctx, need, !isAnyDialErr(lastErr), 0)
+	mapping, err := cl.resolveTopicMeta(ctx, need, !leaderUnreachable(lastErr), 0)
 	if err != nil {
 		return nil, false, err
 	}
