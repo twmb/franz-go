@@ -214,6 +214,10 @@ out:
 				zstd.WithWindowSize(64 << 10),
 				zstd.WithEncoderConcurrency(1),
 				zstd.WithZeroFrames(true),
+				// The history buffer is at least 1MiB by default,
+				// whatever the window size. With lower memory and our
+				// 64KiB window, the buffer is 192KiB.
+				zstd.WithLowerEncoderMem(true),
 			}
 			fn := func() any {
 				zstdEnc, _ := zstd.NewWriter(nil, opts...)
