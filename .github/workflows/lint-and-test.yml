@@ -87,10 +87,13 @@ jobs:
 
   integration-test-kfake:
     if: github.repository == 'twmb/franz-go'
-    runs-on: ubuntu-latest
-    name: "integration test kfake ${{ matrix.version }}${{ matrix.data-dir && ' (persist)' || '' }}"
+    # Docker on the 26.04 image blocks socketcall, which 32-bit Go needs, see
+    # https://github.com/actions/runner-images/issues/14790.
+    runs-on: ${{ matrix.goarch && 'ubuntu-24.04' || 'ubuntu-latest' }}
+    name: "integration test kfake ${{ matrix.version }}${{ matrix.data-dir && ' (persist)' || '' }}${{ matrix.goarch && format(' ({0})', matrix.goarch) || '' }}"
     container: golang:latest
     strategy:
+      fail-fast: false
       matrix:
         include:
           - version: "0.11.0"
@@ -103,6 +106,9 @@ jobs:
             data-dir: "/tmp/kfake_data"
           - version: "4.1"
             data-dir: ""
+          - version: "4.1"
+            data-dir: ""
+            goarch: "386" # int is 32 bits
     steps:
       - uses: actions/checkout@v4
       - name: Start kfake and run tests
@@ -113,11 +119,12 @@ jobs:
         env:
           KGO_TEST_RF: 1
           KGO_SEEDS: 127.0.0.1:9092
+          GOARCH: ${{ matrix.goarch }}
       - name: Upload kfake logs
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: kfake-logs-${{ matrix.version }}${{ matrix.data-dir && '-persist' || '' }}
+          name: kfake-logs-${{ matrix.version }}${{ matrix.data-dir && '-persist' || '' }}${{ matrix.goarch && format('-{0}', matrix.goarch) || '' }}
           path: /tmp/kfake.log
 
   # A release candidate staged for a vote at dist.apache.org gets its own

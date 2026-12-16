@@ -56,7 +56,7 @@ func (b *balancer) newGraph(
 		topicOwners: make([][]ownerParts, len(b.topicInfos)),
 		partPos:     make([]int32, len(partitionConsumers)),
 	}
-	if grid := len(b.topicInfos) * len(b.members); grid <= 8*len(partitionConsumers) {
+	if grid := int64(len(b.topicInfos)) * int64(len(b.members)); grid <= 8*int64(len(partitionConsumers)) {
 		g.ownerGrid = make([]int32, grid)
 		for i := range g.ownerGrid {
 			g.ownerGrid[i] = -1

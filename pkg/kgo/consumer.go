@@ -2311,7 +2311,7 @@ func (s *consumerSession) handleListOrEpochResults(loaded loadedOffsets) (reload
 				tusing[load.partition] = EpochOffset{load.leaderEpoch, load.offset}
 			}
 
-			// Preserve lastConsumedTime (for AfterMilli fallback on
+			// Preserve lastConsumedMilli (for AfterMilli fallback on
 			// subsequent OffsetOutOfRange) and hwm (for lag metrics)
 			// across validation loads. The cursor is currently
 			// unusable (we're about to allowUsable it), so reading
@@ -2321,7 +2321,7 @@ func (s *consumerSession) handleListOrEpochResults(loaded loadedOffsets) (reload
 			load.cursor.setOffset(cursorOffset{
 				offset:            load.offset,
 				lastConsumedEpoch: load.leaderEpoch,
-				lastConsumedTime:  prior.lastConsumedTime,
+				lastConsumedMilli: prior.lastConsumedMilli,
 				hwm:               prior.hwm,
 			})
 			load.cursor.allowUsable()

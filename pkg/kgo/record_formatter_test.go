@@ -619,6 +619,17 @@ func TestRecordReader(t *testing.T) {
 			in:     "2024-03-05",
 			expErr: true,
 		},
+		// A size past the max int. In a 32-bit int, 1<<32+1 wraps to 1.
+		{
+			layout: "%V%v",
+			in:     "18446744073709551615x",
+			expErr: true,
+		},
+		{
+			layout: "%V%v",
+			in:     "4294967297x",
+			expErr: true,
+		},
 		// Less input than the text after the first field.
 		{
 			layout: "%k, %v\n",
@@ -1499,23 +1510,6 @@ func TestRecordReaderReuse(t *testing.T) {
 	r.SetReader(strings.NewReader("true"))
 	if rec, err := r.ReadRecord(); err != nil || rec.Partition != 1 {
 		t.Errorf("true: got partition %d, err %v, want 1, nil", rec.Partition, err)
-	}
-}
-
-// A size verb whose value overflows int (here math.MaxUint64) must produce a
-// read error, not a panic in make([]byte, n) with a wrapped-negative length.
-func TestRecordReaderOverflowingSizeNoPanic(t *testing.T) {
-	r, err := NewRecordReader(strings.NewReader("18446744073709551615x"), "%V%v")
-	if err != nil {
-		t.Fatalf("unexpected layout parse error: %v", err)
-	}
-	defer func() {
-		if p := recover(); p != nil {
-			t.Fatalf("ReadRecord panicked on an overflowing size verb: %v", p)
-		}
-	}()
-	if _, err := r.ReadRecord(); err == nil {
-		t.Error("got nil error reading an overflowing size verb, want an error")
 	}
 }
 

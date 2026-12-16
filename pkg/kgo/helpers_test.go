@@ -464,7 +464,7 @@ var randsha = func() func() string {
 
 		last = now
 
-		sum := sha256.Sum256([]byte(strconv.Itoa(int(now))))
+		sum := sha256.Sum256([]byte(strconv.FormatInt(now, 10)))
 		return hex.EncodeToString(sum[:])
 	}
 }()

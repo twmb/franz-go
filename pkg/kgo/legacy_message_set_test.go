@@ -78,6 +78,7 @@ func TestLegacyMessageSetInnerOffsets(t *testing.T) {
 		ask     int64
 		set     []byte
 		want    []int64
+		milli   int64 // if non-zero, every record's timestamp
 		wantErr bool
 	}{
 		{
@@ -96,15 +97,17 @@ func TestLegacyMessageSetInnerOffsets(t *testing.T) {
 		},
 		{
 			// The common non-compacted case: relatives 0..2,
-			// wrapper 12 -> absolutes 10..12.
+			// wrapper 12 -> absolutes 10..12. The timestamps
+			// are past 2262, where UnixNano overflows.
 			name: "v1 contiguous",
 			ask:  10,
 			set: wrapLegacySet(1, 12,
-				encodeLegacyMsg(1, 0, 0, 0, []byte("a")),
-				encodeLegacyMsg(1, 1, 0, 0, []byte("b")),
-				encodeLegacyMsg(1, 2, 0, 0, []byte("c")),
+				encodeLegacyMsg(1, 0, 0, 1<<50, []byte("a")),
+				encodeLegacyMsg(1, 1, 0, 1<<50, []byte("b")),
+				encodeLegacyMsg(1, 2, 0, 1<<50, []byte("c")),
 			),
-			want: []int64{10, 11, 12},
+			want:  []int64{10, 11, 12},
+			milli: 1 << 50,
 		},
 		{
 			// Resuming mid-set past a gap: only offsets >= 12 kept.
@@ -170,6 +173,9 @@ func TestLegacyMessageSetInnerOffsets(t *testing.T) {
 				got = append(got, r.Offset)
 				if shareAckFromCtx(r) == nil { // a share consumer acks every record it returns
 					t.Errorf("record at offset %d has no share ack state", r.Offset)
+				}
+				if tc.milli != 0 && r.Timestamp.UnixMilli() != tc.milli {
+					t.Errorf("record at offset %d has timestamp %v, want millisecond %d", r.Offset, r.Timestamp, tc.milli)
 				}
 			}
 			if len(got) != len(tc.want) {

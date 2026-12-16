@@ -2148,7 +2148,7 @@ func (b *recBatch) appendRecord(pr promisedRec, nums recordNumbers) {
 	b.wireLength += nums.wireLength()
 	b.v1wireLength += messageSet1Length(pr.Record)
 	if len(b.records) == 0 {
-		b.firstTimestamp = pr.Timestamp.UnixNano() / 1e6
+		b.firstTimestamp = pr.Timestamp.UnixMilli()
 	} else if nums.tsDelta > b.maxTimestampDelta {
 		b.maxTimestampDelta = nums.tsDelta
 	}
@@ -2571,7 +2571,7 @@ func (b *recBatch) calculateRecordNumbers(r *Record) recordNumbers {
 // recordNumbersAt calculates the numbers for r at position offsetDelta in
 // the batch.
 func (b *recBatch) recordNumbersAt(r *Record, offsetDelta int32) recordNumbers {
-	tsMillis := r.Timestamp.UnixNano() / 1e6
+	tsMillis := r.Timestamp.UnixMilli()
 	tsDelta := tsMillis - b.firstTimestamp
 
 	// If this is to be the first record in the batch, then our timestamp
@@ -2756,11 +2756,12 @@ func (recBuf *recBuf) mergeBacklog(cc *compressor, codec CompressionCodecType) {
 		recBuf.mu.Unlock()
 		return
 	}
-	var total, size int
+	var total int
+	var size int64 // a backlog can pass 2 GiB
 	for _, b := range span {
 		b.frozen = true
 		total += len(b.records)
-		size += int(b.wireLength)
+		size += int64(b.wireLength)
 	}
 	recBuf.merging = true
 	recBuf.mu.Unlock()
@@ -2829,10 +2830,10 @@ func (recBuf *recBuf) mergeBacklog(cc *compressor, codec CompressionCodecType) {
 // on the next drain. Returns how many sources were consumed, the cut one
 // included, and false if the merge must be discarded, in which case the
 // caller recycles m and the tail.
-func (recBuf *recBuf) mergeSpan(span []*recBatch, total, size int, cc *compressor, codec CompressionCodecType) (m, tail *recBatch, consumed int, ok bool) {
+func (recBuf *recBuf) mergeSpan(span []*recBatch, total int, size int64, cc *compressor, codec CompressionCodecType) (m, tail *recBatch, consumed int, ok bool) {
 	buf := byteBuffers.Get().(*bytes.Buffer)
 	buf.Reset()
-	buf.Grow(min(size, int(recBuf.maxRecordBatchBytes))) // the blob's ceiling; one allocation for a fresh buffer rather than doubling up to it
+	buf.Grow(int(min(size, int64(recBuf.maxRecordBatchBytes)))) // the blob's ceiling; one allocation for a fresh buffer rather than doubling up to it
 	sc := cc.newStream(codec, buf)
 	m = recBuf.newRecordBatchN(total)
 	m.frozen = true
@@ -2942,7 +2943,7 @@ func (recBuf *recBuf) mergeSpan(span []*recBatch, total, size int, cc *compresso
 // own stamps back.
 func (b *recBatch) renumber(pr promisedRec, oldOff int32) recordNumbers {
 	length, oldTs := pr.lengthAndTimestampDelta()
-	nums := recordNumbers{tsDelta: pr.Timestamp.UnixNano()/1e6 - b.firstTimestamp}
+	nums := recordNumbers{tsDelta: pr.Timestamp.UnixMilli() - b.firstTimestamp}
 	if len(b.records) == 0 {
 		nums.tsDelta = 0
 	}

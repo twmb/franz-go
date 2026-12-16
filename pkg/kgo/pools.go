@@ -77,9 +77,7 @@ type PoolDecompressBytes interface {
 type PoolKRecords interface {
 	// GetKRecords returns a slice with capacity n.
 	GetKRecords(n int) []kmsg.Record
-	// PutKRecords puts a slice back into the pool. Every record is
-	// zeroed, save for its Headers slice: the decoder reuses that
-	// slice's capacity on the next get.
+	// PutKRecords puts a slice back into the pool.
 	PutKRecords([]kmsg.Record)
 }
 
@@ -135,7 +133,7 @@ func (r *Record) Recycle() {
 	if v == nil {
 		return
 	}
-	*r = Record{} // prevent the Record from hanging onto anything; *kmsg.Record is already cleared during processing
+	*r = Record{} // prevent the Record from hanging onto anything
 	ps := v.(*recordPools)
 
 	r0 := &ps.recs[0]

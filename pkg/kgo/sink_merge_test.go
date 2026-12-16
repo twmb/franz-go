@@ -17,7 +17,8 @@ import (
 // limit and buffers n records of ~100 byte values, each record's value
 // either repeating a pattern or random bytes. Every fifth record has no
 // key, every seventh an empty value, every third headers, and timestamps
-// spread over days, out of order.
+// spread over days, out of order, in a year past 2262, where UnixNano
+// overflows.
 func mergeHarness(t *testing.T, codec CompressionCodec, limit int32, n int, random bool) (*sink, *recBuf, []*Record) {
 	t.Helper()
 	cl, s, r := sinkHarness(t)
@@ -25,7 +26,7 @@ func mergeHarness(t *testing.T, codec CompressionCodec, limit int32, n int, rand
 	cl.cfg.compressor, _ = DefaultCompressor(codec)
 	r.maxRecordBatchBytes = limit
 	rng := rand.New(rand.NewSource(1))
-	base := time.Now()
+	base := time.UnixMilli(1 << 50)
 	var recs []*Record
 	for i := range n {
 		v := bytes.Repeat([]byte("abcdefghij"), 10)
@@ -100,6 +101,13 @@ func verifyBatch(t *testing.T, r *recBuf, b *recBatch) []*Record {
 		if !bytes.Equal(got, want) {
 			t.Fatalf("v%d: decompressed records differ from serializing the batch's records", version)
 		}
+		decoded := make([]Record, len(recs))
+		readRawRecordsDirect(context.Background(), decoded, got, "", 0, &kb)
+		for i, rec := range recs {
+			if ts := rec.Timestamp.Truncate(time.Millisecond); !decoded[i].Timestamp.Equal(ts) {
+				t.Fatalf("v%d: record %d decodes with timestamp %v, want %v", version, i, decoded[i].Timestamp, ts)
+			}
+		}
 	}
 	return recs
 }
@@ -117,6 +125,7 @@ func TestMergeBacklog(t *testing.T) {
 				const n, limit = 500, 4096
 				s, r, want := mergeHarness(t, codec, limit, n, random)
 				sources, merged, biggest := len(r.batches), 0, 0
+				verifyBatch(t, r, r.batches[0]) // before any merge
 				var got []*Record
 				for len(r.batches) > 0 {
 					s.mergeBacklogs()
@@ -172,6 +181,19 @@ func TestMergeBacklogMaxDecompressed(t *testing.T) {
 		if got[i] != want[i] {
 			t.Fatalf("record %d is not the record produced %dth", i, i)
 		}
+	}
+
+	// A backlog of over 2 GiB, past a 32-bit int, merges as well. The
+	// records share a value, so they need little memory.
+	r.maxRecordBatchBytes = 1 << 20
+	r.cl.cfg.maxDecompressBatchBytes = 2 << 20
+	shared := make([]byte, 1<<19)
+	for range 5000 {
+		r.bufferRecord(promisedRec{ctx: context.Background(), promise: func(*Record, error) {}, Record: &Record{Value: shared, Context: context.Background()}}, false)
+	}
+	s.mergeBacklogs()
+	if r.batches[0].stream == nil {
+		t.Fatal("did not merge a backlog of over 2 GiB")
 	}
 }
 

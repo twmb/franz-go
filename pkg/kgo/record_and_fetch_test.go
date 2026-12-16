@@ -152,11 +152,16 @@ func TestNewRecordAttrs(t *testing.T) {
 
 // A record length whose varint overflows makes kbin.Varint report a negative
 // number of bytes read; that must stop decoding rather than slice in[:total]
-// with a negative total.
+// with a negative total. A max int32 length must stop decoding as well: adding
+// the number of bytes read to it overflows a 32-bit int.
 func TestReadRawRecordsOverflowingLength(t *testing.T) {
-	in := []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0x01, 0x02, 0x03}
-	if n := readRawRecordsDirect(context.Background(), make([]Record, 2), in, "t", 0, new(kmsg.RecordBatch)); n != 0 {
-		t.Errorf("decoded %d records, want none", n)
+	for _, in := range [][]byte{
+		{0xff, 0xff, 0xff, 0xff, 0xff, 0x01, 0x02, 0x03},
+		{0xfe, 0xff, 0xff, 0xff, 0x0f, 0x01, 0x02, 0x03},
+	} {
+		if n := readRawRecordsDirect(context.Background(), make([]Record, 2), in, "t", 0, new(kmsg.RecordBatch)); n != 0 {
+			t.Errorf("decoded %d records from %x, want none", n, in)
+		}
 	}
 }
 
@@ -221,8 +226,8 @@ func TestReadRawRecordsDirect(t *testing.T) {
 		batch := &kmsg.RecordBatch{
 			FirstOffset:          rng.Int64N(1 << 40),
 			Attributes:           int16(rng.IntN(1 << 7)), // bits 0-6 are defined; kgo uses bit 7 internally for v0 messages
-			FirstTimestamp:       rng.Int64N(1 << 42),
-			MaxTimestamp:         rng.Int64N(1 << 42),
+			FirstTimestamp:       rng.Int64N(1 << 52),     // up to 142k years, past 2262, where UnixNano overflows
+			MaxTimestamp:         rng.Int64N(1 << 52),
 			ProducerID:           rng.Int64N(1 << 20),
 			ProducerEpoch:        int16(rng.IntN(1 << 15)),
 			PartitionLeaderEpoch: rng.Int32N(1 << 20),
