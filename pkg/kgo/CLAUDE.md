@@ -87,8 +87,9 @@ ask for a standing per-file grant scoped to that file and session.
 
 DRY is about logic, not line counts. Reject helpers that exist to
 differentiate callers with a `bool` flag (that's two operations with
-shared infrastructure, not one operation with a knob) or that save
-fewer than ~5 lines per site. Accept helpers that name a genuinely
+shared infrastructure, not one operation with a knob). Extract a helper
+that two or three call sites share, even a short one; inline a helper
+with one caller, even at 5 lines. Accept helpers that name a genuinely
 duplicated operation, have one job, and leave the call site reading
 like the operation it is performing.
 
