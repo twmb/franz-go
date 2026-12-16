@@ -66,10 +66,11 @@ func isRetryableBrokerErr(err error) bool {
 		//   - cl.broker() unpinned admin: should rotate to a different
 		//     broker via shouldRetryNext, which calls cl.broker()'s
 		//     built-in rotation.
-		//   - Cached controller/coordinator: should clear the cache and
-		//     re-resolve, then retry (handled by failDial).
+		//   - Cached controller/coordinator/leader: should clear the
+		//     cache and re-resolve, then retry (handled by handleDialErr).
 		//   - Broker pinned by ID (Broker.RetriableRequest): should retry
-		//     the same broker bounded by retryTimeout (also failDial).
+		//     the same broker bounded by retryTimeout (also
+		//     handleDialErr).
 		//   - Sink (produce) and source (fetch): should refresh metadata
 		//     and remap to the new partition leader (handled at the
 		//     sink/source call sites).

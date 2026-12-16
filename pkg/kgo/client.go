@@ -1767,27 +1767,23 @@ type retryable struct {
 	parseLoadErr func(error) error
 }
 
-type failDial struct {
-	clearFn func()
-}
-
 // handleDialErr converts transient dial errors into errChosenBrokerDead so
-// that the retryable loop retries with backoff. isRetryableBrokerErr excludes
-// dial errors by design, and shouldRetryNext cannot help because pinned broker
+// that the caller retries with backoff. isRetryableBrokerErr excludes dial
+// errors by design, and shouldRetryNext cannot help because pinned broker
 // functions return the same broker every time.
 //
-// On every dial failure we call clearFn to drop cached controller and
-// coordinator entries pointing at the dead broker. We call it every time, not just
-// once, because between retries the cache may be repopulated with a different
-// broker that also fails. The clearFns are idempotent.
+// We drop cached controller and coordinator entries pointing at the dead
+// broker on every dial failure, because between retries the cache may be
+// repopulated with a different broker that also fails.
 //
 // Permanent dial errors (NXDOMAIN, EACCES, EPERM) still clear the cache but
 // are not retried. Retries are bounded by retryTimeout / ctx / RequestRetries.
-func (d *failDial) handleDialErr(err error) error {
+func (cl *Client) handleDialErr(node int32, err error) error {
 	if !isAnyDialErr(err) {
 		return err
 	}
-	d.clearFn()
+	cl.forgetControllerID(node)
+	cl.deleteStaleCoordinatorsByNode(node)
 	if isPermanentDialErr(err) {
 		return err
 	}
@@ -2500,13 +2496,9 @@ func (cl *Client) handleAdminReq(ctx context.Context, req kmsg.Request) Response
 		return cl.controller(ctx)
 	})
 
-	d := failDial{clearFn: func() {
-		cl.forgetControllerID(r.last.meta.NodeID)
-		cl.deleteStaleCoordinatorsByNode(r.last.meta.NodeID)
-	}}
 	r.parseRetryErr = func(resp kmsg.Response, err error) error {
 		if err != nil {
-			return d.handleDialErr(err)
+			return cl.handleDialErr(r.last.meta.NodeID, err)
 		}
 		var code int16
 		switch t := resp.(type) {
@@ -2717,6 +2709,23 @@ func (cl *Client) handleCoordinatorReqSimple(ctx context.Context, typ int8, name
 	return shard(coordinator, req, resp, err)
 }
 
+func (cl *Client) parseCoordinatorLoadErr(err error) error {
+	if !isDialNonTimeoutErr(err) || isPermanentDialErr(err) {
+		return err
+	}
+	cl.brokersMu.RLock()
+	defer cl.brokersMu.RUnlock()
+	if len(cl.brokers) == 0 && len(cl.loadSeeds()) <= 1 {
+		// We have no other broker to try. We fail fast because the
+		// seed's address may be wrong.
+		return err
+	}
+	// Dial errors are not retryable, so we return errChosenBrokerDead to
+	// make the caller retry. If the caller runs out of retries, the caller
+	// returns the dial error.
+	return errChosenBrokerDead
+}
+
 // handleReqWithCoordinator issues a request to a coordinator and retries if
 // the request fails with a retryable error.
 //
@@ -2737,29 +2746,10 @@ func (cl *Client) handleReqWithCoordinator(
 	req kmsg.Request,
 ) (*broker, kmsg.Response, error) {
 	r := cl.retryableBrokerFn(coordinator)
-	r.parseLoadErr = func(err error) error {
-		if !isDialNonTimeoutErr(err) || isPermanentDialErr(err) {
-			return err
-		}
-		cl.brokersMu.RLock()
-		defer cl.brokersMu.RUnlock()
-		if len(cl.brokers) == 0 && len(cl.loadSeeds()) <= 1 {
-			// We have no other broker to try. We fail fast because the
-			// seed's address may be wrong.
-			return err
-		}
-		// Dial errors are not retryable, so we return errChosenBrokerDead
-		// to make Request retry. If Request runs out of retries, Request
-		// returns the dial error.
-		return errChosenBrokerDead
-	}
-	d := failDial{clearFn: func() {
-		cl.forgetControllerID(r.last.meta.NodeID)
-		cl.deleteStaleCoordinatorsByNode(r.last.meta.NodeID)
-	}}
+	r.parseLoadErr = cl.parseCoordinatorLoadErr
 	r.parseRetryErr = func(resp kmsg.Response, err error) error {
 		if err != nil {
-			return d.handleDialErr(err)
+			return cl.handleDialErr(r.last.meta.NodeID, err)
 		}
 		var code int16
 		switch t := resp.(type) {
@@ -2920,15 +2910,9 @@ func (b *Broker) request(ctx context.Context, retry bool, req kmsg.Request) (kms
 	})
 	// Pinned by ID: on dial failure, retry with backoff to give
 	// the broker time to come back (e.g. rolling restart).
-	// Also clear cached controller/coordinator entries pointing
-	// at this broker so other code paths re-resolve.
-	d := failDial{clearFn: func() {
-		b.cl.forgetControllerID(b.id)
-		b.cl.deleteStaleCoordinatorsByNode(b.id)
-	}}
 	r.parseRetryErr = func(_ kmsg.Response, err error) error {
 		if err != nil {
-			return d.handleDialErr(err)
+			return b.cl.handleDialErr(b.id, err)
 		}
 		return nil
 	}
@@ -2963,12 +2947,9 @@ type sharder interface {
 	// is some pre-loading that needs to happen. If an error is returned,
 	// the request that was intended for splitting is failed wholesale.
 	//
-	// Due to sharded requests not being retryable if a response is
-	// received, to avoid stale coordinator errors, this function should
-	// not use any previously cached metadata.
-	//
-	// This takes the last error if the request is being retried, which is
-	// currently only useful for errBrokerTooOld.
+	// This takes the last error if the request is being retried. A sharder
+	// splits a batched request after errBrokerTooOld, and skips cached
+	// metadata after a dial error because the cached leader is down.
 	shard(context.Context, kmsg.Request, error) ([]issueShard, bool, error)
 
 	// onResp is called on a successful response to investigate the
@@ -2989,25 +2970,26 @@ var noShardRetryCtx = func() *string { s := "no_shard_retry"; return &s }()
 func (cl *Client) handleShardedReq(ctx context.Context, req kmsg.Request) ([]ResponseShard, shardMerge) {
 	// First, determine our sharder.
 	var sharder sharder
+	var byCoordinator, byLeader bool
 	switch req.(type) {
 	case *kmsg.ListOffsetsRequest:
-		sharder = &listOffsetsSharder{cl}
+		sharder, byLeader = &listOffsetsSharder{cl}, true
 	case *kmsg.OffsetFetchRequest:
-		sharder = &offsetFetchSharder{cl}
+		sharder, byCoordinator = &offsetFetchSharder{cl}, true
 	case *kmsg.FindCoordinatorRequest:
 		sharder = &findCoordinatorSharder{cl}
 	case *kmsg.DescribeGroupsRequest:
-		sharder = &describeGroupsSharder{cl}
+		sharder, byCoordinator = &describeGroupsSharder{cl}, true
 	case *kmsg.ListGroupsRequest:
 		sharder = &listGroupsSharder{cl}
 	case *kmsg.DeleteRecordsRequest:
-		sharder = &deleteRecordsSharder{cl}
+		sharder, byLeader = &deleteRecordsSharder{cl}, true
 	case *kmsg.OffsetForLeaderEpochRequest:
-		sharder = &offsetForLeaderEpochSharder{cl}
+		sharder, byLeader = &offsetForLeaderEpochSharder{cl}, true
 	case *kmsg.AddPartitionsToTxnRequest:
-		sharder = &addPartitionsToTxnSharder{cl}
+		sharder, byCoordinator = &addPartitionsToTxnSharder{cl}, true
 	case *kmsg.WriteTxnMarkersRequest:
-		sharder = &writeTxnMarkersSharder{cl}
+		sharder, byLeader = &writeTxnMarkersSharder{cl}, true
 	case *kmsg.DescribeConfigsRequest:
 		sharder = &describeConfigsSharder{cl}
 	case *kmsg.AlterConfigsRequest:
@@ -3017,21 +2999,21 @@ func (cl *Client) handleShardedReq(ctx context.Context, req kmsg.Request) ([]Res
 	case *kmsg.DescribeLogDirsRequest:
 		sharder = &describeLogDirsSharder{cl}
 	case *kmsg.DeleteGroupsRequest:
-		sharder = &deleteGroupsSharder{cl}
+		sharder, byCoordinator = &deleteGroupsSharder{cl}, true
 	case *kmsg.IncrementalAlterConfigsRequest:
 		sharder = &incrementalAlterConfigsSharder{cl}
 	case *kmsg.DescribeProducersRequest:
-		sharder = &describeProducersSharder{cl}
+		sharder, byLeader = &describeProducersSharder{cl}, true
 	case *kmsg.DescribeTransactionsRequest:
-		sharder = &describeTransactionsSharder{cl}
+		sharder, byCoordinator = &describeTransactionsSharder{cl}, true
 	case *kmsg.ListTransactionsRequest:
 		sharder = &listTransactionsSharder{cl}
 	case *kmsg.ConsumerGroupDescribeRequest:
-		sharder = &consumerGroupDescribeSharder{cl}
+		sharder, byCoordinator = &consumerGroupDescribeSharder{cl}, true
 	case *kmsg.ShareGroupDescribeRequest:
-		sharder = &shareGroupDescribeSharder{cl}
+		sharder, byCoordinator = &shareGroupDescribeSharder{cl}, true
 	case *kmsg.DescribeShareGroupOffsetsRequest:
-		sharder = &describeShareGroupOffsetsSharder{cl}
+		sharder, byCoordinator = &describeShareGroupOffsetsSharder{cl}, true
 	}
 
 	// If a request fails, we re-shard it (in case it needs to be split
@@ -3115,11 +3097,6 @@ func (cl *Client) handleShardedReq(ctx context.Context, req kmsg.Request) ([]Res
 				reqCtx = context.WithValue(ctx, ctxPinReq, myIssue.pin)
 			}
 
-			if myIssue.err != nil {
-				addShard(shard(nil, myIssue.req, nil, myIssue.err))
-				continue
-			}
-
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
@@ -3127,10 +3104,10 @@ func (cl *Client) handleShardedReq(ctx context.Context, req kmsg.Request) ([]Res
 				tries++
 
 				var br *broker
-				var err error
-				if !myIssue.any {
+				err := myIssue.err
+				if err == nil && !myIssue.any {
 					br, err = cl.brokerOrErr(ctx, myIssue.broker, errUnknownBroker)
-				} else {
+				} else if err == nil {
 					// Only consume an any-broker rotation slot for
 					// shards that actually go to any broker.
 					br = cl.broker()
@@ -3140,17 +3117,29 @@ func (cl *Client) handleShardedReq(ctx context.Context, req kmsg.Request) ([]Res
 						}
 					}
 				}
-				if err != nil {
+				if err != nil && !byCoordinator {
 					addShard(shard(nil, myIssue.req, nil, err)) // failure to load a broker is a failure to issue a request
 					return
 				}
 
-				resp, err := br.waitResp(reqCtx, myIssue.req)
+				var resp kmsg.Response
+				var retryErr error
 				var errIsFromResp bool
-				if err == nil {
-					err = sharder.onResp(ctx, myIssue.req, resp) // perform some potential cleanup, and potentially receive an error to retry
-					if _, ok := errors.AsType[*kerr.Error](err); ok {
-						errIsFromResp = true
+				if err != nil {
+					retryErr = cl.parseCoordinatorLoadErr(err)
+				} else {
+					resp, err = br.waitResp(reqCtx, myIssue.req)
+					if err == nil {
+						err = sharder.onResp(ctx, myIssue.req, resp) // perform some potential cleanup, and potentially receive an error to retry
+						if _, ok := errors.AsType[*kerr.Error](err); ok {
+							errIsFromResp = true
+						}
+					}
+					retryErr = err
+					if (byCoordinator || byLeader) && !myIssue.any {
+						// If the broker is down, we reshard to find the
+						// new coordinator or leader.
+						retryErr = cl.handleDialErr(myIssue.broker, err)
 					}
 				}
 
@@ -3160,17 +3149,17 @@ func (cl *Client) handleShardedReq(ctx context.Context, req kmsg.Request) ([]Res
 				//
 				// If a pinned req fails with errBrokerTooOld, we always retry
 				// immediately. The request was not even issued. However, as a
-				// safety, we only do this 3 times to avoid some super weird
-				// pathological spin loop.
+				// safety, we stop if the retry also fails with errBrokerTooOld,
+				// to avoid some super weird pathological spin loop.
 				//
 				// We do retry on pinnedOld even if noRetries==true because
 				// the request was not issued; the sharder may handle
 				// errBrokerTooOld by pinning / splitting differently next try.
 				var (
 					backoff         = cl.cfg.retryBackoff(tries)
-					pinnedOld       = reshardable && isPinned && errors.Is(err, errBrokerTooOld) && tries <= 3
+					pinnedOld       = reshardable && isPinned && errors.Is(err, errBrokerTooOld) && !errors.Is(try.lastErr, errBrokerTooOld)
 					notTimedOut     = retryTimeout == 0 || time.Now().Add(backoff).Sub(start) <= retryTimeout
-					shouldRetry     = cl.shouldRetry(tries, err)
+					shouldRetry     = cl.shouldRetry(tries, retryErr)
 					shouldRetryNext = myIssue.any && cl.shouldRetryNext(tries, err)
 				)
 
@@ -3649,7 +3638,7 @@ func (l *unknownErrShards) collect(mkreq, mergeParts any) []issueShard {
 // handles sharding ListOffsetsRequest
 type listOffsetsSharder struct{ *Client }
 
-func (cl *listOffsetsSharder) shard(ctx context.Context, kreq kmsg.Request, _ error) ([]issueShard, bool, error) {
+func (cl *listOffsetsSharder) shard(ctx context.Context, kreq kmsg.Request, lastErr error) ([]issueShard, bool, error) {
 	req := kreq.(*kmsg.ListOffsetsRequest)
 
 	// For listing offsets, we need the broker leader for each partition we
@@ -3661,7 +3650,7 @@ func (cl *listOffsetsSharder) shard(ctx context.Context, kreq kmsg.Request, _ er
 	for _, topic := range req.Topics {
 		need = append(need, topic.Topic)
 	}
-	mapping, err := cl.resolveTopicMeta(ctx, need, true, 0)
+	mapping, err := cl.resolveTopicMeta(ctx, need, !isAnyDialErr(lastErr), 0)
 	if err != nil {
 		return nil, false, err
 	}
@@ -4322,14 +4311,14 @@ func (*listGroupsSharder) merge(sresps []ResponseShard) (kmsg.Response, error) {
 // handle sharding DeleteRecordsRequest
 type deleteRecordsSharder struct{ *Client }
 
-func (cl *deleteRecordsSharder) shard(ctx context.Context, kreq kmsg.Request, _ error) ([]issueShard, bool, error) {
+func (cl *deleteRecordsSharder) shard(ctx context.Context, kreq kmsg.Request, lastErr error) ([]issueShard, bool, error) {
 	req := kreq.(*kmsg.DeleteRecordsRequest)
 
 	var need []string
 	for _, topic := range req.Topics {
 		need = append(need, topic.Topic)
 	}
-	mapping, err := cl.resolveTopicMeta(ctx, need, true, 0)
+	mapping, err := cl.resolveTopicMeta(ctx, need, !isAnyDialErr(lastErr), 0)
 	if err != nil {
 		return nil, false, err
 	}
@@ -4443,14 +4432,14 @@ func (*deleteRecordsSharder) merge(sresps []ResponseShard) (kmsg.Response, error
 // handle sharding OffsetForLeaderEpochRequest
 type offsetForLeaderEpochSharder struct{ *Client }
 
-func (cl *offsetForLeaderEpochSharder) shard(ctx context.Context, kreq kmsg.Request, _ error) ([]issueShard, bool, error) {
+func (cl *offsetForLeaderEpochSharder) shard(ctx context.Context, kreq kmsg.Request, lastErr error) ([]issueShard, bool, error) {
 	req := kreq.(*kmsg.OffsetForLeaderEpochRequest)
 
 	var need []string
 	for _, topic := range req.Topics {
 		need = append(need, topic.Topic)
 	}
-	mapping, err := cl.resolveTopicMeta(ctx, need, true, 0)
+	mapping, err := cl.resolveTopicMeta(ctx, need, !isAnyDialErr(lastErr), 0)
 	if err != nil {
 		return nil, false, err
 	}
@@ -4757,7 +4746,7 @@ func (*addPartitionsToTxnSharder) merge(sresps []ResponseShard) (kmsg.Response, 
 // handle sharding WriteTxnMarkersRequest
 type writeTxnMarkersSharder struct{ *Client }
 
-func (cl *writeTxnMarkersSharder) shard(ctx context.Context, kreq kmsg.Request, _ error) ([]issueShard, bool, error) {
+func (cl *writeTxnMarkersSharder) shard(ctx context.Context, kreq kmsg.Request, lastErr error) ([]issueShard, bool, error) {
 	req := kreq.(*kmsg.WriteTxnMarkersRequest)
 
 	var need []string
@@ -4766,7 +4755,7 @@ func (cl *writeTxnMarkersSharder) shard(ctx context.Context, kreq kmsg.Request, 
 			need = append(need, topic.Topic)
 		}
 	}
-	mapping, err := cl.resolveTopicMeta(ctx, need, true, 0)
+	mapping, err := cl.resolveTopicMeta(ctx, need, !isAnyDialErr(lastErr), 0)
 	if err != nil {
 		return nil, false, err
 	}
@@ -5426,14 +5415,14 @@ func (*incrementalAlterConfigsSharder) merge(sresps []ResponseShard) (kmsg.Respo
 // handle sharding DescribeProducersRequest
 type describeProducersSharder struct{ *Client }
 
-func (cl *describeProducersSharder) shard(ctx context.Context, kreq kmsg.Request, _ error) ([]issueShard, bool, error) {
+func (cl *describeProducersSharder) shard(ctx context.Context, kreq kmsg.Request, lastErr error) ([]issueShard, bool, error) {
 	req := kreq.(*kmsg.DescribeProducersRequest)
 
 	var need []string
 	for _, topic := range req.Topics {
 		need = append(need, topic.Topic)
 	}
-	mapping, err := cl.resolveTopicMeta(ctx, need, true, 0)
+	mapping, err := cl.resolveTopicMeta(ctx, need, !isAnyDialErr(lastErr), 0)
 	if err != nil {
 		return nil, false, err
 	}

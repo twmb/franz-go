@@ -119,13 +119,15 @@ func TestParseBrokerAddrErrors(t *testing.T) {
 	}
 }
 
-// Ensure commit and metadata requests use their retries if brokers are down.
+// Ensure requests use their retries if brokers are down.
 func TestRequestDialRetry(t *testing.T) {
 	t.Parallel()
 	seeds := []string{"a:9092", "b:9092", "c:9092"}
 	commit := kmsg.NewPtrOffsetCommitRequest()
 	commit.Group = "g"
 	metadata := kmsg.NewPtrMetadataRequest()
+	describe := kmsg.NewPtrDescribeGroupsRequest()
+	describe.Groups = []string{"g1", "g2", "g3"}
 	for _, tt := range []struct {
 		name       string
 		req        kmsg.Request
@@ -148,6 +150,12 @@ func TestRequestDialRetry(t *testing.T) {
 		// next call to return the seed that just failed.
 		{"metadata, other request", metadata, seeds[:2], 0, syscall.ECONNREFUSED, 2, true, 3},
 		{"metadata, lone seed", metadata, seeds[:1], 0, syscall.ECONNREFUSED, 2, false, 1},
+
+		// A sharded request dials once per try to load all coordinators.
+		{"describe groups, refused", describe, seeds, 0, syscall.ECONNREFUSED, 2, false, 3},
+		{"describe groups, no retries", describe, seeds, 0, syscall.ECONNREFUSED, 0, false, 1},
+		{"describe groups, permanent", describe, seeds, 0, syscall.EACCES, 2, false, 1},
+		{"describe groups, lone seed", describe, seeds[:1], 0, syscall.ECONNREFUSED, 2, false, 1},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			var (

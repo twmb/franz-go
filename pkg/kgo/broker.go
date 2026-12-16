@@ -358,7 +358,7 @@ func (b *broker) reqVersion(ctx context.Context, req kmsg.Request) (int16, error
 	//   sharded requests because those *start* high and then downgrade,
 	//   except for AddPartitionsToTxn which outright should not be issued on
 	//   newer brokers (and newer brokers support older requests). Worst
-	//   case, after three spins, the request will stop retrying and fail.
+	//   case, the request fails the second time and stops retrying.
 	//
 	// * If the user pinned max lower than the broker min AND there is no
 	//   pinning, this error should be "errBrokerTooNew". This is quite
