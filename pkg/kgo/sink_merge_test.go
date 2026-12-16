@@ -3,6 +3,7 @@ package kgo
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"math/rand"
 	"runtime"
@@ -307,7 +308,7 @@ func TestMergeSpanSwept(t *testing.T) {
 }
 
 // A merged batch the sink's version cannot carry fails only once nothing
-// is inflight ahead of it: failAllRecords would drop the inflight batches
+// is inflight ahead of it: failFromBatch0 would drop the inflight batches
 // too, and the sequence chain with them.
 func TestMergeUnsupportedWaitsForInflight(t *testing.T) {
 	t.Parallel()
@@ -327,8 +328,18 @@ func TestMergeUnsupportedWaitsForInflight(t *testing.T) {
 	r.cl.finishBatch(b0, 5, 0, 0, nil)
 	b0.decInflight()
 	r.mu.Unlock()
+	later := make(chan error, 1)
+	r.bufferRecord(promisedRec{ctx: context.Background(), promise: func(_ *Record, err error) { later <- err }, Record: &Record{Value: []byte("v"), Context: context.Background()}}, false)
 	if req, _, _ := s.createReq(5, 0); len(req.batches.bs) != 0 || r.batches != nil {
 		t.Fatal("createReq did not fail the merged batch once it was the head")
+	}
+	select {
+	case err := <-later:
+		if !errors.Is(err, errMergedBatchUnsupported) || !errors.Is(err, errEarlierRecordFailed) {
+			t.Fatalf("a batch after the merged batch failed with %v, want errMergedBatchUnsupported and errEarlierRecordFailed", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the batch after the merged batch did not fail")
 	}
 }
 

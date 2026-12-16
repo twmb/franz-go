@@ -6638,7 +6638,7 @@ func TestPausedTopicSplitAcrossFetchEntries(t *testing.T) {
 // TestIssue1581 ensures that when the broker rejects a batch, only the records
 // the broker names have a RecordMessage, and only records in the rejected batch
 // fail with ErrRecordRejected. The partition's next batch is failed as well,
-// with the broker's plain error.
+// and its error says that an earlier record failed.
 func TestIssue1581(t *testing.T) {
 	t.Parallel()
 	const topic, batchMsg = "issue-1581", "the batch is invalid"
@@ -6706,7 +6706,7 @@ func TestIssue1581(t *testing.T) {
 
 			for i, err := range errs {
 				if !errors.Is(err, kerr.InvalidRecord) {
-					t.Errorf("record %d: got %v, want INVALID_RECORD", i, err)
+					t.Fatalf("record %d: got %v, want INVALID_RECORD", i, err)
 				}
 				var got kgo.ErrRecordRejected
 				rej, ok := errors.AsType[*kgo.ErrRecordRejected](err)
@@ -6726,8 +6726,151 @@ func TestIssue1581(t *testing.T) {
 				if m := cmp.Or(test.want[i], wantMsg); m != "" && m != wantText {
 					wantText = kerr.InvalidRecord.Message + ": " + m
 				}
+				if i > 2 {
+					wantText = "an earlier record failed: " + wantText
+				}
 				if err.Error() != wantText {
 					t.Errorf("record %d: got %q, want %q", i, err, wantText)
+				}
+			}
+		})
+	}
+}
+
+// Ensure that if the first batch buffered for a partition is canceled, records
+// in later batches fail with "an earlier record failed" and the first batch's
+// error. The same is true of records waiting on a new topic to load, if the
+// first record waiting is canceled or times out. An error that applies to every
+// record, such as an abort, is used as is.
+func TestEarlierRecordFailed(t *testing.T) {
+	t.Parallel()
+	const topic = "foo"
+	faultProduce := func(c *Cluster, err *kerr.Error, when func()) {
+		c.Fault(Fault{Keys: []kmsg.Key{kmsg.Produce}, Topic: topic, Err: err, When: func(kmsg.Request) bool {
+			when()
+			return true
+		}})
+	}
+	// The produce error triggers a metadata update, and every update fails.
+	faultLoad := func(c *Cluster, err *kerr.Error, when func()) {
+		faultProduce(c, kerr.NotLeaderForPartition, func() {})
+		c.Fault(Fault{Keys: []kmsg.Key{kmsg.Metadata}, Topic: topic, Err: err, Count: -1, When: func(kmsg.Request) bool {
+			when()
+			return true
+		}})
+	}
+	// Loads the topic and the producer ID.
+	warm := func(t *testing.T, cl *kgo.Client) {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		cl.Produce(ctx, kgo.StringRecord("warm"), func(_ *kgo.Record, err error) {
+			if err != nil {
+				t.Errorf("warm: %v", err)
+			}
+		})
+		if err := cl.Flush(ctx); err != nil {
+			t.Errorf("warm flush: %v", err)
+		}
+	}
+	// The broker does not answer `key` until the first record fails.
+	blockUntilFailed := func(t *testing.T, c *Cluster, key kmsg.Key, failed <-chan struct{}, during func()) {
+		c.ControlKey(int16(key), func(kmsg.Request) (kmsg.Response, error, bool) {
+			c.SleepControl(func() {
+				during()
+				select {
+				case <-failed:
+				case <-time.After(10 * time.Second):
+					t.Errorf("the first record did not fail while the broker was blocking %s", key.Name())
+				}
+			})
+			return nil, nil, false
+		})
+	}
+	for _, test := range []struct {
+		name string
+		// fail sets up the failure; `failed` is closed once record 0 fails.
+		fail  func(t *testing.T, c *Cluster, cl *kgo.Client, cancel func(), failed <-chan struct{})
+		want  []error // errors every record must match
+		prior int     // the first record that fails because an earlier record failed, 4 for none
+	}{
+		{"canceled loading the topic", func(t *testing.T, c *Cluster, _ *kgo.Client, _ func(), failed <-chan struct{}) {
+			blockUntilFailed(t, c, kmsg.Metadata, failed, func() {}) // we cancel below, once every record is waiting
+		}, []error{context.Canceled}, 1},
+		{"timed out loading the topic", func(t *testing.T, c *Cluster, _ *kgo.Client, _ func(), failed <-chan struct{}) {
+			blockUntilFailed(t, c, kmsg.Metadata, failed, func() {})
+		}, []error{kgo.ErrRecordTimeout}, 1},
+		{"canceled in flight", func(_ *testing.T, c *Cluster, _ *kgo.Client, cancel func(), _ <-chan struct{}) {
+			faultProduce(c, kerr.NotEnoughReplicas, cancel)
+		}, []error{context.Canceled}, 2},
+		{"canceled before sending", func(t *testing.T, _ *Cluster, cl *kgo.Client, cancel func(), _ <-chan struct{}) {
+			warm(t, cl)
+			cancel()
+		}, []error{context.Canceled}, 2},
+		{"canceled while the partition cannot load", func(t *testing.T, c *Cluster, cl *kgo.Client, cancel func(), _ <-chan struct{}) {
+			warm(t, cl)
+			faultLoad(c, kerr.LeaderNotAvailable, cancel)
+		}, []error{context.Canceled, kerr.LeaderNotAvailable}, 2},
+		{"canceled loading the producer ID", func(t *testing.T, c *Cluster, _ *kgo.Client, cancel func(), failed <-chan struct{}) {
+			blockUntilFailed(t, c, kmsg.InitProducerID, failed, cancel)
+		}, []error{context.Canceled}, 2},
+		{"aborted while the partition cannot load", func(t *testing.T, c *Cluster, cl *kgo.Client, _ func(), _ <-chan struct{}) {
+			warm(t, cl)
+			faultLoad(c, kerr.LeaderNotAvailable, func() { go cl.AbortBufferedRecords(context.Background()) })
+		}, []error{kgo.ErrAborting}, 4},
+		{"partition fails to load", func(t *testing.T, c *Cluster, cl *kgo.Client, _ func(), _ <-chan struct{}) {
+			warm(t, cl)
+			faultLoad(c, kerr.TopicAuthorizationFailed, func() {})
+		}, []error{kerr.TopicAuthorizationFailed}, 4},
+		{"topic does not exist", func(_ *testing.T, c *Cluster, _ *kgo.Client, _ func(), _ <-chan struct{}) {
+			faultLoad(c, kerr.UnknownTopicOrPartition, func() {})
+		}, []error{kerr.UnknownTopicOrPartition}, 4},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			c := newCluster(t, NumBrokers(1), SeedTopics(1, topic))
+			opts := []kgo.Opt{kgo.DefaultProduceTopic(topic), kgo.ManualFlushing(), kgo.MetadataMinAge(50 * time.Millisecond)}
+			if test.want[0] == kgo.ErrRecordTimeout {
+				opts = append(opts, kgo.RecordDeliveryTimeout(time.Second)) // the minimum
+			}
+			cl := newPlainClient(t, c, opts...)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			failed := make(chan struct{})
+			test.fail(t, c, cl, cancel, failed)
+
+			// A batch cannot fit both big records, so the first batch is
+			// records 0 and 1, the only records that use the context we cancel.
+			big := strings.Repeat("x", 600<<10)
+			errs := make([]error, 4)
+			for i, v := range []string{"a", big, big, "b"} {
+				rctx := ctx
+				if i > 1 {
+					rctx = context.Background()
+				}
+				cl.Produce(rctx, kgo.StringRecord(v), func(_ *kgo.Record, err error) {
+					errs[i] = err
+					if i == 0 {
+						close(failed)
+					}
+				})
+			}
+			if test.prior == 1 && test.want[0] == context.Canceled {
+				cancel()
+			}
+			fctx, fcancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer fcancel()
+			if err := cl.Flush(fctx); err != nil {
+				t.Fatalf("flush: %v", err)
+			}
+			for i, err := range errs {
+				wantPrior := i >= test.prior
+				for _, want := range test.want {
+					if !errors.Is(err, want) {
+						t.Errorf("record %d: got %v, want %v", i, err, want)
+					}
+				}
+				if err != nil && strings.HasPrefix(err.Error(), "an earlier record failed: ") != wantPrior {
+					t.Errorf("record %d: got %v, want the %q prefix %v", i, err, "an earlier record failed: ", wantPrior)
 				}
 			}
 		})

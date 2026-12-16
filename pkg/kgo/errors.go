@@ -281,6 +281,11 @@ var (
 	// Returned for all buffered produce records when a user purges topics.
 	errPurged = errors.New("topic purged while buffered")
 
+	// Wraps the first batch's error for records in later batches, and the
+	// first record's error for the other records waiting on a new topic,
+	// if the first record is canceled or times out.
+	errEarlierRecordFailed = errors.New("an earlier record failed")
+
 	errMergedBatchUnsupported = errors.New("merged batch cannot be sent: the partition moved to a broker that does not support the batch's compression or record format")
 
 	errMissingMetadataPartition = errors.New("metadata update is missing a partition that we were previously using")
