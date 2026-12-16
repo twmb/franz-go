@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -2385,6 +2386,26 @@ func TestRequestCachedMetadata(t *testing.T) {
 		}
 		if len(resp.Topics) != 1 || *resp.Topics[0].Topic != "topic1" {
 			t.Fatalf("expected topic1, got %v", resp.Topics)
+		}
+	})
+
+	// Ensure a request for all topics is not served from a cache that a
+	// topic was deleted from.
+	t.Run("AllTopicsAfterPurge", func(t *testing.T) {
+		defer metadataRequests.Store(0)
+		all := kmsg.NewPtrMetadataRequest()
+		all.Topics = nil
+		before, err := cl.RequestCachedMetadata(ctx, all, 5*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cl.PurgeTopicsFromClient("topic1")
+		after, err := cl.RequestCachedMetadata(ctx, all, 5*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(after.Topics) != len(before.Topics) {
+			t.Errorf("%d topics after a purge, want %d", len(after.Topics), len(before.Topics))
 		}
 	})
 }
@@ -6269,6 +6290,201 @@ func TestKadmLogDirsRetriedShard(t *testing.T) {
 			t.Errorf("%s with a retried shard: %d replicas, err %v; want 4", test.key.Name(), n, err)
 		}
 	}
+}
+
+// Ensure sharded requests retry if FindCoordinator fails, if a cached
+// coordinator or leader is down, or if a coordinator moved.
+func TestShardedRequestsRetry(t *testing.T) {
+	t.Parallel()
+	names := []string{"a", "b", "c"}
+
+	offsetFetch := kmsg.NewPtrOffsetFetchRequest()
+	addToTxn := kmsg.NewPtrAddPartitionsToTxnRequest()
+	shareOffsets := kmsg.NewPtrDescribeShareGroupOffsetsRequest()
+	for _, name := range names {
+		g := kmsg.NewOffsetFetchRequestGroup()
+		g.Group = name
+		offsetFetch.Groups = append(offsetFetch.Groups, g)
+		x := kmsg.NewAddPartitionsToTxnRequestTransaction()
+		x.TransactionalID = name
+		x.Topics = []kmsg.AddPartitionsToTxnRequestTransactionTopic{{Topic: "t", Partitions: []int32{0}}}
+		addToTxn.Transactions = append(addToTxn.Transactions, x)
+		s := kmsg.NewDescribeShareGroupOffsetsRequestGroup()
+		s.GroupID = name
+		s.Topics = []kmsg.DescribeShareGroupOffsetsRequestGroupTopic{{Topic: "t", Partitions: []int32{0}}}
+		shareOffsets.Groups = append(shareOffsets.Groups, s)
+	}
+	describe := kmsg.NewPtrDescribeGroupsRequest()
+	describe.Groups = names
+	del := kmsg.NewPtrDeleteGroupsRequest()
+	del.Groups = names
+	describeTxns := kmsg.NewPtrDescribeTransactionsRequest()
+	describeTxns.TransactionalIDs = names
+	describe848 := kmsg.NewPtrConsumerGroupDescribeRequest()
+	describe848.Groups = names
+	describeShare := kmsg.NewPtrShareGroupDescribeRequest()
+	describeShare.GroupIDs = names
+
+	issue := func(cl *kgo.Client, req kmsg.Request) (err error) {
+		for _, shard := range cl.RequestSharded(context.Background(), req) {
+			err = errors.Join(err, shard.Err)
+		}
+		return err
+	}
+	retryFast := kgo.RetryBackoffFn(func(int) time.Duration { return 10 * time.Millisecond })
+	find := []kmsg.Key{kmsg.FindCoordinator}
+
+	for _, req := range []kmsg.Request{offsetFetch, addToTxn, shareOffsets, describe, del, describeTxns, describe848, describeShare} {
+		t.Run(kmsg.NameForKey(req.Key()), func(t *testing.T) {
+			t.Parallel()
+			c := newCluster(t, NumBrokers(3))
+
+			// The retry loads all three coordinators with one FindCoordinator.
+			c.Fault(Fault{Keys: find, Err: kerr.CoordinatorNotAvailable, Count: 1})
+			finds := c.Fault(Fault{Keys: find, Observe: true, Count: -1})
+			cl := newPlainClient(t, c, retryFast)
+			if err := issue(cl, req); err != nil || finds.Hits() != 1 {
+				t.Errorf("after a retryable FindCoordinator error: err %v and %d more FindCoordinator requests, want no error and 1", err, finds.Hits())
+			}
+
+			if err := c.RemoveNode(c.CoordinatorFor(names[0])); err != nil {
+				t.Fatal(err)
+			}
+			if err := issue(cl, req); err != nil {
+				t.Errorf("after a cached coordinator died: %v", err)
+			}
+
+			denied := c.Fault(Fault{Keys: find, Err: kerr.GroupAuthorizationFailed, Count: -1})
+			if err := issue(newPlainClient(t, c, retryFast), req); !errors.Is(err, kerr.GroupAuthorizationFailed) || denied.Hits() != 1 {
+				t.Errorf("after a non-retryable FindCoordinator error: err %v and %d FindCoordinator requests, want GROUP_AUTHORIZATION_FAILED and 1", err, denied.Hits())
+			}
+
+			// The broker answers NOT_COORDINATOR for "b" and "c", and the
+			// next FindCoordinator fails with an EOF. The retry loads both
+			// coordinators with one FindCoordinator.
+			c = newCluster(t, NumBrokers(1))
+			cl = newPlainClient(t, c, retryFast)
+			if err := issue(cl, req); err != nil {
+				t.Fatal(err)
+			}
+			key := []kmsg.Key{kmsg.Key(req.Key())}
+			var moved []Fault
+			for _, name := range names[1:] {
+				moved = append(moved, Fault{Keys: key, Group: name, Err: kerr.NotCoordinator}, Fault{Keys: key, TxnID: name, Err: kerr.NotCoordinator})
+			}
+			movedHits := c.Fault(moved...)
+			c.ControlKey(int16(kmsg.FindCoordinator), func(kmsg.Request) (kmsg.Response, error, bool) {
+				return nil, errors.New("close the connection"), true
+			})
+			finds = c.Fault(Fault{Keys: find, Observe: true, Count: -1})
+			sent := c.Fault(Fault{Keys: key, Observe: true, Count: -1})
+			wantSent := 3
+			if _, ok := req.(*kmsg.DeleteGroupsRequest); ok {
+				wantSent = 2 // we do not send "a" again
+			}
+			if err := issue(cl, req); err != nil || movedHits.Hits() == 0 || finds.Hits() != 1 || sent.Hits() != wantSent {
+				t.Errorf(`after the coordinators for "b" and "c" moved: err %v, %d NOT_COORDINATOR, %d FindCoordinator, and sent %d times; want no error, at least 1 NOT_COORDINATOR, 1 FindCoordinator, and sent %d times`, err, movedHits.Hits(), finds.Hits(), sent.Hits(), wantSent)
+			}
+		})
+	}
+
+	// The broker deletes "a" in the first try and "b" in the second. If we
+	// sent "a" again, "a" would fail with GROUP_ID_NOT_FOUND.
+	t.Run("DeleteGroups, one coordinator moved", func(t *testing.T) {
+		t.Parallel()
+		ctx := context.Background()
+		c := newCluster(t, NumBrokers(1), SeedTopics(1, "t"))
+		adm := kadm.NewClient(newPlainClient(t, c, retryFast))
+		for _, group := range names[:2] {
+			var os kadm.Offsets
+			os.AddOffset("t", 0, 1, -1)
+			if err := adm.CommitAllOffsets(ctx, group, os); err != nil {
+				t.Fatal(err)
+			}
+		}
+		c.Fault(Fault{Keys: []kmsg.Key{kmsg.DeleteGroups}, Group: "b", Err: kerr.NotCoordinator, Count: 1})
+		rs, err := adm.DeleteGroups(ctx, "a", "b")
+		if err != nil || len(rs) != 2 || rs.Error() != nil {
+			t.Errorf("responses %v, err %v; want both groups deleted", rs, err)
+		}
+	})
+
+	deleteRecords := kmsg.NewPtrDeleteRecordsRequest()
+	deleteRecords.Topics = []kmsg.DeleteRecordsRequestTopic{{Topic: "t", Partitions: []kmsg.DeleteRecordsRequestTopicPartition{{}}}}
+	leaderEpoch := kmsg.NewPtrOffsetForLeaderEpochRequest()
+	leaderEpoch.Topics = []kmsg.OffsetForLeaderEpochRequestTopic{{Topic: "t", Partitions: []kmsg.OffsetForLeaderEpochRequestTopicPartition{{CurrentLeaderEpoch: -1}}}}
+	producers := kmsg.NewPtrDescribeProducersRequest()
+	producers.Topics = []kmsg.DescribeProducersRequestTopic{{Topic: "t", Partitions: []int32{0}}}
+	markers := kmsg.NewPtrWriteTxnMarkersRequest()
+	markers.Markers = []kmsg.WriteTxnMarkersRequestMarker{{ProducerID: 1, Topics: []kmsg.WriteTxnMarkersRequestMarkerTopic{{Topic: "t", Partitions: []int32{0}}}}}
+	for _, req := range []kmsg.Request{listOffsetsReq("t", 0), deleteRecords, leaderEpoch, producers, markers} {
+		t.Run(kmsg.NameForKey(req.Key()), func(t *testing.T) {
+			t.Parallel()
+			c := newCluster(t, NumBrokers(3), SeedTopics(1, "t"))
+			cl := newPlainClient(t, c, retryFast)
+			if err := issue(cl, req); err != nil { // cache the leader
+				t.Fatal(err)
+			}
+			if err := c.RemoveNode(c.LeaderFor("t", 0)); err != nil {
+				t.Fatal(err)
+			}
+			if err := issue(cl, req); err != nil {
+				t.Errorf("after the leader died: %v", err)
+			}
+		})
+	}
+
+	// ListGroups asks each broker for that broker's groups. No other broker
+	// can answer for a broker that is down, so we do not retry.
+	t.Run("ListGroups, broker down", func(t *testing.T) {
+		t.Parallel()
+		c := newCluster(t, NumBrokers(3))
+		var dials atomic.Int32
+		cl := newPlainClient(t, c, retryFast, kgo.SeedBrokers(c.ListenAddrs()[1]), kgo.Dialer(func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if addr == c.ListenAddrs()[0] {
+				dials.Add(1)
+				return nil, &net.OpError{Op: "dial", Net: network, Err: syscall.ECONNREFUSED}
+			}
+			return new(net.Dialer).DialContext(ctx, network, addr)
+		}))
+		if err := issue(cl, kmsg.NewPtrListGroupsRequest()); err == nil || dials.Load() != 1 {
+			t.Errorf("err %v after %d dials, want an error after 1", err, dials.Load())
+		}
+	})
+
+	// The error names the group. We must still retry groups that have the
+	// same unknown coordinator with one FindCoordinator.
+	t.Run("DescribeGroups, unknown coordinator", func(t *testing.T) {
+		t.Parallel()
+		c := newCluster(t, NumBrokers(1))
+		var finds atomic.Int32
+		c.ControlKey(int16(kmsg.FindCoordinator), func(kreq kmsg.Request) (kmsg.Response, error, bool) {
+			c.KeepControl()
+			finds.Add(1)
+			resp := kreq.ResponseKind().(*kmsg.FindCoordinatorResponse)
+			for _, key := range kreq.(*kmsg.FindCoordinatorRequest).CoordinatorKeys {
+				resp.Coordinators = append(resp.Coordinators, kmsg.FindCoordinatorResponseCoordinator{Key: key, NodeID: 99})
+			}
+			return resp, nil, true
+		})
+		if err := issue(newPlainClient(t, c, retryFast, kgo.RequestRetries(2)), describe); err == nil || finds.Load() != 3 {
+			t.Errorf("err %v after %d FindCoordinator requests, want an error after 3", err, finds.Load())
+		}
+	})
+
+	// Kafka before 3.0 supports one group per OffsetFetch. If we learn that
+	// the broker is too old, we must split the OffsetFetch, even after
+	// several FindCoordinator requests failed.
+	t.Run("OffsetFetch, old broker", func(t *testing.T) {
+		t.Parallel()
+		versions := kversion.V3_0_0()
+		versions.SetMaxKeyVersion(int16(kmsg.OffsetFetch), 7)
+		c := newCluster(t, NumBrokers(1), MaxVersions(versions))
+		c.Fault(Fault{Keys: find, Err: kerr.CoordinatorNotAvailable, Count: 4})
+		if err := issue(newPlainClient(t, c, retryFast), offsetFetch); err != nil {
+			t.Error(err)
+		}
+	})
 }
 
 // TestRequestRefusedBeforeWrite verifies that the client refuses a request

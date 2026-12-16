@@ -524,19 +524,20 @@ func (s *sink) produce(sem <-chan struct{}) bool {
 	if txnReq != nil {
 		// txnReq can fail from:
 		// - TransactionAbortable
-		// - retry failure
+		// - the transaction coordinator being unavailable
 		// - auth failure
 		// - an abort while retrying CONCURRENT_TRANSACTIONS
 		// - producer id mapping / epoch errors
 		// The latter case can potentially recover with the kip logic
-		// we have defined in EndTransaction. Regardless, on failure
-		// here, all buffered records must fail.
+		// we have defined in EndTransaction. Unless we retry or abort
+		// below, all buffered records must fail.
 		batchesStripped, err := s.doTxnReq(req, txnReq)
 		if err != nil {
 			switch {
 			case errors.Is(err, ErrAborting):
 				return true // doTxnReq requeued the batches for the next drain
-			case isRetryableBrokerErr(err) || isDialNonTimeoutErr(err):
+			case isRetryableBrokerErr(err) || isDialNonTimeoutErr(err) || kerr.IsRetriable(err):
+				s.maybeTriggerBackoff(s.backoffSeq)
 				s.cl.bumpRepeatedLoadErr(err)
 				s.cl.cfg.logger.Log(LogLevelWarn, "unable to AddPartitionsToTxn due to retryable broker err, bumping client's buffered record load errors by 1 and retrying", "err", err)
 				s.cl.triggerUpdateMetadata(false, "attempting to refresh broker list due to failed AddPartitionsToTxn requests")
@@ -746,8 +747,18 @@ func (s *sink) issueTxnReq(
 	req *produceRequest,
 	txnReq *kmsg.AddPartitionsToTxnRequest,
 ) (stripped bool, fatalErr error) {
-	resp, err := txnReq.RequestWith(s.cl.ctx, s.cl)
+	// We send AddPartitionsToTxn once, and the sink retries. If RequestWith
+	// retried, an abort would not stop the retries: EndTransaction could
+	// return while RequestWith waits to retry, the retry would begin a new
+	// transaction, and the next commit could commit the aborted records.
+	ctx := context.WithValue(s.cl.ctx, noShardRetryCtx, true)
+	resp, err := txnReq.RequestWith(ctx, s.cl)
 	if err != nil {
+		// A Kafka error is from FindCoordinator. After a Kafka error or
+		// a dial error, we did not write the request.
+		if _, ok := errors.AsType[*kerr.Error](err); !ok && !isAnyDialErr(err) {
+			s.cl.producer.addUnconfirmed.Store(true)
+		}
 		return false, err
 	}
 
@@ -789,6 +800,13 @@ func (s *sink) issueTxnReq(
 				if !kerr.IsRetriable(err) && !errors.Is(err, kerr.OperationNotAttempted) {
 					fatalErr = err // auth err, etc
 					continue
+				}
+
+				// Kafka can return these errors after adding the
+				// partition.
+				switch err {
+				case kerr.CoordinatorNotAvailable, kerr.NotCoordinator, kerr.CoordinatorLoadInProgress:
+					s.cl.producer.addUnconfirmed.Store(true)
 				}
 
 				batch, ok := topicBatches[partition.Partition]
@@ -1908,6 +1926,9 @@ func (recBuf *recBuf) bumpRepeatedLoadErr(err error) {
 	)
 
 	if willFail {
+		if recBuf.cl.producer.isAborting() {
+			err = ErrAborting
+		}
 		recBuf.failAllRecords(err)
 	}
 }
