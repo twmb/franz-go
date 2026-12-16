@@ -1054,6 +1054,182 @@ func TestPreferredReplicaFallsBackToLeader(t *testing.T) {
 	}
 }
 
+// Ensure GroupTransactSession.End returns, before AllowRebalance, while a
+// rebalance blocked by BlockRebalanceOnPoll waits.
+func TestTransactSessionEndWhileRebalanceBlocked(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name       string
+		opts       []kgo.Opt
+		trigger    func(t *testing.T, c *Cluster, in, group string) // makes a rebalance wait on AllowRebalance
+		wantCommit bool                                             // a rebalance commits under KIP-447; a lost member aborts
+		endFirst   bool                                             // End's forced heartbeat is the heartbeat that finds the change
+		fenceNext  bool                                             // End commits the rebalance, then Kafka fences us while the next session's assign waits
+	}{
+		{
+			wantCommit: true,
+			name:       "848 assignment change",
+			opts:       []kgo.Opt{kgo.ServerSideBalancer()},
+			trigger: func(t *testing.T, c *Cluster, in, group string) {
+				newGroupConsumer(t, c, in, group)
+			},
+		},
+		{
+			wantCommit: true,
+			endFirst:   true,
+			name:       "848 assignment change found by End",
+			opts:       []kgo.Opt{kgo.ServerSideBalancer()},
+			trigger: func(t *testing.T, c *Cluster, in, group string) {
+				newGroupConsumer(t, c, in, group)
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				if _, err := c.WaitGroupInfo(ctx, group, func(g *GroupInfo) bool { return g != nil && len(g.Members) == 2 }); err != nil {
+					t.Fatalf("the second member never joined: %v", err)
+				}
+			},
+		},
+		{
+			fenceNext: true,
+			name:      "848 fence while the next assign waits",
+			opts: []kgo.Opt{
+				kgo.ServerSideBalancer(),
+				kgo.OnPartitionsAssigned(func(context.Context, *kgo.Client, map[string][]int32) {}), // a new session's assign waits on AllowRebalance
+				kgo.FetchMaxPartitionBytes(1), // records stay buffered for the poll after AllowRebalance
+			},
+			trigger: func(t *testing.T, c *Cluster, in, group string) {
+				newGroupConsumer(t, c, in, group)
+			},
+		},
+		{
+			name: "classic UNKNOWN_MEMBER_ID",
+			opts: []kgo.Opt{kgo.HeartbeatInterval(100 * time.Millisecond)},
+			trigger: func(_ *testing.T, c *Cluster, _, _ string) {
+				c.ControlKey(int16(kmsg.Heartbeat), func(kreq kmsg.Request) (kmsg.Response, error, bool) {
+					resp := kreq.ResponseKind().(*kmsg.HeartbeatResponse)
+					resp.ErrorCode = kerr.UnknownMemberID.Code
+					return resp, nil, true
+				})
+			},
+		},
+		{
+			name: "848 UNKNOWN_MEMBER_ID",
+			opts: []kgo.Opt{kgo.ServerSideBalancer()},
+			trigger: func(_ *testing.T, c *Cluster, _, _ string) {
+				c.ControlKey(int16(kmsg.ConsumerGroupHeartbeat), func(kreq kmsg.Request) (kmsg.Response, error, bool) {
+					resp := kreq.ResponseKind().(*kmsg.ConsumerGroupHeartbeatResponse)
+					resp.ErrorCode = kerr.UnknownMemberID.Code
+					return resp, nil, true
+				})
+			},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			const (
+				in    = "end-blocked-in"
+				out   = "end-blocked-out"
+				group = "end-blocked-g"
+			)
+			hb := "100"
+			if tt.endFirst {
+				hb = "60000" // no heartbeat of ours runs between the trigger and End
+			}
+			c := newCluster(t, NumBrokers(1), SeedTopics(2, in), SeedTopics(1, out),
+				BrokerConfigs(map[string]string{"group.consumer.heartbeat.interval.ms": hb}))
+			produceN(t, c, in, 20)
+
+			blocked := make(chan struct{}, 1)
+			errored := &msgLogger{msg: "heartbeat errored", seen: make(chan struct{}, 1)}
+			s, err := kgo.NewGroupTransactSession(append([]kgo.Opt{
+				kgo.WithLogger(errored),
+				kgo.SeedBrokers(c.ListenAddrs()...),
+				kgo.ConsumerGroup(group),
+				kgo.ConsumeTopics(in),
+				kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()),
+				kgo.DefaultProduceTopic(out),
+				kgo.TransactionalID("end-blocked"),
+				kgo.FetchMaxWait(250 * time.Millisecond),
+				kgo.BlockRebalanceOnPoll(),
+				kgo.OnPartitionsCallbackBlocked(func(context.Context, *kgo.Client) {
+					select {
+					case blocked <- struct{}{}:
+					default:
+					}
+				}),
+			}, tt.opts...)...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.CloseAllowingRebalance()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			beginPollProduce := func() {
+				if err := s.Begin(); err != nil {
+					t.Fatal(err)
+				}
+				for polled := 0; polled == 0; {
+					fs := s.PollRecords(ctx, 2)
+					if err := fs.Err0(); err != nil {
+						t.Fatalf("poll: %v", err)
+					}
+					polled = fs.NumRecords()
+				}
+				if err := s.ProduceSync(ctx, kgo.StringRecord("v")).FirstErr(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			beginPollProduce()
+
+			tt.trigger(t, c, in, group)
+			if !tt.endFirst {
+				waitCh(t, blocked, "no rebalance waited on AllowRebalance")
+			}
+			if tt.fenceNext {
+				if committed, err := s.End(ctx, kgo.TryCommit); err != nil || !committed {
+					t.Fatalf("first End: committed %v, err %v", committed, err)
+				}
+				s.AllowRebalance()
+				beginPollProduce()
+				waitCh(t, blocked, "the next session's assign never waited on AllowRebalance")
+				member, _ := s.Client().GroupMetadata()
+				c.ControlKey(int16(kmsg.ConsumerGroupHeartbeat), func(kreq kmsg.Request) (kmsg.Response, error, bool) {
+					if kreq.(*kmsg.ConsumerGroupHeartbeatRequest).MemberID != member {
+						c.KeepControl()
+						return nil, nil, false
+					}
+					resp := kreq.ResponseKind().(*kmsg.ConsumerGroupHeartbeatResponse)
+					resp.ErrorCode = kerr.FencedMemberEpoch.Code
+					return resp, nil, true
+				})
+				waitCh(t, errored.seen, "the heartbeat loop never quit on the fence")
+			}
+
+			type endResult struct {
+				committed bool
+				err       error
+			}
+			done := make(chan endResult, 1)
+			go func() {
+				committed, err := s.End(ctx, kgo.TryCommit)
+				done <- endResult{committed, err}
+			}()
+			select {
+			case r := <-done:
+				if r.err != nil {
+					t.Errorf("End: %v", r.err)
+				}
+				if r.committed != tt.wantCommit {
+					t.Errorf("End committed = %v, want %v", r.committed, tt.wantCommit)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("End did not return while a rebalance waits on AllowRebalance")
+			}
+			s.AllowRebalance()
+		})
+	}
+}
+
 // TestTransactSessionEndNeverJoined ensures GroupTransactSession.End returns
 // when the group has never joined. The session consumes a topic that does not
 // exist, so the group manage loop never starts and nothing runs a heartbeat
@@ -6725,5 +6901,49 @@ func TestPausedTopicSplitAcrossFetchEntries(t *testing.T) {
 	cl.ResumeFetchTopics("a")
 	if fs := cl.PollRecords(ctx, 10); fs.NumRecords() != 1 || fs.Records()[0].Partition != 1 {
 		t.Errorf("second poll got %v, want one record from a/1", fs.Records())
+	}
+}
+
+// Ensure a JoinGroup answered REBALANCE_IN_PROGRESS (Kafka converting the
+// group to a consumer group) rejoins without losing partitions.
+func TestClassicJoinRebalanceInProgressRejoins(t *testing.T) {
+	t.Parallel()
+	const topic, group = "join-rip", "join-rip-g"
+	c := newCluster(t, NumBrokers(1), SeedTopics(1, topic))
+
+	assigned := make(chan struct{}, 1)
+	var lost atomic.Int32
+	cl := newPlainClient(t, c,
+		kgo.ConsumerGroup(group),
+		kgo.ConsumeTopics(topic),
+		kgo.OnPartitionsAssigned(func(context.Context, *kgo.Client, map[string][]int32) {
+			select {
+			case assigned <- struct{}{}:
+			default:
+			}
+		}),
+		kgo.OnPartitionsLost(func(context.Context, *kgo.Client, map[string][]int32) { lost.Add(1) }),
+	)
+	waitCh(t, assigned, "the member never joined")
+
+	// The first join after ForceRebalance is answered REBALANCE_IN_PROGRESS,
+	// and the second is the rejoin.
+	rejoined := make(chan struct{})
+	var joins int
+	c.ControlKey(int16(kmsg.JoinGroup), func(kreq kmsg.Request) (kmsg.Response, error, bool) {
+		joins++
+		if joins == 2 {
+			close(rejoined)
+			return nil, nil, false
+		}
+		c.KeepControl()
+		resp := kreq.ResponseKind().(*kmsg.JoinGroupResponse)
+		resp.ErrorCode = kerr.RebalanceInProgress.Code
+		return resp, nil, true
+	})
+	cl.ForceRebalance()
+	waitCh(t, rejoined, "the member never rejoined")
+	if n := lost.Load(); n != 0 {
+		t.Errorf("OnPartitionsLost ran %d time(s), want 0", n)
 	}
 }

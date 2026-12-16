@@ -316,6 +316,9 @@ var (
 	// cannot see stale assignment state and miss a revocation.
 	errReassigned848 = errors.New("848 reassignment detected")
 
+	// Aborts GroupTransactSession.End during a protocol downgrade.
+	errGroupProtocolDowngraded = errors.New("group protocol downgraded from cooperative to eager")
+
 	//////////////
 	// EXTERNAL //
 	//////////////

@@ -382,6 +382,21 @@ func TestDirectPartitionPurge(t *testing.T) {
 	}
 	cl.PurgeTopicsFromClient(topic)
 
+	// Including partition 1's, which we do not consume.
+	var left int
+	cl.allSources(func(s *source) {
+		s.cursorsMu.Lock()
+		defer s.cursorsMu.Unlock()
+		for _, c := range s.cursors {
+			if c.topic == topic {
+				left++
+			}
+		}
+	})
+	if left != 0 {
+		t.Errorf("%d cursors of the purged topic are still on a source, want 0", left)
+	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	fs := cl.PollFetches(ctx)
 	cancel()

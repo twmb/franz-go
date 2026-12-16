@@ -80,7 +80,7 @@ func (cl *Client) newSink(nodeID int32) *sink {
 
 // createReq returns a produceRequest from currently buffered records
 // and whether there are more records to create more requests immediately.
-func (s *sink) createReq(id int64, epoch int16) (*produceRequest, *kmsg.AddPartitionsToTxnRequest, bool) {
+func (s *sink) createReq(id int64, epoch int16, br *broker) (*produceRequest, *kmsg.AddPartitionsToTxnRequest, bool) {
 	tx890p2 := s.cl.producer.tx890p2.Load()
 
 	// produceMax is the highest Produce version we will let the broker dispatch
@@ -126,14 +126,14 @@ func (s *sink) createReq(id int64, epoch int16) (*produceRequest, *kmsg.AddParti
 		recBufsIdx = (recBufsIdx + 1) % len(s.recBufs)
 
 		recBuf.mu.Lock()
-		// A pending seq reset applies only to the first batch: stage
-		// nothing more until everything inflight finishes.
+		// With batches inflight, we stage nothing more if a seq reset
+		// is pending (it applies only to the first batch), if they went
+		// to another broker, or if our last response was an error.
 		if recBuf.failing ||
 			recBuf.merging ||
 			len(recBuf.batches) == recBuf.batchDrainIdx ||
-			recBuf.needSeqReset && recBuf.inflight != 0 ||
 			recBuf.inflightOnSink != nil && recBuf.inflightOnSink != s ||
-			recBuf.inflight != 0 && !recBuf.okOnSink {
+			recBuf.inflight != 0 && (recBuf.needSeqReset || recBuf.inflightOnBroker != br || !recBuf.okOnSink) {
 			recBuf.mu.Unlock()
 			continue
 		}
@@ -170,6 +170,7 @@ func (s *sink) createReq(id int64, epoch int16) (*produceRequest, *kmsg.AddParti
 		}
 
 		recBuf.inflightOnSink = s
+		recBuf.inflightOnBroker = br
 		recBuf.inflight++
 
 		recBuf.batchDrainIdx++
@@ -480,7 +481,10 @@ func (s *sink) produce(sem <-chan struct{}) bool {
 	// the request, otherwise we will create a request with the old
 	// sequence numbers using our new producer ID, which will then again
 	// fail with OOOSN.
-	req, txnReq, moreToDrain := s.createReq(id, epoch)
+	//
+	// Picked before createReq, which checks inflightOnBroker against it.
+	br, brErr := s.cl.brokerOrErr(s.cl.ctx, s.nodeID, errUnknownBroker)
+	req, txnReq, moreToDrain := s.createReq(id, epoch, br)
 	if txnReq != nil {
 		p := &s.cl.producer
 		defer func() {
@@ -581,7 +585,7 @@ func (s *sink) produce(sem <-chan struct{}) bool {
 	produced = true
 
 	batches := req.batches.sliced()
-	s.doSequenced(req, func(br *broker, resp kmsg.Response, err error) {
+	s.doSequenced(req, br, brErr, func(br *broker, resp kmsg.Response, err error) {
 		s.handleReqResp(br, req, resp, err)
 		batches.eachOwnerLocked((*recBatch).decInflight)
 		<-sem
@@ -593,6 +597,8 @@ func (s *sink) produce(sem <-chan struct{}) bool {
 // are handled in order. We use this guarantee while in handleReqResp below.
 func (s *sink) doSequenced(
 	req *produceRequest,
+	br *broker,
+	brErr error,
 	promise func(*broker, kmsg.Response, error),
 ) {
 	wait := &seqResp{
@@ -610,9 +616,8 @@ func (s *sink) doSequenced(
 	if ctx == nil {
 		ctx = s.cl.ctx
 	}
-	br, err := s.cl.brokerOrErr(ctx, s.nodeID, errUnknownBroker)
-	if err != nil {
-		wait.err = err
+	if brErr != nil {
+		wait.err = brErr
 		close(wait.done)
 	} else {
 		br.do(ctx, req, func(resp kmsg.Response, err error) {
@@ -1639,6 +1644,12 @@ type recBuf struct {
 	// finishing, we would allow requests to finish out of order:
 	// handleSeqResps works per sink, not across sinks.
 	inflightOnSink *sink
+	// The broker our inflight requests went to. A broker replaced for a
+	// new host, port, or rack is stopped after the sink sees the new
+	// broker, and Kafka could read a request on the new connection before
+	// ours on the old and answer OUT_OF_ORDER_SEQUENCE_NUMBER, which we
+	// treat as data loss, so createReq waits them out.
+	inflightOnBroker *broker
 	// We only want to allow more than 1 inflight on a sink *if* we are
 	// currently receiving successful responses. Unimportantly, this allows
 	// us to save resources if the broker is having a problem or just
@@ -2253,6 +2264,7 @@ func (b *recBatch) decInflight() {
 		return
 	}
 	recBuf.inflightOnSink = nil
+	recBuf.inflightOnBroker = nil
 	recBuf.maybeTriggerDrain()
 }
 

@@ -339,7 +339,7 @@ outer:
 					"generation", gen,
 					"err", err,
 				)
-				g.abandonAssignment(fmt.Sprintf("abandoning assignment after %v", err))
+				g.abandonAssignment(err)
 				g.memberGen.store(newStringUUID(), 0)
 				continue outer
 
@@ -369,7 +369,7 @@ outer:
 					"generation", gen,
 					"err", err,
 				)
-				g.abandonAssignment(fmt.Sprintf("abandoning assignment after %v", err))
+				g.abandonAssignment(err)
 				continue outer
 			}
 

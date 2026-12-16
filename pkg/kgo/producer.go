@@ -168,7 +168,7 @@ func (cl *Client) BufferedProduceBytes() int64 {
 // that failed to be opened as well as why.
 func (cl *Client) EnsureProduceConnectionIsOpen(ctx context.Context, brokers ...int32) error {
 	var (
-		keep = brokers[:0]
+		keep = make([]int32, 0, len(brokers)) // not brokers[:0], which would rewrite the caller's slice
 		all  bool
 		wg   sync.WaitGroup
 		mu   xsync.Mutex
@@ -185,15 +185,16 @@ func (cl *Client) EnsureProduceConnectionIsOpen(ctx context.Context, brokers ...
 	}
 	var toOpen []*broker
 	if all || len(brokers) == 0 {
+		// A KIP-951 move sorts cl.brokers in place after we unlock.
 		cl.brokersMu.RLock()
-		toOpen = cl.brokers
+		toOpen = slices.Clone(cl.brokers)
 		if len(toOpen) == 0 {
 			cl.brokersMu.RUnlock()
 			if err := cl.fetchBrokerMetadata(ctx); err != nil {
 				return err
 			}
 			cl.brokersMu.RLock()
-			toOpen = cl.brokers
+			toOpen = slices.Clone(cl.brokers)
 		}
 		cl.brokersMu.RUnlock()
 	} else {

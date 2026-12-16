@@ -55,6 +55,9 @@ type groupConsumer struct {
 	// assignment did not change by name. A regex topic that is purged
 	// and then rediscovered does this. The next session treats them as
 	// added; see diffAssigned. Guarded by mu.
+	// A session can assign the cursors before or after a topic is added
+	// here, so the next session adds only partitions whose cursor no
+	// session assigned.
 	reassign map[string]struct{}
 
 	// For EOS, before we commit, we force a heartbeat. If the client and
@@ -445,10 +448,30 @@ func (c *consumer) initGroup() {
 	}
 }
 
+// Answers forced heartbeats with err until stop, while no heartbeat loop runs
+// and we wait on AllowRebalance, which the user calls after End returns.
+func (g *groupConsumer) answerForcedHeartbeats(err error) (stop func()) {
+	quit, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case force := <-g.heartbeatForceCh:
+				force(err)
+			case <-quit:
+				return
+			}
+		}
+	}()
+	return func() { close(quit); <-done }
+}
+
 func (g *groupConsumer) manageFailWait(consecutiveErrors int, err error) (ctxCanceled bool) {
-	// If the user has BlockPollOnRebalance enabled, we have to
+	// If the user has BlockRebalanceOnPoll enabled, we have to
 	// block around the onLost and assigning.
+	stop := g.answerForcedHeartbeats(err)
 	g.c.waitAndAddRebalance()
+	stop()
 
 	if errors.Is(err, context.Canceled) || g.cl.ctx.Err() != nil {
 		// The cooperative consumer does not revoke everything
@@ -547,8 +570,11 @@ func (g *groupConsumer) manageFailWait(consecutiveErrors int, err error) (ctxCan
 // backoff. Must be called with memberGen still holding the OLD member id
 // so onLost callbacks see the membership context that was active when the
 // loss occurred.
-func (g *groupConsumer) abandonAssignment(why string) {
+func (g *groupConsumer) abandonAssignment(err error) {
+	why := fmt.Sprintf("abandoning assignment after %v", err)
+	stop := g.answerForcedHeartbeats(err)
 	g.c.waitAndAddRebalance()
+	stop()
 
 	g.cfg.onLost(g.cl.ctx, g.cl, g.nowAssigned.read())
 
@@ -691,18 +717,38 @@ func (g *groupConsumer) leave(ctx context.Context) {
 	}()
 }
 
-// needsReassign returns whether the assignment names a topic in reassign,
-// whose cursors a new session must assign even though the assignment did
-// not change.
+// needsReassign returns whether the assignment names a topic in reassign with
+// a cursor that no session assigned: a new session must assign the cursor
+// even though the assignment did not change.
 func (g *groupConsumer) needsReassign(assigned map[string][]int32) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	for topic := range g.reassign {
-		if _, ok := assigned[topic]; ok {
+		if partitions, ok := assigned[topic]; ok && g.hasUnassignedCursor(topic, partitions) {
 			return true
 		}
 	}
 	return false
+}
+
+// See reassign.
+func (g *groupConsumer) hasUnassignedCursor(topic string, partitions []int32) bool {
+	parts := g.tps.load().loadTopic(topic)
+	if parts == nil {
+		return false
+	}
+	for _, p := range partitions {
+		if unassignedCursor(parts, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// A partition that metadata has not loaded has no cursor yet, and counts as
+// unassigned.
+func unassignedCursor(parts *topicPartitionsData, p int32) bool {
+	return p >= int32(len(parts.partitions)) || p >= 0 && !parts.partitions[p].cursor.assigned.Load()
 }
 
 // returns the difference of g.nowAssigned and g.lastAssigned.
@@ -718,18 +764,12 @@ func (g *groupConsumer) diffAssigned() (added, lost map[string][]int32) {
 
 	added = make(map[string][]int32, len(nowAssigned))
 	lost = make(map[string][]int32, len(nowAssigned))
-	// A topic in both last and now whose cursors are nonetheless new is
-	// added in full; see reassign.
-	for topic := range reassign {
-		if partitions, ok := nowAssigned[topic]; ok {
-			added[topic] = partitions
-		}
-	}
 
 	// First, we diff lasts: any topic in last but not now is lost,
 	// otherwise, (1) new partitions are added, (2) common partitions are
 	// ignored, and (3) partitions no longer in now are lost.
 	lasts := make(map[int32]struct{}, 100)
+	tps := g.tps.load()
 	for topic, lastPartitions := range g.lastAssigned {
 		nowPartitions, exists := nowAssigned[topic]
 		if !exists {
@@ -742,12 +782,18 @@ func (g *groupConsumer) diffAssigned() (added, lost map[string][]int32) {
 		}
 
 		// Anything now that does not exist in last is new,
-		// otherwise it is in common and we ignore it.
+		// otherwise it is in common and we ignore it, unless
+		// reassign says to assign its cursor.
+		_, reassigning := reassign[topic]
+		parts := tps.loadTopic(topic)
 		for _, nowPartition := range nowPartitions {
 			if _, exists := lasts[nowPartition]; !exists {
 				added[topic] = append(added[topic], nowPartition)
 			} else {
 				delete(lasts, nowPartition)
+				if reassigning && parts != nil && unassignedCursor(parts, nowPartition) {
+					added[topic] = append(added[topic], nowPartition)
+				}
 			}
 		}
 
@@ -1085,7 +1131,11 @@ func (g *groupConsumer) setupAssignedAndHeartbeat(initialHb time.Duration, hbfn 
 		// before rejoining: stop fetching everything, let the user
 		// commit final work in onRevoked, and clear commit state
 		// before everything is re-fetched from committed offsets.
+		// End must abort: committing now could commit offsets for
+		// partitions the new assignment gives away.
+		stop := g.answerForcedHeartbeats(errGroupProtocolDowngraded)
 		g.c.waitAndAddRebalance()
+		stop()
 		prior := g.lastAssigned
 		g.c.mu.Lock()
 		g.c.assignPartitions(nil, assignInvalidateAll, nil, "revoking all assignments; group protocol downgraded from cooperative to eager")
@@ -1164,8 +1214,20 @@ func (g *groupConsumer) setupAssignedAndHeartbeat(initialHb time.Duration, hbfn 
 	// We especially need to wait here because heartbeating may not
 	// necessarily run onRevoke before returning (because of a fatal
 	// error).
+	//
+	// The prerevoke and the assign can wait on AllowRebalance. If the
+	// heartbeat loop quits with a fatal error meanwhile, End's forced
+	// heartbeat has no other reader, so we answer it until the assign
+	// finishes, then hand the error back to the rest of the loop.
 	s.assign(g, added)
-	<-s.assignDone
+	select {
+	case <-s.assignDone:
+	case done := <-hbErrCh:
+		stop := g.answerForcedHeartbeats(done.err)
+		<-s.assignDone
+		stop()
+		hbErrCh <- done
+	}
 
 	if len(fetch) > 0 {
 		go func() {
@@ -1242,8 +1304,6 @@ func (g *groupConsumer) heartbeat(initialHb time.Duration, fetchErrCh <-chan err
 	var rejoinWhy string
 	var lastErr error
 	var hbBrokerRetries int
-	heartbeatForceCh := g.heartbeatForceCh
-
 	ctxCh := g.ctx.Done()
 
 	for {
@@ -1259,7 +1319,7 @@ func (g *groupConsumer) heartbeat(initialHb time.Duration, fetchErrCh <-chan err
 			heartbeat = true
 		case <-timer.C:
 			heartbeat = true
-		case force = <-heartbeatForceCh:
+		case force = <-g.heartbeatForceCh:
 			heartbeat = true
 		case rejoinWhy = <-g.rejoinCh:
 			// If a metadata update changes our subscription,
@@ -1287,9 +1347,20 @@ func (g *groupConsumer) heartbeat(initialHb time.Duration, fetchErrCh <-chan err
 			reset, err = hbfn()
 			timer.Reset(reset)
 			g.cfg.logger.Log(LogLevelDebug, "heartbeat complete", "group", g.cfg.group, "err", err)
+			// On an 848 assignment change, we stop heartbeating so
+			// we cannot see stale state and miss a server-side
+			// revocation, and still run the revoke path below.
+			if errors.Is(err, errReassigned848) {
+				stopHeartbeating = true
+				err = kerr.RebalanceInProgress
+			}
 			if force != nil {
 				force(err)
 			}
+		} else if force != nil {
+			// Stopped for a reassignment: answer as a classic
+			// heartbeat does during a rebalance.
+			force(kerr.RebalanceInProgress)
 		}
 
 		// The first error either triggers a clean revoke or it returns
@@ -1352,17 +1423,6 @@ func (g *groupConsumer) heartbeat(initialHb time.Duration, fetchErrCh <-chan err
 				"err", err,
 				"retries", hbBrokerRetries,
 			)
-		}
-
-		// When the 848 closure detects an assignment change, it
-		// returns errReassigned848. We suppress further heartbeats
-		// so we cannot see stale state and miss a server-side
-		// revocation, but we still run the revoke path below.
-		isReassign := errors.Is(err, errReassigned848)
-		if isReassign {
-			stopHeartbeating = true
-			heartbeatForceCh = nil
-			err = kerr.RebalanceInProgress
 		}
 
 		if lastErr == nil {
@@ -1601,6 +1661,11 @@ func (g *groupConsumer) handleJoinResp(resp *kmsg.JoinGroupResponse) (restart bo
 		case kerr.MemberIDRequired:
 			g.memberGen.storeMember(resp.MemberID) // KIP-394
 			g.cfg.logger.Log(LogLevelInfo, "join returned MemberIDRequired, rejoining with response's MemberID", "group", g.cfg.group, "member_id", resp.MemberID)
+			return true, "", nil, nil
+		case kerr.RebalanceInProgress:
+			// Kafka converted the classic group to a consumer
+			// group while we waited.
+			g.cfg.logger.Log(LogLevelInfo, "join returned RebalanceInProgress, rejoining", "group", g.cfg.group)
 			return true, "", nil, nil
 		case kerr.UnknownMemberID:
 			// The group removed us. If we still own partitions
@@ -2051,7 +2116,8 @@ start:
 	// heartbeat and retry up to 10 times (each attempt waits for
 	// the HB roundtrip, so this does not spin loop). Beyond 10,
 	// surface the error so manage848 can reset the member and
-	// re-initialJoin rather than looping here forever.
+	// re-initialJoin rather than looping here forever. We return on
+	// REBALANCE_IN_PROGRESS: the session is ending.
 	if err = kerr.ErrorForCode(resp.ErrorCode); err != nil {
 		if errors.Is(err, kerr.StaleMemberEpoch) {
 			staleRetries++
@@ -2070,7 +2136,10 @@ start:
 				return ctx.Err()
 			}
 			select {
-			case <-done:
+			case hbErr := <-done:
+				if errors.Is(hbErr, kerr.RebalanceInProgress) {
+					return hbErr
+				}
 			case <-ctx.Done():
 				return ctx.Err()
 			}
@@ -2459,7 +2528,8 @@ func (g *groupConsumer) findNewAssignments() {
 	for topic, change := range toChange {
 		g.using[topic] += change.delta
 		// The broker still assigns a topic we start using anew: it was
-		// purged and came back, and only a new session assigns its
+		// purged and came back, or the broker assigned it before
+		// metadata loaded it, and only a new session assigns its
 		// cursors. See reassign.
 		if _, assigned := nowAssigned[topic]; change.isNew && assigned {
 			if g.reassign == nil {

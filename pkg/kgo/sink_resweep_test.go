@@ -98,7 +98,7 @@ func TestProduceRequestCount(t *testing.T) {
 			}
 		}
 
-		req, _, _ := fresh.createReq(5, 0)
+		req, _, _ := fresh.createReq(5, 0, nil)
 		var batches int
 		for _, partitions := range req.batches.bs {
 			batches += len(partitions)
@@ -217,7 +217,7 @@ func TestAuditTxnRecheckRewindUnmarksAddedToTxn(t *testing.T) {
 		writablePartitions: []*topicPartition{tpNew, tpOld},
 	})
 
-	req, txnReq, _ := s.createReq(5, 0)
+	req, txnReq, _ := s.createReq(5, 0, nil)
 	if len(req.batches.bs) == 0 {
 		t.Fatal("createReq staged no batches")
 	}
