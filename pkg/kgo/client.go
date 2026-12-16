@@ -2442,6 +2442,56 @@ type brokerOrErr struct {
 	err error
 }
 
+// The groups or transactional IDs that loadCoordinators returned an error for,
+// by error text. If one FindCoordinator fails for many groups, the groups have
+// the same error and go in one issueShard. We key by text because an error may
+// not be hashable.
+type coordinatorLoadErrs[T any] map[string]struct {
+	err    error
+	failed []T
+}
+
+func (m coordinatorLoadErrs[T]) add(err error, failed T) {
+	key := err.Error()
+	if unknown, ok := errors.AsType[*errUnknownCoordinator](err); ok {
+		key = strconv.Itoa(int(unknown.coordinator)) // the text has the group's name
+	}
+	e := m[key]
+	e.err, e.failed = err, append(e.failed, failed)
+	m[key] = e
+}
+
+// Splits vs, which are groups or transactional IDs, into one shard per
+// coordinator and one failed shard per error from loading a coordinator.
+func shardByCoordinator[T any](ctx context.Context, cl *Client, typ int8, vs []T, name func(T) string, newReq func([]T) kmsg.Request) []issueShard {
+	names := make([]string, 0, len(vs))
+	for _, v := range vs {
+		names = append(names, name(v))
+	}
+	coordinators := cl.loadCoordinators(ctx, typ, names...)
+
+	var (
+		byBroker = make(map[int32][]T)
+		errs     = make(coordinatorLoadErrs[T])
+		issues   []issueShard
+	)
+	for i, v := range vs {
+		berr := coordinators[names[i]]
+		if berr.err != nil {
+			errs.add(berr.err, v)
+			continue
+		}
+		byBroker[berr.b.meta.NodeID] = append(byBroker[berr.b.meta.NodeID], v)
+	}
+	for id, vs := range byBroker {
+		issues = append(issues, issueShard{req: newReq(vs), broker: id})
+	}
+	for _, e := range errs {
+		issues = append(issues, issueShard{req: newReq(e.failed), err: e.err})
+	}
+	return issues
+}
+
 func (cl *Client) handleAdminReq(ctx context.Context, req kmsg.Request) ResponseShard {
 	// Loading a controller can perform some wait; we accept that and do
 	// not account for the retries or the time to load the controller as
@@ -3893,17 +3943,9 @@ func (cl *offsetFetchSharder) shard(ctx context.Context, kreq kmsg.Request, last
 
 	coordinators := cl.loadCoordinators(ctx, coordinatorTypeGroup, groups...)
 
-	// Loading coordinators can have each group fail with its unique error,
-	// or with a kerr.Error that can be merged. Unique errors get their own
-	// failure shard, while kerr.Error's get merged.
-	type unkerr struct {
-		err   error
-		group kmsg.OffsetFetchRequestGroup
-	}
 	var (
 		brokerReqs = make(map[int32]*kmsg.OffsetFetchRequest)
-		kerrs      = make(map[*kerr.Error][]kmsg.OffsetFetchRequestGroup)
-		unkerrs    []unkerr
+		errs       = make(coordinatorLoadErrs[kmsg.OffsetFetchRequestGroup])
 	)
 
 	newReq := func(groups ...kmsg.OffsetFetchRequestGroup) *kmsg.OffsetFetchRequest {
@@ -3915,20 +3957,16 @@ func (cl *offsetFetchSharder) shard(ctx context.Context, kreq kmsg.Request, last
 
 	for _, group := range req.Groups {
 		berr := coordinators[group.Group]
-		ke, isKerr := errors.AsType[*kerr.Error](berr.err)
-		switch {
-		case berr.err == nil:
-			brokerReq := brokerReqs[berr.b.meta.NodeID]
-			if brokerReq == nil {
-				brokerReq = newReq()
-				brokerReqs[berr.b.meta.NodeID] = brokerReq
-			}
-			brokerReq.Groups = append(brokerReq.Groups, group)
-		case isKerr:
-			kerrs[ke] = append(kerrs[ke], group)
-		default:
-			unkerrs = append(unkerrs, unkerr{berr.err, group})
+		if berr.err != nil {
+			errs.add(berr.err, group)
+			continue
 		}
+		brokerReq := brokerReqs[berr.b.meta.NodeID]
+		if brokerReq == nil {
+			brokerReq = newReq()
+			brokerReqs[berr.b.meta.NodeID] = brokerReq
+		}
+		brokerReq.Groups = append(brokerReq.Groups, group)
 	}
 
 	splitReq := errors.Is(lastErr, errBrokerTooOld)
@@ -3958,16 +3996,10 @@ func (cl *offsetFetchSharder) shard(ctx context.Context, kreq kmsg.Request, last
 			})
 		}
 	}
-	for _, unkerr := range unkerrs {
+	for _, e := range errs {
 		issues = append(issues, issueShard{
-			req: newReq(unkerr.group),
-			err: unkerr.err,
-		})
-	}
-	for kerr, groups := range kerrs {
-		issues = append(issues, issueShard{
-			req: newReq(groups...),
-			err: kerr,
+			req: newReq(e.failed...),
+			err: e.err,
 		})
 	}
 
@@ -4216,63 +4248,12 @@ type describeGroupsSharder struct{ *Client }
 
 func (cl *describeGroupsSharder) shard(ctx context.Context, kreq kmsg.Request, _ error) ([]issueShard, bool, error) {
 	req := kreq.(*kmsg.DescribeGroupsRequest)
-
-	coordinators := cl.loadCoordinators(ctx, coordinatorTypeGroup, req.Groups...)
-	type unkerr struct {
-		err   error
-		group string
-	}
-	var (
-		brokerReqs = make(map[int32]*kmsg.DescribeGroupsRequest)
-		kerrs      = make(map[*kerr.Error][]string)
-		unkerrs    []unkerr
-	)
-
-	newReq := func(groups ...string) *kmsg.DescribeGroupsRequest {
+	issues := shardByCoordinator(ctx, cl.Client, coordinatorTypeGroup, req.Groups, func(s string) string { return s }, func(v []string) kmsg.Request {
 		newReq := kmsg.NewPtrDescribeGroupsRequest()
 		newReq.IncludeAuthorizedOperations = req.IncludeAuthorizedOperations
-		newReq.Groups = groups
+		newReq.Groups = v
 		return newReq
-	}
-
-	for _, group := range req.Groups {
-		berr := coordinators[group]
-		ke, isKerr := errors.AsType[*kerr.Error](berr.err)
-		switch {
-		case berr.err == nil:
-			brokerReq := brokerReqs[berr.b.meta.NodeID]
-			if brokerReq == nil {
-				brokerReq = newReq()
-				brokerReqs[berr.b.meta.NodeID] = brokerReq
-			}
-			brokerReq.Groups = append(brokerReq.Groups, group)
-		case isKerr:
-			kerrs[ke] = append(kerrs[ke], group)
-		default:
-			unkerrs = append(unkerrs, unkerr{berr.err, group})
-		}
-	}
-
-	var issues []issueShard
-	for id, req := range brokerReqs {
-		issues = append(issues, issueShard{
-			req:    req,
-			broker: id,
-		})
-	}
-	for _, unkerr := range unkerrs {
-		issues = append(issues, issueShard{
-			req: newReq(unkerr.group),
-			err: unkerr.err,
-		})
-	}
-	for kerr, groups := range kerrs {
-		issues = append(issues, issueShard{
-			req: newReq(groups...),
-			err: kerr,
-		})
-	}
-
+	})
 	return issues, true, nil // reshardable to load correct coordinators
 }
 
@@ -4644,14 +4625,9 @@ func (cl *addPartitionsToTxnSharder) shard(ctx context.Context, kreq kmsg.Reques
 	}
 	coordinators := cl.loadCoordinators(ctx, coordinatorTypeTxn, txnIDs...)
 
-	type unkerr struct {
-		err error
-		txn kmsg.AddPartitionsToTxnRequestTransaction
-	}
 	var (
 		brokerReqs = make(map[int32]*kmsg.AddPartitionsToTxnRequest)
-		kerrs      = make(map[*kerr.Error][]kmsg.AddPartitionsToTxnRequestTransaction)
-		unkerrs    []unkerr
+		errs       = make(coordinatorLoadErrs[kmsg.AddPartitionsToTxnRequestTransaction])
 	)
 
 	newReq := func(txns ...kmsg.AddPartitionsToTxnRequestTransaction) *kmsg.AddPartitionsToTxnRequest {
@@ -4663,20 +4639,16 @@ func (cl *addPartitionsToTxnSharder) shard(ctx context.Context, kreq kmsg.Reques
 
 	for _, txn := range req.Transactions {
 		berr := coordinators[txn.TransactionalID]
-		ke, isKerr := errors.AsType[*kerr.Error](berr.err)
-		switch {
-		case berr.err == nil:
-			brokerReq := brokerReqs[berr.b.meta.NodeID]
-			if brokerReq == nil {
-				brokerReq = newReq(txn)
-				brokerReqs[berr.b.meta.NodeID] = brokerReq
-			} else {
-				brokerReq.Transactions = append(brokerReq.Transactions, txn)
-			}
-		case isKerr:
-			kerrs[ke] = append(kerrs[ke], txn)
-		default:
-			unkerrs = append(unkerrs, unkerr{berr.err, txn})
+		if berr.err != nil {
+			errs.add(berr.err, txn)
+			continue
+		}
+		brokerReq := brokerReqs[berr.b.meta.NodeID]
+		if brokerReq == nil {
+			brokerReq = newReq(txn)
+			brokerReqs[berr.b.meta.NodeID] = brokerReq
+		} else {
+			brokerReq.Transactions = append(brokerReq.Transactions, txn)
 		}
 	}
 
@@ -4706,16 +4678,10 @@ func (cl *addPartitionsToTxnSharder) shard(ctx context.Context, kreq kmsg.Reques
 			})
 		}
 	}
-	for _, unkerr := range unkerrs {
+	for _, e := range errs {
 		issues = append(issues, issueShard{
-			req: newReq(unkerr.txn),
-			err: unkerr.err,
-		})
-	}
-	for kerr, txns := range kerrs {
-		issues = append(issues, issueShard{
-			req: newReq(txns...),
-			err: kerr,
+			req: newReq(e.failed...),
+			err: e.err,
 		})
 	}
 
@@ -5362,62 +5328,11 @@ type deleteGroupsSharder struct{ *Client }
 
 func (cl *deleteGroupsSharder) shard(ctx context.Context, kreq kmsg.Request, _ error) ([]issueShard, bool, error) {
 	req := kreq.(*kmsg.DeleteGroupsRequest)
-
-	coordinators := cl.loadCoordinators(ctx, coordinatorTypeGroup, req.Groups...)
-	type unkerr struct {
-		err   error
-		group string
-	}
-	var (
-		brokerReqs = make(map[int32]*kmsg.DeleteGroupsRequest)
-		kerrs      = make(map[*kerr.Error][]string)
-		unkerrs    []unkerr
-	)
-
-	newReq := func(groups ...string) *kmsg.DeleteGroupsRequest {
+	issues := shardByCoordinator(ctx, cl.Client, coordinatorTypeGroup, req.Groups, func(s string) string { return s }, func(v []string) kmsg.Request {
 		newReq := kmsg.NewPtrDeleteGroupsRequest()
-		newReq.Groups = groups
+		newReq.Groups = v
 		return newReq
-	}
-
-	for _, group := range req.Groups {
-		berr := coordinators[group]
-		ke, isKerr := errors.AsType[*kerr.Error](berr.err)
-		switch {
-		case berr.err == nil:
-			brokerReq := brokerReqs[berr.b.meta.NodeID]
-			if brokerReq == nil {
-				brokerReq = newReq()
-				brokerReqs[berr.b.meta.NodeID] = brokerReq
-			}
-			brokerReq.Groups = append(brokerReq.Groups, group)
-		case isKerr:
-			kerrs[ke] = append(kerrs[ke], group)
-		default:
-			unkerrs = append(unkerrs, unkerr{berr.err, group})
-		}
-	}
-
-	var issues []issueShard
-	for id, req := range brokerReqs {
-		issues = append(issues, issueShard{
-			req:    req,
-			broker: id,
-		})
-	}
-	for _, unkerr := range unkerrs {
-		issues = append(issues, issueShard{
-			req: newReq(unkerr.group),
-			err: unkerr.err,
-		})
-	}
-	for kerr, groups := range kerrs {
-		issues = append(issues, issueShard{
-			req: newReq(groups...),
-			err: kerr,
-		})
-	}
-
+	})
 	return issues, true, nil // reshardable to load correct coordinators
 }
 
@@ -5625,62 +5540,11 @@ type describeTransactionsSharder struct{ *Client }
 
 func (cl *describeTransactionsSharder) shard(ctx context.Context, kreq kmsg.Request, _ error) ([]issueShard, bool, error) {
 	req := kreq.(*kmsg.DescribeTransactionsRequest)
-
-	coordinators := cl.loadCoordinators(ctx, coordinatorTypeTxn, req.TransactionalIDs...)
-	type unkerr struct {
-		err   error
-		txnID string
-	}
-	var (
-		brokerReqs = make(map[int32]*kmsg.DescribeTransactionsRequest)
-		kerrs      = make(map[*kerr.Error][]string)
-		unkerrs    []unkerr
-	)
-
-	newReq := func(txnIDs ...string) *kmsg.DescribeTransactionsRequest {
-		r := kmsg.NewPtrDescribeTransactionsRequest()
-		r.TransactionalIDs = txnIDs
-		return r
-	}
-
-	for _, txnID := range req.TransactionalIDs {
-		berr := coordinators[txnID]
-		ke, isKerr := errors.AsType[*kerr.Error](berr.err)
-		switch {
-		case berr.err == nil:
-			brokerReq := brokerReqs[berr.b.meta.NodeID]
-			if brokerReq == nil {
-				brokerReq = newReq()
-				brokerReqs[berr.b.meta.NodeID] = brokerReq
-			}
-			brokerReq.TransactionalIDs = append(brokerReq.TransactionalIDs, txnID)
-		case isKerr:
-			kerrs[ke] = append(kerrs[ke], txnID)
-		default:
-			unkerrs = append(unkerrs, unkerr{berr.err, txnID})
-		}
-	}
-
-	var issues []issueShard
-	for id, req := range brokerReqs {
-		issues = append(issues, issueShard{
-			req:    req,
-			broker: id,
-		})
-	}
-	for _, unkerr := range unkerrs {
-		issues = append(issues, issueShard{
-			req: newReq(unkerr.txnID),
-			err: unkerr.err,
-		})
-	}
-	for kerr, txnIDs := range kerrs {
-		issues = append(issues, issueShard{
-			req: newReq(txnIDs...),
-			err: kerr,
-		})
-	}
-
+	issues := shardByCoordinator(ctx, cl.Client, coordinatorTypeTxn, req.TransactionalIDs, func(s string) string { return s }, func(v []string) kmsg.Request {
+		newReq := kmsg.NewPtrDescribeTransactionsRequest()
+		newReq.TransactionalIDs = v
+		return newReq
+	})
 	return issues, true, nil // reshardable to load correct coordinators
 }
 
@@ -5762,58 +5626,12 @@ type consumerGroupDescribeSharder struct{ *Client }
 
 func (cl *consumerGroupDescribeSharder) shard(ctx context.Context, kreq kmsg.Request, _ error) ([]issueShard, bool, error) {
 	req := kreq.(*kmsg.ConsumerGroupDescribeRequest)
-	coordinators := cl.loadCoordinators(ctx, coordinatorTypeGroup, req.Groups...)
-	type unkerr struct {
-		err   error
-		group string
-	}
-	var (
-		brokerReqs = make(map[int32]*kmsg.ConsumerGroupDescribeRequest)
-		kerrs      = make(map[*kerr.Error][]string)
-		unkerrs    []unkerr
-	)
-	newReq := func(groups ...string) *kmsg.ConsumerGroupDescribeRequest {
+	issues := shardByCoordinator(ctx, cl.Client, coordinatorTypeGroup, req.Groups, func(s string) string { return s }, func(v []string) kmsg.Request {
 		newReq := kmsg.NewPtrConsumerGroupDescribeRequest()
 		newReq.IncludeAuthorizedOperations = req.IncludeAuthorizedOperations
-		newReq.Groups = groups
+		newReq.Groups = v
 		return newReq
-	}
-	for _, group := range req.Groups {
-		berr := coordinators[group]
-		ke, isKerr := errors.AsType[*kerr.Error](berr.err)
-		switch {
-		case berr.err == nil:
-			brokerReq := brokerReqs[berr.b.meta.NodeID]
-			if brokerReq == nil {
-				brokerReq = newReq()
-				brokerReqs[berr.b.meta.NodeID] = brokerReq
-			}
-			brokerReq.Groups = append(brokerReq.Groups, group)
-		case isKerr:
-			kerrs[ke] = append(kerrs[ke], group)
-		default:
-			unkerrs = append(unkerrs, unkerr{berr.err, group})
-		}
-	}
-	var issues []issueShard
-	for id, req := range brokerReqs {
-		issues = append(issues, issueShard{
-			req:    req,
-			broker: id,
-		})
-	}
-	for _, unkerr := range unkerrs {
-		issues = append(issues, issueShard{
-			req: newReq(unkerr.group),
-			err: unkerr.err,
-		})
-	}
-	for kerr, groups := range kerrs {
-		issues = append(issues, issueShard{
-			req: newReq(groups...),
-			err: kerr,
-		})
-	}
+	})
 	return issues, true, nil // reshardable to load correct coordinators
 }
 
@@ -5844,58 +5662,12 @@ type shareGroupDescribeSharder struct{ *Client }
 
 func (cl *shareGroupDescribeSharder) shard(ctx context.Context, kreq kmsg.Request, _ error) ([]issueShard, bool, error) {
 	req := kreq.(*kmsg.ShareGroupDescribeRequest)
-	coordinators := cl.loadCoordinators(ctx, coordinatorTypeGroup, req.GroupIDs...)
-	type unkerr struct {
-		err     error
-		groupID string
-	}
-	var (
-		brokerReqs = make(map[int32]*kmsg.ShareGroupDescribeRequest)
-		kerrs      = make(map[*kerr.Error][]string)
-		unkerrs    []unkerr
-	)
-	newReq := func(groupIDs ...string) *kmsg.ShareGroupDescribeRequest {
+	issues := shardByCoordinator(ctx, cl.Client, coordinatorTypeGroup, req.GroupIDs, func(s string) string { return s }, func(v []string) kmsg.Request {
 		newReq := kmsg.NewPtrShareGroupDescribeRequest()
 		newReq.IncludeAuthorizedOperations = req.IncludeAuthorizedOperations
-		newReq.GroupIDs = groupIDs
+		newReq.GroupIDs = v
 		return newReq
-	}
-	for _, groupID := range req.GroupIDs {
-		berr := coordinators[groupID]
-		ke, isKerr := errors.AsType[*kerr.Error](berr.err)
-		switch {
-		case berr.err == nil:
-			brokerReq := brokerReqs[berr.b.meta.NodeID]
-			if brokerReq == nil {
-				brokerReq = newReq()
-				brokerReqs[berr.b.meta.NodeID] = brokerReq
-			}
-			brokerReq.GroupIDs = append(brokerReq.GroupIDs, groupID)
-		case isKerr:
-			kerrs[ke] = append(kerrs[ke], groupID)
-		default:
-			unkerrs = append(unkerrs, unkerr{berr.err, groupID})
-		}
-	}
-	var issues []issueShard
-	for id, req := range brokerReqs {
-		issues = append(issues, issueShard{
-			req:    req,
-			broker: id,
-		})
-	}
-	for _, unkerr := range unkerrs {
-		issues = append(issues, issueShard{
-			req: newReq(unkerr.groupID),
-			err: unkerr.err,
-		})
-	}
-	for kerr, groupIDs := range kerrs {
-		issues = append(issues, issueShard{
-			req: newReq(groupIDs...),
-			err: kerr,
-		})
-	}
+	})
 	return issues, true, nil // reshardable to load correct coordinators
 }
 
@@ -5926,61 +5698,11 @@ type describeShareGroupOffsetsSharder struct{ *Client }
 
 func (cl *describeShareGroupOffsetsSharder) shard(ctx context.Context, kreq kmsg.Request, _ error) ([]issueShard, bool, error) {
 	req := kreq.(*kmsg.DescribeShareGroupOffsetsRequest)
-	groupIDs := make([]string, 0, len(req.Groups))
-	for _, g := range req.Groups {
-		groupIDs = append(groupIDs, g.GroupID)
-	}
-	coordinators := cl.loadCoordinators(ctx, coordinatorTypeGroup, groupIDs...)
-	type unkerr struct {
-		err     error
-		groupID string
-	}
-	var (
-		brokerReqs = make(map[int32]*kmsg.DescribeShareGroupOffsetsRequest)
-		kerrs      = make(map[*kerr.Error][]kmsg.DescribeShareGroupOffsetsRequestGroup)
-		unkerrs    []unkerr
-	)
-	newReq := func(groups ...kmsg.DescribeShareGroupOffsetsRequestGroup) *kmsg.DescribeShareGroupOffsetsRequest {
+	issues := shardByCoordinator(ctx, cl.Client, coordinatorTypeGroup, req.Groups, func(g kmsg.DescribeShareGroupOffsetsRequestGroup) string { return g.GroupID }, func(v []kmsg.DescribeShareGroupOffsetsRequestGroup) kmsg.Request {
 		newReq := kmsg.NewPtrDescribeShareGroupOffsetsRequest()
-		newReq.Groups = groups
+		newReq.Groups = v
 		return newReq
-	}
-	for _, g := range req.Groups {
-		berr := coordinators[g.GroupID]
-		ke, isKerr := errors.AsType[*kerr.Error](berr.err)
-		switch {
-		case berr.err == nil:
-			brokerReq := brokerReqs[berr.b.meta.NodeID]
-			if brokerReq == nil {
-				brokerReq = newReq()
-				brokerReqs[berr.b.meta.NodeID] = brokerReq
-			}
-			brokerReq.Groups = append(brokerReq.Groups, g)
-		case isKerr:
-			kerrs[ke] = append(kerrs[ke], g)
-		default:
-			unkerrs = append(unkerrs, unkerr{berr.err, g.GroupID})
-		}
-	}
-	var issues []issueShard
-	for id, req := range brokerReqs {
-		issues = append(issues, issueShard{
-			req:    req,
-			broker: id,
-		})
-	}
-	for _, unkerr := range unkerrs {
-		issues = append(issues, issueShard{
-			req: newReq(kmsg.DescribeShareGroupOffsetsRequestGroup{GroupID: unkerr.groupID}),
-			err: unkerr.err,
-		})
-	}
-	for kerr, groups := range kerrs {
-		issues = append(issues, issueShard{
-			req: newReq(groups...),
-			err: kerr,
-		})
-	}
+	})
 	return issues, true, nil // reshardable to load correct coordinators
 }
 
