@@ -451,7 +451,7 @@ func (b *broker) push(pr promisedReq) {
 	first, dead := b.reqs.push(pr)
 
 	if dead {
-		pr.promise(nil, errChosenBrokerDead)
+		pr.promise(nil, ErrChosenBrokerDead)
 	} else if first {
 		go b.handleReqs(pr)
 	}
@@ -531,7 +531,7 @@ func (b *broker) handleReqs(pr promisedReq) {
 	var more, dead bool
 start:
 	if dead {
-		pr.promise(nil, errChosenBrokerDead)
+		pr.promise(nil, ErrChosenBrokerDead)
 	} else {
 		b.handleReq(pr)
 	}
@@ -683,12 +683,12 @@ start:
 		case <-cxn.cl.ctx.Done():
 			err = ErrClientClosed
 		case <-cxn.deadCh:
-			err = errChosenBrokerDead
+			err = ErrChosenBrokerDead
 		}
 		after.Stop()
 		if err != nil {
 			cxn.hookWriteE2E(req.Key(), 0, time.Since(pr.enqueue), 0, err)
-			if err == errChosenBrokerDead && !retriedOnNewConnection {
+			if err == ErrChosenBrokerDead && !retriedOnNewConnection {
 				retriedOnNewConnection = true
 				goto start
 			}
@@ -894,7 +894,7 @@ func (b *broker) loadConnection(ctx context.Context, req kmsg.Request) (*brokerC
 	// update or rebootstrap removed it. Fail fast rather than dial an
 	// address we no longer trust; the request retries on a live broker.
 	if b.dead.Load() {
-		return nil, errChosenBrokerDead
+		return nil, ErrChosenBrokerDead
 	}
 
 	// Do not dial for a request whose ctx ended; respWaiter.wait may
@@ -987,7 +987,7 @@ doConnect:
 	if b.dead.Load() {
 		b.reapMu.Unlock()
 		cxn.die()
-		return nil, errChosenBrokerDead
+		return nil, ErrChosenBrokerDead
 	}
 
 	*pcxn = cxn
@@ -1167,7 +1167,7 @@ func (cxn *brokerCxn) park(pr promisedReq) {
 	cxn.parkMu.Lock()
 	if cxn.parkFailed {
 		cxn.parkMu.Unlock()
-		pr.promise(nil, errChosenBrokerDead)
+		pr.promise(nil, ErrChosenBrokerDead)
 		return
 	}
 	cxn.parked = append(cxn.parked, pr)
@@ -1197,7 +1197,7 @@ func (cxn *brokerCxn) failParked() {
 	cxn.parkFailed = true
 	cxn.parkMu.Unlock()
 	for _, pr := range parked {
-		pr.promise(nil, errChosenBrokerDead)
+		pr.promise(nil, ErrChosenBrokerDead)
 	}
 }
 
@@ -1359,7 +1359,7 @@ start:
 			// connection retries once metadata has refreshed.
 			if errors.Is(err, kerr.RebootstrapRequired) && req.ClusterID != nil {
 				cxn.cl.rebootstrapMisrouted(cxn.b, *req.ClusterID)
-				return errChosenBrokerDead
+				return ErrChosenBrokerDead
 			}
 			return err
 		}
@@ -1904,7 +1904,7 @@ func (cxn *brokerCxn) readResponse(
 		// socket error. Return the same retryable error as requests queued
 		// behind this read, unless the client or request itself was canceled.
 		if cxn.dead.Load() && cxn.cl.ctx.Err() == nil && !isContextErr(readErr) {
-			return nil, errChosenBrokerDead
+			return nil, ErrChosenBrokerDead
 		}
 		return nil, readErr
 	}
@@ -2000,8 +2000,8 @@ func (cxn *brokerCxn) waitResp(pr promisedResp) {
 	if first {
 		go cxn.handleResps(pr)
 	} else if dead {
-		pr.promise(nil, errChosenBrokerDead)
-		cxn.hookWriteE2E(pr.resp.Key(), pr.bytesWritten, pr.writeWait, pr.timeToWrite, errChosenBrokerDead)
+		pr.promise(nil, ErrChosenBrokerDead)
+		cxn.hookWriteE2E(pr.resp.Key(), pr.bytesWritten, pr.writeWait, pr.timeToWrite, ErrChosenBrokerDead)
 	}
 }
 
@@ -2147,8 +2147,8 @@ func (cxn *brokerCxn) handleResps(pr promisedResp) {
 	var more, dead bool
 start:
 	if dead {
-		pr.promise(nil, errChosenBrokerDead)
-		cxn.hookWriteE2E(pr.resp.Key(), pr.bytesWritten, pr.writeWait, pr.timeToWrite, errChosenBrokerDead)
+		pr.promise(nil, ErrChosenBrokerDead)
+		cxn.hookWriteE2E(pr.resp.Key(), pr.bytesWritten, pr.writeWait, pr.timeToWrite, ErrChosenBrokerDead)
 	} else {
 		cxn.handleResp(pr)
 	}
@@ -2227,7 +2227,7 @@ func (cxn *brokerCxn) handleResp(pr promisedResp) {
 		pr.readEnqueue,
 	)
 	if err != nil {
-		if !errors.Is(err, errChosenBrokerDead) {
+		if !errors.Is(err, ErrChosenBrokerDead) {
 			if !errors.Is(err, ErrClientClosed) && !errors.Is(err, context.Canceled) {
 				if cxn.successes > 0 || len(cxn.b.cl.cfg.sasls) > 0 {
 					cxn.b.cl.cfg.logger.Log(LogLevelDebug, "read from broker errored, killing connection", "req", kmsg.Key(pr.resp.Key()).Name(), "addr", cxn.b.addr, "broker", logID(cxn.b.meta.NodeID), "successful_reads", cxn.successes, "err", err)

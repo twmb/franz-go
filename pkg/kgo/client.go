@@ -1220,7 +1220,7 @@ func (cl *Client) updateMetadataBrokers(resp *kmsg.MetadataResponse) {
 // broker or cluster, so every discovered broker is suspect. We drop them all
 // so that the next metadata request goes to a seed, after giving
 // OnRebootstrapRequired a chance to replace the seeds, and refresh metadata
-// now. Requests in flight to discovered brokers fail with errChosenBrokerDead
+// now. Requests in flight to discovered brokers fail with ErrChosenBrokerDead
 // and retry once metadata rediscovers the cluster.
 //
 // Unlike a REBOOTSTRAP_REQUIRED metadata response, this rebootstraps even
@@ -1263,7 +1263,7 @@ func (cl *Client) rebootstrapMisrouted(b *broker, clusterID string) {
 // left with none, and it re-covers every seed should the cluster have somehow
 // split. KIP-1102's rebootstrap rides the same path, calling updateBrokers(nil)
 // explicitly. A buggy broker sending a transient subset only kills those
-// connections (in-flight requests fail with retriable errChosenBrokerDead) and
+// connections (in-flight requests fail with retriable ErrChosenBrokerDead) and
 // the next good response heals. Do not special-case the empty list back into a
 // no-op.
 func (cl *Client) updateBrokers(brokers []kmsg.MetadataResponseBroker) {
@@ -1281,7 +1281,7 @@ func (cl *Client) updateBrokers(brokers []kmsg.MetadataResponseBroker) {
 	// behind our write lock forever (the same hazard reapMu had; see
 	// stopForever). Stopping late is safe: requests racing a removed
 	// broker already contend with stopForever via b.dead /
-	// errChosenBrokerDead, and the broker is out of cl.brokers the moment
+	// ErrChosenBrokerDead, and the broker is out of cl.brokers the moment
 	// we unlock (UpdateSeedBrokers already stops its old seeds this way).
 	var stopped []*broker
 	defer func() {
@@ -1772,7 +1772,7 @@ type failDial struct {
 	clearFn func()
 }
 
-// handleDialErr converts transient dial errors into errChosenBrokerDead so
+// handleDialErr converts transient dial errors into ErrChosenBrokerDead so
 // that the retryable loop retries with backoff. isRetryableBrokerErr excludes
 // dial errors by design, and shouldRetryNext cannot help because pinned broker
 // functions return the same broker every time.
@@ -1792,7 +1792,7 @@ func (d *failDial) handleDialErr(err error) error {
 	if isPermanentDialErr(err) {
 		return err
 	}
-	return errChosenBrokerDead
+	return ErrChosenBrokerDead
 }
 
 func (r *retryable) Request(ctx context.Context, req kmsg.Request) (kmsg.Response, error) {
