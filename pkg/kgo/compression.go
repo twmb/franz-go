@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/bits"
 	"runtime"
 	"slices"
 	"sync"
@@ -619,7 +620,21 @@ func gzipReserve(src []byte, max int) int {
 // readBounded streams lim into out, rejecting more than max bytes. We call
 // ReadFrom directly rather than io.Copy so that a stack allocated out does
 // not escape through the io.Writer interface.
-func readBounded(out *bytes.Buffer, lim *io.LimitedReader, reserve, max int) error {
+//
+// A bytes.Buffer panics with ErrTooLarge when it cannot grow. With max at
+// most math.MaxInt32, only a 32 bit build can hit the panic, for a batch
+// near a 1GiB max, before we can check max. We return ErrMaxDecompress
+// rather than panic.
+func readBounded(out *bytes.Buffer, lim *io.LimitedReader, reserve, max int) (err error) {
+	if bits.UintSize == 32 {
+		defer func() {
+			if r := recover(); r == bytes.ErrTooLarge {
+				err = ErrMaxDecompress
+			} else if r != nil {
+				panic(r)
+			}
+		}()
+	}
 	out.Grow(reserve)
 	lim.N = int64(max) + 1
 	if n, err := out.ReadFrom(lim); err != nil {

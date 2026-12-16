@@ -7,7 +7,9 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"math"
+	"math/bits"
 	"math/rand"
 	"reflect"
 	"slices"
@@ -278,6 +280,23 @@ func TestDecompressBombBounded(t *testing.T) {
 			t.Errorf("gzip claim %d: unexpectedly decompressed", claim)
 		}
 	}
+	// On a 32 bit build, a buffer that cannot grow is ErrMaxDecompress.
+	// On every build, any other panic must propagate.
+	lim := &io.LimitedReader{R: bytes.NewReader(gz)}
+	if bits.UintSize == 32 {
+		if err := readBounded(bytes.NewBuffer(make([]byte, 0, 64)), lim, math.MaxInt, 1<<20); !errors.Is(err, ErrMaxDecompress) {
+			t.Errorf("buffer that cannot grow: got err %v, want ErrMaxDecompress", err)
+		}
+	}
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Error("readBounded stopped a panic that was not bytes.ErrTooLarge")
+			}
+		}()
+		readBounded(nil, lim, 0, 1<<20)
+	}()
+
 	// With two members, the length is the second member's alone.
 	got, err := DefaultDecompressor().Decompress(append(slices.Clone(gz), gz...), CodecGzip)
 	if err != nil || !bytes.Equal(got, append(slices.Clone(small), small...)) {
