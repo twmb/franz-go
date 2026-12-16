@@ -254,6 +254,35 @@ func TestDecompressBombBounded(t *testing.T) {
 	if _, err := bounded.Decompress(xer, CodecSnappy); !errors.Is(err, ErrMaxDecompress) {
 		t.Errorf("xerial chunks summing past the bound: got err %v, want ErrMaxDecompress", err)
 	}
+
+	// The length that ends a gzip stream only sizes a reservation. A
+	// false length must not reserve more than 1032 times the compressed
+	// size, and the stream must still fail to decompress.
+	c, _ := DefaultCompressor(GzipCompression())
+	gz, _ := c.Compress(new(bytes.Buffer), small)
+	gz = slices.Clone(gz)
+	if got, exp := gzipReserve(gz, math.MaxInt32), len(small)+bytes.MinRead; got != exp {
+		t.Errorf("gzip reserve: got %d != exp %d", got, exp)
+	}
+	if got := gzipReserve(gz, 100); got != 100 {
+		t.Errorf("gzip reserve past the bound: got %d != exp 100", got)
+	}
+	for _, claim := range []uint32{0, uint32(len(small)) - 1, uint32(len(small)) + 1, 1 << 31, math.MaxUint32} {
+		lie := slices.Clone(gz)
+		binary.LittleEndian.PutUint32(lie[len(lie)-4:], claim)
+		if got := gzipReserve(lie, math.MaxInt32); got > 1032*len(lie) {
+			t.Errorf("gzip claim %d: reserved %d for %d compressed bytes", claim, got, len(lie))
+			continue
+		}
+		if _, err := DefaultDecompressor().Decompress(lie, CodecGzip); err == nil {
+			t.Errorf("gzip claim %d: unexpectedly decompressed", claim)
+		}
+	}
+	// With two members, the length is the second member's alone.
+	got, err := DefaultDecompressor().Decompress(append(slices.Clone(gz), gz...), CodecGzip)
+	if err != nil || !bytes.Equal(got, append(slices.Clone(small), small...)) {
+		t.Errorf("gzip with two members: err %v, len %d", err, len(got))
+	}
 }
 
 // decompressPool hands out a slice of the configured length and capacity
@@ -337,6 +366,11 @@ func TestDecompressPools(t *testing.T) {
 				}
 				if inPool := &got[0] == &pool.given[:1][0]; inPool != (pt.cap >= len(inA)) {
 					t.Errorf("%s: decoded into the pool's slice: %v, want %v", name, inPool, !inPool)
+				}
+				// When the pool's slice is too small for gzip, we grow
+				// once, to the length that ends the stream.
+				if tc.codec == CodecGzip && pt.cap < len(inA) && cap(got) > len(inA)+len(inA)/8+bytes.MinRead {
+					t.Errorf("%s: grew to %d for %d bytes", name, cap(got), len(inA))
 				}
 			} else if tc.codec == CodecZstd {
 				zd := d.(*decompressor).unzstdPool.Get().(*zstdDecoder)
