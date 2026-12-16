@@ -6168,8 +6168,8 @@ func TestKadmLogDirsRetriedShard(t *testing.T) {
 	}
 }
 
-// Ensure sharded requests retry if FindCoordinator fails or if a cached
-// coordinator or leader is down.
+// Ensure sharded requests retry if FindCoordinator fails, if a cached
+// coordinator or leader is down, or if a coordinator moved.
 func TestShardedRequestsRetry(t *testing.T) {
 	t.Parallel()
 	names := []string{"a", "b", "c"}
@@ -6233,6 +6233,29 @@ func TestShardedRequestsRetry(t *testing.T) {
 			denied := c.Fault(Fault{Keys: find, Err: kerr.GroupAuthorizationFailed, Count: -1})
 			if err := issue(newPlainClient(t, c, retryFast), req); !errors.Is(err, kerr.GroupAuthorizationFailed) || denied.Hits() != 1 {
 				t.Errorf("after a non-retryable FindCoordinator error: err %v and %d FindCoordinator requests, want GROUP_AUTHORIZATION_FAILED and 1", err, denied.Hits())
+			}
+
+			// The broker answers NOT_COORDINATOR for "b" and "c", and the
+			// next FindCoordinator fails with an EOF. The retry loads both
+			// coordinators with one FindCoordinator.
+			c = newCluster(t, NumBrokers(1))
+			cl = newPlainClient(t, c, retryFast)
+			if err := issue(cl, req); err != nil {
+				t.Fatal(err)
+			}
+			key := []kmsg.Key{kmsg.Key(req.Key())}
+			var moved []Fault
+			for _, name := range names[1:] {
+				moved = append(moved, Fault{Keys: key, Group: name, Err: kerr.NotCoordinator}, Fault{Keys: key, TxnID: name, Err: kerr.NotCoordinator})
+			}
+			movedHits := c.Fault(moved...)
+			c.ControlKey(int16(kmsg.FindCoordinator), func(kmsg.Request) (kmsg.Response, error, bool) {
+				return nil, errors.New("close the connection"), true
+			})
+			finds = c.Fault(Fault{Keys: find, Observe: true, Count: -1})
+			sent := c.Fault(Fault{Keys: key, Observe: true, Count: -1})
+			if err := issue(cl, req); err != nil || movedHits.Hits() == 0 || finds.Hits() != 1 || sent.Hits() != 3 {
+				t.Errorf(`after the coordinators for "b" and "c" moved: err %v, %d NOT_COORDINATOR, %d FindCoordinator, and sent %d times; want no error, at least 1 NOT_COORDINATOR, 1 FindCoordinator, and sent 3 times`, err, movedHits.Hits(), finds.Hits(), sent.Hits())
 			}
 		})
 	}

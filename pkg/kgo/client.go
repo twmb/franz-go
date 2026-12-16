@@ -4681,9 +4681,7 @@ func (cl *addPartitionsToTxnSharder) onResp(_ context.Context, kreq kmsg.Request
 	req := kreq.(*kmsg.AddPartitionsToTxnRequest)
 	resp := kresp.(*kmsg.AddPartitionsToTxnResponse)
 
-	// We default to the top level error, which is used in v4+. For v3
-	// (case 0), we use the per-partition error, which is the same for
-	// every partition on not_coordinator errors.
+	// v4+ uses the top level error if the whole request fails.
 	code := resp.ErrorCode
 	if code == 0 && len(resp.Transactions) == 0 {
 		// Convert v3 and prior to v4+
@@ -4696,7 +4694,6 @@ func (cl *addPartitionsToTxnSharder) onResp(_ context.Context, kreq kmsg.Request
 				respp := kmsg.NewAddPartitionsToTxnResponseTransactionTopicPartition()
 				respp.Partition = rp.Partition
 				respp.ErrorCode = rp.ErrorCode
-				code = rp.ErrorCode // v3 and prior has per-partition errors, not top level
 				respt.Partitions = append(respt.Partitions, respp)
 			}
 			resptxn.Topics = append(resptxn.Topics, respt)
@@ -4726,7 +4723,19 @@ func (cl *addPartitionsToTxnSharder) onResp(_ context.Context, kreq kmsg.Request
 	if err := kerr.ErrorForCode(code); cl.maybeDeleteStaleCoordinator(req.TransactionalID, coordinatorTypeTxn, err) {
 		return err
 	}
-	return nil
+	// Every version returns coordinator errors on partitions. We converted
+	// v3 and prior to resp.Transactions above.
+	var retErr error
+	for _, txn := range resp.Transactions {
+		for _, topic := range txn.Topics {
+			for _, p := range topic.Partitions {
+				if err := kerr.ErrorForCode(p.ErrorCode); cl.maybeDeleteStaleCoordinator(txn.TransactionalID, coordinatorTypeTxn, err) {
+					retErr = err
+				}
+			}
+		}
+	}
+	return retErr
 }
 
 func (*addPartitionsToTxnSharder) merge(sresps []ResponseShard) (kmsg.Response, error) {
