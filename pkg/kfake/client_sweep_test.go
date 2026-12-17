@@ -106,6 +106,11 @@ func TestAuditAddPartitionsVerifyOnlyNotPinnedToV3(t *testing.T) {
 	}
 }
 
+// Counts calls of OnClientClosed.
+type closedHook struct{ atomic.Int32 }
+
+func (h *closedHook) OnClientClosed(*kgo.Client) { h.Add(1) }
+
 // On Close, the client must deliver exactly one PushTelemetry with
 // Terminating=true (KIP-714) before connections die. Before the fix, two
 // defects each independently broke this: close() selected on the
@@ -165,7 +170,8 @@ func TestAuditCloseSendsTerminatingTelemetryPush(t *testing.T) {
 		return nil, nil, false
 	})
 
-	cl := newPlainClient(t, c, kgo.ConsumeTopics("t"))
+	closed := new(closedHook)
+	cl := newPlainClient(t, c, kgo.ConsumeTopics("t"), kgo.WithHooks(closed))
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
@@ -188,6 +194,10 @@ func TestAuditCloseSendsTerminatingTelemetryPush(t *testing.T) {
 	waitHits(t, termPushes, 1, "no terminating telemetry push was delivered during Close")
 	if n := termPushes.Hits(); n != 1 {
 		t.Errorf("got %d terminating pushes, want exactly 1", n)
+	}
+	cl.Close()
+	if n := closed.Load(); n != 1 {
+		t.Errorf("two Closes called OnClientClosed %d times, want 1", n)
 	}
 	if !together.Load() {
 		t.Error("the terminating push waited for the fetch session to end")

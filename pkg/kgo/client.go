@@ -1400,14 +1400,19 @@ func (cl *Client) Close() {
 }
 
 func (cl *Client) close(ctx context.Context) (rerr error) {
-	defer cl.cfg.hooks.each(func(h Hook) {
-		if h, ok := h.(HookClientClosed); ok {
-			h.OnClientClosed(cl)
+	first := !cl.consumer.kill.Swap(true)
+	defer func() {
+		if !first {
+			return
 		}
-	})
+		cl.cfg.hooks.each(func(h Hook) {
+			if h, ok := h.(HookClientClosed); ok {
+				h.OnClientClosed(cl)
+			}
+		})
+	}()
 
 	c := &cl.consumer
-	c.kill.Store(true)
 	if c.g != nil || c.s != nil {
 		rerr = cl.LeaveGroupContext(ctx)
 		if c.g != nil {
