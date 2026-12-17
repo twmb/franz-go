@@ -639,6 +639,79 @@ func TestIssue1377(t *testing.T) {
 	}
 }
 
+func TestCloseWaitsForWorkers(t *testing.T) {
+	t.Parallel()
+
+	checkClose := func(t *testing.T, cl *Client, release chan struct{}) {
+		t.Helper()
+		var closed bool
+		go func() {
+			cl.Close()
+			closed = true
+		}()
+		synctest.Wait()
+		if closed {
+			t.Error("Close returned while the worker was blocked")
+		}
+		close(release)
+		synctest.Wait()
+		if !closed {
+			t.Error("Close did not return after the worker finished")
+		}
+	}
+
+	// Canceling the metadata request lets the metadata loop exit before
+	// the dial returns. Close must wait even if we replaced the seed.
+	t.Run("dial", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			dialing, release := make(chan struct{}), make(chan struct{})
+			cl, err := NewClient(ConsumeTopics("foo"), Dialer(func(context.Context, string, string) (net.Conn, error) {
+				close(dialing)
+				<-release
+				return nil, errors.New("dial failed")
+			}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			<-dialing
+			if err := cl.UpdateSeedBrokers("127.0.0.1:9093"); err != nil {
+				t.Fatal(err)
+			}
+			checkClose(t, cl, release)
+		})
+	})
+
+	// The broker never answers the produce. Closing the connection
+	// wakes the response worker, which blocks in the read hook.
+	t.Run("read", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			release := make(chan struct{})
+			produced := make(produceWriteHook, 1)
+			cl, err := NewClient(
+				DisableClientMetrics(),
+				Dialer(func(context.Context, string, string) (net.Conn, error) {
+					client, server := net.Pipe()
+					go serveApiVersions(server, func() {})
+					return client, nil
+				}),
+				WithHooks(produced, brokerReadHook(func() {
+					select {
+					case <-produced:
+						<-release
+					default:
+					}
+				})),
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cl.loadSeeds()[0].issue(cl.ctx, kmsg.NewPtrProduceRequest())
+			synctest.Wait()
+			checkClose(t, cl, release)
+		})
+	})
+}
+
 // brokerConnectHook sends each initialized connection's error. The send never
 // blocks: a hook must not stall a client goroutine.
 type brokerConnectHook chan error

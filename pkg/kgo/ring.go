@@ -75,7 +75,7 @@ func (r *ring[T]) empty() bool {
 }
 
 func (r *ring[T]) push(elem T) (first, dead bool) {
-	return r.doPush(elem, true)
+	return r.doPush(elem, true, nil)
 }
 
 // pushForce pushes even when the ring is at maxLen. The maxLen wait can only
@@ -90,10 +90,12 @@ func (r *ring[T]) push(elem T) (first, dead bool) {
 // forced volume is capped by that admission; only produce-entry failure
 // pushes (the unbounded source) take the blocking push.
 func (r *ring[T]) pushForce(elem T) (first, dead bool) {
-	return r.doPush(elem, false)
+	return r.doPush(elem, false, nil)
 }
 
-func (r *ring[T]) doPush(elem T, wait bool) (first, dead bool) {
+// If tryStart rejects a new worker, fail the push before anyone can
+// queue behind a worker that will never run.
+func (r *ring[T]) doPush(elem T, wait bool, tryStart func() bool) (first, dead bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
@@ -104,7 +106,7 @@ func (r *ring[T]) doPush(elem T, wait bool) (first, dead bool) {
 		}
 	}
 
-	if r.dead {
+	if r.dead || (r.l == 0 && tryStart != nil && !tryStart()) {
 		return false, true
 	}
 

@@ -450,9 +450,21 @@ func (b *broker) do(
 	b.push(promisedReq{ctx: ctx, req: req, promise: promise, enqueue: time.Now()})
 }
 
-func (b *broker) push(pr promisedReq) {
-	first, dead := b.reqs.push(pr)
+// A caller can still hold a retired broker that Close no longer sees.
+// Count its request worker before Close sets stopBrokers and waits.
+// Only a running worker can start response and connection workers.
+func (cl *Client) tryStartBrokerWorker() bool {
+	cl.brokersMu.RLock()
+	defer cl.brokersMu.RUnlock()
+	if cl.stopBrokers {
+		return false
+	}
+	cl.workers.Add(1)
+	return true
+}
 
+func (b *broker) push(pr promisedReq) {
+	first, dead := b.reqs.doPush(pr, true, b.cl.tryStartBrokerWorker)
 	if dead {
 		pr.promise(nil, errChosenBrokerDead)
 	} else if first {
@@ -531,6 +543,7 @@ func growStack() {
 
 func (b *broker) handleReqs(pr promisedReq) {
 	growStack()
+	defer b.cl.workers.Done()
 	var more, dead bool
 start:
 	if dead {
@@ -884,7 +897,7 @@ func (b *broker) loadConnection(ctx context.Context, req kmsg.Request) (*brokerC
 		expired := cxn.hasDiscard && !cxn.expiry.IsZero() && time.Now().After(cxn.expiry)
 		if cxn.isIdleTimeout(b.cl.cfg.connIdleTimeout) || expired {
 			// die() in a goroutine to avoid blocking
-			go cxn.die()
+			b.cl.workers.Go(cxn.die)
 			reuse = false
 		}
 	}
@@ -999,6 +1012,7 @@ doConnect:
 }
 
 func (cl *Client) reapConnectionsLoop() {
+	defer cl.workers.Done()
 	idleTimeout := cl.cfg.connIdleTimeout
 	if idleTimeout < 0 { // impossible due to cfg.validate, but just in case
 		return
@@ -1278,7 +1292,7 @@ func (cxn *brokerCxn) init(isProduceCxn bool, tries int) error {
 
 	if isProduceCxn && cxn.cl.cfg.acks.val == 0 {
 		cxn.hasDiscard = true
-		go cxn.discard() // see docs on discard for why we do this
+		cxn.cl.workers.Go(cxn.discard) // see docs on discard for why we do this
 	}
 	return nil
 }
@@ -2068,6 +2082,7 @@ func (cxn *brokerCxn) abandonOnCancel(pr promisedReq) (context.Context, func(kms
 func (cxn *brokerCxn) waitResp(pr promisedResp) {
 	first, dead := cxn.resps.push(pr)
 	if first {
+		cxn.cl.workers.Add(1)
 		go cxn.handleResps(pr)
 	} else if dead {
 		pr.promise(nil, errChosenBrokerDead)
@@ -2214,6 +2229,7 @@ func (cxn *brokerCxn) discard() {
 // handleResps serially handles all broker responses for an single connection.
 func (cxn *brokerCxn) handleResps(pr promisedResp) {
 	growStack()
+	defer cxn.cl.workers.Done()
 	var more, dead bool
 start:
 	if dead {

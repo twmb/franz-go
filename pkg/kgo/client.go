@@ -51,6 +51,7 @@ type Client struct {
 	anyBrokerOrd []int32      // shuffled brokers, for random ordering
 	anySeedIdx   int32
 	stopBrokers  bool // set to true on close to stop updateBrokers
+	workers      sync.WaitGroup
 
 	// A sink and a source is created once per node ID and stays until
 	// pruneSinksAndSources deletes it. We expect the list to be small.
@@ -630,6 +631,7 @@ func NewClient(opts ...Opt) (*Client, error) {
 	cl.anySeedIdx = cl.randomSeedIdx(len(seedBrokers))
 	cl.seeds.Store(seedBrokers)
 	go cl.updateMetadataLoop()
+	cl.workers.Add(2)
 	go cl.reapConnectionsLoop()
 	go cl.pushMetrics()
 
@@ -1498,6 +1500,10 @@ func (cl *Client) close(ctx context.Context) (rerr error) {
 	// drained, because draining a fetch is what decrements an "active"
 	// fetch. PollFetches with `nil` is instant.
 	cl.PollFetches(nil)
+
+	// A request worker can retire its own broker during rebootstrap.
+	// Waiting in stopForever would make that worker wait for itself.
+	cl.workers.Wait()
 
 	for _, s := range cl.cfg.sasls {
 		if closing, ok := s.(sasl.ClosingMechanism); ok {
@@ -2874,6 +2880,10 @@ func (cl *Client) UpdateSeedBrokers(addrs ...string) error {
 
 	// We lock to guard against concurrently updating seeds.
 	cl.brokersMu.Lock()
+	if cl.stopBrokers {
+		cl.brokersMu.Unlock()
+		return nil
+	}
 	old := cl.loadSeeds()
 	cl.anySeedIdx = cl.randomSeedIdx(len(seedBrokers))
 	cl.seeds.Store(seedBrokers)
