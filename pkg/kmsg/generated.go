@@ -31318,13 +31318,13 @@ type DescribeQuorumResponseTopicPartitionReplicaState struct {
 	LogEndOffset int64
 
 	// The last known leader wall clock time when a follower fetched from the
-	// leader, or -1 for the current leader or if unknown for a voter.
+	// leader, the current time for the leader, or -1 if unknown for a voter.
 	//
 	// This field has a default of -1.
 	LastFetchTimestamp int64 // v1+
 
-	// The leader wall clock append time of the offset for which the follower
-	// made the most recent fetch request, or -1 for the current leader or if
+	// The leader wall clock time when the follower last caught up to the
+	// leader's log end offset, the current time for the leader, or -1 if
 	// unknown for a voter.
 	//
 	// This field has a default of -1.

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sort"
+	"time"
 
 	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kmsg"
@@ -90,17 +91,17 @@ func (ds DescribedProducers) Each(fn func(DescribedProducer)) {
 	}
 }
 
-// DescribedProducersPartition is a partition whose producer's were described.
+// DescribedProducersPartition is a partition whose producers were described.
 type DescribedProducersPartition struct {
 	Leader          int32              // Leader is the leader broker for this topic / partition.
-	Topic           string             // Topic is the topic whose producer's were described.
-	Partition       int32              // Partition is the partition whose producer's were described.
-	ActiveProducers DescribedProducers // ActiveProducers are producer's actively transactionally producing to this partition.
+	Topic           string             // Topic is the topic whose producers were described.
+	Partition       int32              // Partition is the partition whose producers were described.
+	ActiveProducers DescribedProducers // ActiveProducers are producers actively transactionally producing to this partition.
 	Err             error              // Err is non-nil if describing this partition failed.
-	ErrMessage      string             // ErrMessage a potential extra message describing any error.
+	ErrMessage      string             // ErrMessage is a potential extra message describing any error.
 }
 
-// DescribedProducersPartitions contains partitions whose producer's were described.
+// DescribedProducersPartitions contains partitions whose producers were described.
 type DescribedProducersPartitions map[int32]DescribedProducersPartition
 
 // Sorted returns the described partitions sorted by topic and partition.
@@ -145,13 +146,13 @@ func (ds DescribedProducersPartitions) EachProducer(fn func(DescribedProducer)) 
 	}
 }
 
-// DescribedProducersTopic contains topic partitions whose producer's were described.
+// DescribedProducersTopic contains topic partitions whose producers were described.
 type DescribedProducersTopic struct {
-	Topic      string                       // Topic is the topic whose producer's were described.
-	Partitions DescribedProducersPartitions // Partitions are partitions whose producer's were described.
+	Topic      string                       // Topic is the topic whose producers were described.
+	Partitions DescribedProducersPartitions // Partitions are partitions whose producers were described.
 }
 
-// DescribedProducersTopics contains topics whose producer's were described.
+// DescribedProducersTopics contains topics whose producers were described.
 type DescribedProducersTopics map[string]DescribedProducersTopic
 
 // Sorted returns the described topics sorted by topic.
@@ -489,11 +490,13 @@ func (ls ListedTransactions) TransactionalIDs() []string {
 // Filter states can be used to return transactions only in the requested
 // states. By default, this returns all transactions you have DESCRIBE access
 // to. Producer IDs can be specified to filter for transactions from the given
-// producer.
+// producer. To see filter states that Kafka does not know, use
+// ListTransactionsFilter.
 //
 // This may return *ShardErrors or *AuthError.
 func (cl *Client) ListTransactions(ctx context.Context, producerIDs []int64, filterStates []string) (ListedTransactions, error) {
-	return cl.ListTransactionsByTxPattern(ctx, producerIDs, filterStates, "")
+	ft, err := cl.ListTransactionsFilter(ctx, TransactionsFilter{ProducerIDs: producerIDs, States: filterStates})
+	return ft.Transactions, err
 }
 
 // ListTransactionsByTxPattern returns all transactions and their states in the cluster.
@@ -502,19 +505,68 @@ func (cl *Client) ListTransactions(ctx context.Context, producerIDs []int64, fil
 // to. Producer IDs can be specified to filter for transactions from the given
 // producer. txIDPattern, a re2 regular expression, is used to further filter
 // by transactional ID. The pattern is sent only to Kafka 4.1+ (KIP-1152);
-// older brokers return transactions with any transactional ID.
+// older brokers return transactions with any transactional ID. To see filter
+// states that Kafka does not know, use ListTransactionsFilter.
 //
 // This may return *ShardErrors or *AuthError.
 func (cl *Client) ListTransactionsByTxPattern(ctx context.Context, producerIDs []int64, filterStates []string, txIDPattern string) (ListedTransactions, error) {
+	ft, err := cl.ListTransactionsFilter(ctx, TransactionsFilter{ProducerIDs: producerIDs, States: filterStates, TxIDPattern: txIDPattern})
+	return ft.Transactions, err
+}
+
+// TransactionsFilter limits which transactions ListTransactionsFilter
+// returns. ListTransactionsFilter returns only transactions that match every
+// field that is set.
+type TransactionsFilter struct {
+	// If ProducerIDs is non-empty, ListTransactionsFilter returns only
+	// transactions from these producer IDs.
+	ProducerIDs []int64
+
+	// If States is non-empty, ListTransactionsFilter returns only
+	// transactions in these states.
+	States []string
+
+	// If TxIDPattern is non-empty, ListTransactionsFilter returns only
+	// transactions whose whole transactional ID matches this re2 regular
+	// expression. This is sent only to Kafka 4.1+ (KIP-1152); older
+	// brokers return transactions with any transactional ID.
+	TxIDPattern string
+
+	// If MinDuration is positive, ListTransactionsFilter returns only
+	// transactions that started more than MinDuration ago. This is sent
+	// only to Kafka 3.8+ (KIP-994); older brokers return transactions of
+	// any duration. Kafka also returns every transactional ID in the Empty
+	// state, because an Empty ID has no start time. To find transactions
+	// that have been open longer than MinDuration, also set States to
+	// Ongoing.
+	MinDuration time.Duration
+}
+
+// FilteredTransactions contains the result of ListTransactionsFilter.
+type FilteredTransactions struct {
+	Transactions  ListedTransactions // Transactions are the transactions that match the filter.
+	UnknownStates []string           // UnknownStates are the sorted filter States that Kafka does not know, such as a misspelled state.
+}
+
+// ListTransactionsFilter returns the transactions in the cluster that match
+// the filter. With a zero filter, this returns every transaction you have
+// DESCRIBE access to.
+//
+// This may return *ShardErrors or *AuthError.
+func (cl *Client) ListTransactionsFilter(ctx context.Context, f TransactionsFilter) (FilteredTransactions, error) {
 	req := kmsg.NewPtrListTransactionsRequest()
-	req.ProducerIDFilters = producerIDs
-	req.StateFilters = filterStates
-	if txIDPattern != "" {
-		req.TransactionalIDPattern = &txIDPattern
+	req.ProducerIDFilters = f.ProducerIDs
+	req.StateFilters = f.States
+	if f.TxIDPattern != "" {
+		req.TransactionalIDPattern = &f.TxIDPattern
+	}
+	if f.MinDuration > 0 {
+		req.DurationFilterMillis = f.MinDuration.Milliseconds()
 	}
 	shards := cl.cl.RequestSharded(ctx, req)
-	list := make(ListedTransactions)
-	return list, shardErrEachBroker(req, shards, func(b BrokerDetail, kr kmsg.Response) error {
+	ft := FilteredTransactions{Transactions: make(ListedTransactions)}
+	unknown := make(map[string]struct{})
+	err := shardErrEachBroker(req, shards, func(b BrokerDetail, kr kmsg.Response) error {
 		resp := kr.(*kmsg.ListTransactionsResponse)
 		if err := maybeAuthErr(resp.ErrorCode); err != nil {
 			return err
@@ -522,8 +574,11 @@ func (cl *Client) ListTransactionsByTxPattern(ctx context.Context, producerIDs [
 		if err := kerr.ErrorForCode(resp.ErrorCode); err != nil {
 			return err
 		}
+		for _, s := range resp.UnknownStateFilters {
+			unknown[s] = struct{}{} // every broker reports the same unknown states
+		}
 		for _, t := range resp.TransactionStates {
-			list[t.TransactionalID] = ListedTransaction{ // txnID lives on one coordinator, no need to exist-check
+			ft.Transactions[t.TransactionalID] = ListedTransaction{ // txnID lives on one coordinator, no need to exist-check
 				Coordinator: b.NodeID,
 				TxnID:       t.TransactionalID,
 				ProducerID:  t.ProducerID,
@@ -532,6 +587,11 @@ func (cl *Client) ListTransactionsByTxPattern(ctx context.Context, producerIDs [
 		}
 		return nil
 	})
+	for s := range unknown {
+		ft.UnknownStates = append(ft.UnknownStates, s)
+	}
+	sort.Strings(ft.UnknownStates)
+	return ft, err
 }
 
 // TxnMarkers marks the end of a partition: the producer ID / epoch doing the
