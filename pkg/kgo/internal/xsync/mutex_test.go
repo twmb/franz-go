@@ -85,6 +85,24 @@ func TestParallelReaders(t *testing.T) {
 	doTestParallelReaders(4, 2)
 }
 
+// Ensure a reader never fails another reader's TryRLock.
+func TestParallelTryRLock(t *testing.T) {
+	var m RWMutex
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			for range 1000 {
+				if !m.TryRLock() {
+					t.Error("TryRLock failed with no writer")
+					return
+				}
+				m.RUnlock()
+			}
+		})
+	}
+	wg.Wait()
+}
+
 func reader(rwm *RWMutex, numIterations int, activity *int32, cdone chan bool) {
 	for i := 0; i < numIterations; i++ {
 		rwm.RLock()
