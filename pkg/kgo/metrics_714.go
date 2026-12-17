@@ -18,7 +18,7 @@ import (
 )
 
 func (cl *Client) pushMetrics() {
-	defer cl.workers.done()
+	defer cl.workers.Done()
 	defer cl.metrics.ctxCancel()
 
 	if cl.cfg.disableClientMetrics {

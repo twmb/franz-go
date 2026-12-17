@@ -78,10 +78,6 @@ func (r *ring[T]) push(elem T) (first, dead bool) {
 	return r.doPush(elem, true, nil)
 }
 
-func (r *ring[T]) pushWork(g *workerGroup, elem T) (first, dead bool) {
-	return r.doPush(elem, true, g)
-}
-
 // pushForce pushes even when the ring is at maxLen. The maxLen wait can only
 // be used by pushers that do not deadlock against the ring's worker: the
 // worker is the only goroutine that signals space (dropPeek), and a push
@@ -97,7 +93,9 @@ func (r *ring[T]) pushForce(elem T) (first, dead bool) {
 	return r.doPush(elem, false, nil)
 }
 
-func (r *ring[T]) doPush(elem T, wait bool, g *workerGroup) (first, dead bool) {
+// If tryStart rejects a new worker, fail the push before anyone can
+// queue behind a worker that will never run.
+func (r *ring[T]) doPush(elem T, wait bool, tryStart func() bool) (first, dead bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
@@ -108,14 +106,7 @@ func (r *ring[T]) doPush(elem T, wait bool, g *workerGroup) (first, dead bool) {
 		}
 	}
 
-	if r.dead {
-		return false, true
-	}
-	if r.l == 0 && g != nil && !g.tryAdd() {
-		r.dead = true
-		if r.cond != nil {
-			r.cond.Broadcast()
-		}
+	if r.dead || (r.l == 0 && tryStart != nil && !tryStart()) {
 		return false, true
 	}
 
@@ -178,57 +169,4 @@ func (r *ring[T]) dropPeek() (next T, more, dead bool) {
 		return r.elems[r.head], true, r.dead
 	}
 	return zero, false, r.dead
-}
-
-// workerGroup tracks background client and broker goroutines so Close can wait
-// for them without risking a sync.WaitGroup Add-during-Wait panic.
-//
-// A caller in Ping or Broker.Request can load a broker before Close, or
-// UpdateSeedBrokers can swap seeds under brokersMu and be preempted before it
-// calls stopForever on the old seed outside the lock. If Close then runs, a
-// concurrent push to that broker's ring must serialize worker registration
-// against Close's wait: pushWork calls tryAdd under r.mu when r.l == 0, so
-// either tryAdd increments n before wait sets closed (and wait blocks until
-// done), or wait sets closed first (and pushWork marks the ring dead and fails
-// the request inline without spawning a goroutine).
-type workerGroup struct {
-	mu     xsync.Mutex
-	n      int
-	closed bool
-	doneCh chan struct{}
-}
-
-func (g *workerGroup) tryAdd() bool {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	if g.closed {
-		return false
-	}
-	g.n++
-	return true
-}
-
-func (g *workerGroup) done() {
-	g.mu.Lock()
-	g.n--
-	done := g.closed && g.n == 0
-	ch := g.doneCh
-	g.mu.Unlock()
-	if done {
-		close(ch)
-	}
-}
-
-func (g *workerGroup) wait() {
-	g.mu.Lock()
-	if !g.closed {
-		g.closed = true
-		g.doneCh = make(chan struct{})
-		if g.n == 0 {
-			close(g.doneCh)
-		}
-	}
-	ch := g.doneCh
-	g.mu.Unlock()
-	<-ch
 }

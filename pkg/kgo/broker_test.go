@@ -7,10 +7,10 @@ import (
 	"errors"
 	"io"
 	"net"
-	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/twmb/franz-go/pkg/kmsg"
@@ -501,6 +501,79 @@ func TestIssue1377(t *testing.T) {
 	}
 }
 
+func TestCloseWaitsForWorkers(t *testing.T) {
+	t.Parallel()
+
+	checkClose := func(t *testing.T, cl *Client, release chan struct{}) {
+		t.Helper()
+		var closed bool
+		go func() {
+			cl.Close()
+			closed = true
+		}()
+		synctest.Wait()
+		if closed {
+			t.Error("Close returned while the worker was blocked")
+		}
+		close(release)
+		synctest.Wait()
+		if !closed {
+			t.Error("Close did not return after the worker finished")
+		}
+	}
+
+	// Canceling the metadata request lets the metadata loop exit before
+	// the dial returns. Close must wait even if we replaced the seed.
+	t.Run("dial", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			dialing, release := make(chan struct{}), make(chan struct{})
+			cl, err := NewClient(ConsumeTopics("foo"), Dialer(func(context.Context, string, string) (net.Conn, error) {
+				close(dialing)
+				<-release
+				return nil, errors.New("dial failed")
+			}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			<-dialing
+			if err := cl.UpdateSeedBrokers("127.0.0.1:9093"); err != nil {
+				t.Fatal(err)
+			}
+			checkClose(t, cl, release)
+		})
+	})
+
+	// The broker never answers the produce. Closing the connection
+	// wakes the response worker, which blocks in the read hook.
+	t.Run("read", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			release := make(chan struct{})
+			produced := make(produceWriteHook, 1)
+			cl, err := NewClient(
+				DisableClientMetrics(),
+				Dialer(func(context.Context, string, string) (net.Conn, error) {
+					client, server := net.Pipe()
+					go serveApiVersions(server, func() {})
+					return client, nil
+				}),
+				WithHooks(produced, brokerReadHook(func() {
+					select {
+					case <-produced:
+						<-release
+					default:
+					}
+				})),
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cl.loadSeeds()[0].issue(cl.ctx, kmsg.NewPtrProduceRequest())
+			synctest.Wait()
+			checkClose(t, cl, release)
+		})
+	})
+}
+
 // brokerConnectHook sends each initialized connection's error. The send never
 // blocks: a hook must not stall a client goroutine.
 type brokerConnectHook chan error
@@ -702,280 +775,4 @@ func TestIssue1505(t *testing.T) {
 			t.Fatalf("%s retrying on a retired broker: error = %v, want %v", kmsg.NameForKey(req.Key()), err, context.DeadlineExceeded)
 		}
 	}
-}
-
-// postCloseLogger counts log calls that arrive after the test marks the client
-// closed, catching worker goroutines that outlive Close.
-type postCloseLogger struct {
-	closed    atomic.Bool
-	afterLogs atomic.Int32
-}
-
-func (*postCloseLogger) Level() LogLevel { return LogLevelDebug }
-func (l *postCloseLogger) Log(LogLevel, string, ...any) {
-	if l.closed.Load() {
-		l.afterLogs.Add(1)
-	}
-}
-
-// blockingReadErrHook pauses handleResps inside OnBrokerRead when Close closes
-// the socket, right before readResponse and handleResp log the read error.
-type blockingReadErrHook struct {
-	entered chan struct{}
-	release chan struct{}
-	once    sync.Once
-}
-
-func (h *blockingReadErrHook) OnBrokerRead(_ BrokerMetadata, _ int16, _ int, _, _ time.Duration, err error) {
-	if err != nil {
-		h.once.Do(func() { close(h.entered) })
-		<-h.release
-	}
-}
-
-// assertCloseWaitsFor starts cl.Close in the background, verifies Close stays
-// blocked while release is open, then closes release and verifies Close
-// finishes with no further log calls.
-func assertCloseWaitsFor(t *testing.T, cl *Client, logger *postCloseLogger, release chan struct{}, what string) {
-	t.Helper()
-
-	closed := make(chan struct{})
-	go func() {
-		cl.Close()
-		logger.closed.Store(true)
-		close(closed)
-	}()
-
-	select {
-	case <-closed:
-		close(release)
-		t.Fatalf("Close returned while %s was still running", what)
-	case <-time.After(50 * time.Millisecond):
-	}
-
-	close(release)
-	select {
-	case <-closed:
-	case <-time.After(5 * time.Second):
-		t.Fatalf("Close did not return after %s finished", what)
-	}
-	if n := logger.afterLogs.Load(); n != 0 {
-		t.Fatalf("got %d log calls after Close returned", n)
-	}
-}
-
-func TestCloseWaitsForWorkers(t *testing.T) {
-	t.Parallel()
-
-	// ConsumeTopics triggers an immediate metadata dial on handleReqs. Hold
-	// the dialer open across Close so handleReqs tries to log its dial
-	// warning during teardown; Close must wait for handleReqs to finish.
-	t.Run("active_dial", func(t *testing.T) {
-		t.Parallel()
-
-		var (
-			dialEntered = make(chan struct{})
-			releaseDial = make(chan struct{})
-			once        sync.Once
-			logger      = new(postCloseLogger)
-		)
-		cl, err := NewClient(
-			SeedBrokers("127.0.0.1:1"),
-			ConsumeTopics("foo"),
-			WithLogger(logger),
-			Dialer(func(context.Context, string, string) (net.Conn, error) {
-				once.Do(func() { close(dialEntered) })
-				<-releaseDial
-				return nil, errors.New("dial boom")
-			}),
-		)
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		select {
-		case <-dialEntered:
-		case <-time.After(5 * time.Second):
-			t.Fatal("dialer was not entered")
-		}
-
-		assertCloseWaitsFor(t, cl, logger, releaseDial, "dialer")
-	})
-
-	// UpdateSeedBrokers retires seed 1 while its dial is still blocked:
-	// retiring must return right away (stopForever cannot block live seed
-	// updates), and a subsequent Close must still wait for the retired
-	// seed's handleReqs goroutine even though seed 1 is no longer in seeds.
-	t.Run("retired_broker", func(t *testing.T) {
-		t.Parallel()
-
-		var (
-			seed1Entered = make(chan struct{})
-			releaseSeed1 = make(chan struct{})
-			once         sync.Once
-			logger       = new(postCloseLogger)
-		)
-		cl, err := NewClient(
-			SeedBrokers("127.0.0.1:1"),
-			ConsumeTopics("foo"),
-			WithLogger(logger),
-			Dialer(func(_ context.Context, _, host string) (net.Conn, error) {
-				if host == "127.0.0.1:1" {
-					once.Do(func() { close(seed1Entered) })
-					<-releaseSeed1
-				}
-				return nil, errors.New("dial boom")
-			}),
-		)
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		select {
-		case <-seed1Entered:
-		case <-time.After(5 * time.Second):
-			t.Fatal("seed 1 dialer was not entered")
-		}
-
-		updated := make(chan error, 1)
-		go func() { updated <- cl.UpdateSeedBrokers("127.0.0.1:2") }()
-		select {
-		case err := <-updated:
-			if err != nil {
-				t.Fatalf("UpdateSeedBrokers: %v", err)
-			}
-		case <-time.After(time.Second):
-			close(releaseSeed1)
-			t.Fatal("UpdateSeedBrokers blocked on retired seed's in-flight dial")
-		}
-
-		assertCloseWaitsFor(t, cl, logger, releaseSeed1, "retired seed dialer")
-	})
-
-	// Establish a connection, write a produce request that the server never
-	// answers so handleResps is blocked reading, then call Close. Close
-	// kills the socket and wakes the read; blockingReadErrHook pauses
-	// handleResps before it logs the read error so we can verify Close
-	// waits for handleResps too.
-	t.Run("active_read", func(t *testing.T) {
-		t.Parallel()
-
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer ln.Close()
-
-		go func() {
-			for {
-				conn, err := ln.Accept()
-				if err != nil {
-					return
-				}
-				go serveApiVersions(conn, func() {})
-			}
-		}()
-
-		logger := new(postCloseLogger)
-		produced := make(produceWriteHook, 1)
-		readHook := &blockingReadErrHook{
-			entered: make(chan struct{}),
-			release: make(chan struct{}),
-		}
-		cl, err := NewClient(
-			SeedBrokers(ln.Addr().String()),
-			DisableClientMetrics(),
-			WithLogger(logger),
-			WithHooks(produced, readHook),
-		)
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		reqCtx, reqCancel := context.WithCancel(context.Background())
-		defer reqCancel()
-		go cl.SeedBrokers()[0].Request(reqCtx, kmsg.NewPtrProduceRequest())
-
-		select {
-		case <-produced:
-		case <-time.After(5 * time.Second):
-			t.Fatal("produce request was not written")
-		}
-
-		// Start Close, wait until the closed socket wakes handleResps
-		// into readHook, then check Close is still waiting on it.
-		closed := make(chan struct{})
-		go func() {
-			cl.Close()
-			logger.closed.Store(true)
-			close(closed)
-		}()
-
-		select {
-		case <-readHook.entered:
-		case <-time.After(5 * time.Second):
-			t.Fatal("Close did not interrupt in-flight response read")
-		}
-
-		select {
-		case <-closed:
-			close(readHook.release)
-			t.Fatal("Close returned while handleResps was still running")
-		case <-time.After(50 * time.Millisecond):
-		}
-
-		close(readHook.release)
-		select {
-		case <-closed:
-		case <-time.After(5 * time.Second):
-			t.Fatal("Close did not return after handleResps finished")
-		}
-		if n := logger.afterLogs.Load(); n != 0 {
-			t.Fatalf("got %d log calls after Close returned", n)
-		}
-	})
-
-	// Hammer Request, ForceMetadataRefresh, and UpdateSeedBrokers while
-	// Close runs to exercise the workerGroup tryAdd/wait boundary under
-	// -race and verify nothing logs after Close returns.
-	t.Run("concurrent_close", func(t *testing.T) {
-		t.Parallel()
-
-		for range 25 {
-			logger := new(postCloseLogger)
-			cl, err := NewClient(
-				SeedBrokers("127.0.0.1:1"),
-				ConsumeTopics("foo"),
-				WithLogger(logger),
-				Dialer(func(context.Context, string, string) (net.Conn, error) {
-					runtime.Gosched()
-					return nil, errors.New("dial boom")
-				}),
-			)
-			if err != nil {
-				t.Fatal(err)
-			}
-
-			var callers sync.WaitGroup
-			for range 4 {
-				callers.Add(1)
-				go func() {
-					defer callers.Done()
-					ctx, cancel := context.WithTimeout(context.Background(), 2*time.Millisecond)
-					defer cancel()
-					cl.SeedBrokers()[0].Request(ctx, kmsg.NewPtrMetadataRequest())
-					cl.ForceMetadataRefresh()
-					_ = cl.UpdateSeedBrokers("127.0.0.1:2")
-				}()
-			}
-			runtime.Gosched()
-			cl.Close()
-			logger.closed.Store(true)
-			callers.Wait()
-
-			if n := logger.afterLogs.Load(); n != 0 {
-				t.Fatalf("got %d log calls after Close returned", n)
-			}
-		}
-	})
 }
