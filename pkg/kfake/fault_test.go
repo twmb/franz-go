@@ -1112,7 +1112,7 @@ func TestFaultBatch(t *testing.T) {
 	}
 }
 
-// A timed-out commit is stored. The next fetch reads it.
+// A commit that fails after the write is stored. The next fetch reads it.
 func TestFaultAfterApplyOffsetCommit(t *testing.T) {
 	t.Parallel()
 	const topic, group = "t", "g"
@@ -1120,7 +1120,7 @@ func TestFaultAfterApplyOffsetCommit(t *testing.T) {
 	cl := newPlainClient(t, c)
 	id := c.TopicInfo(topic).TopicID
 
-	h := c.Fault(Fault{Keys: []kmsg.Key{kmsg.OffsetCommit}, Group: group, Err: kerr.RequestTimedOut})
+	h := c.Fault(Fault{Keys: []kmsg.Key{kmsg.OffsetCommit}, Group: group, Err: kerr.CoordinatorNotAvailable})
 
 	commit := kmsg.NewPtrOffsetCommitRequest()
 	commit.Group = group
@@ -1135,8 +1135,8 @@ func TestFaultAfterApplyOffsetCommit(t *testing.T) {
 	if len(cresp.Topics) != 1 || len(cresp.Topics[0].Partitions) != 1 {
 		t.Fatalf("commit answered %d topics", len(cresp.Topics))
 	}
-	if code := cresp.Topics[0].Partitions[0].ErrorCode; code != kerr.RequestTimedOut.Code {
-		t.Errorf("commit answered %d, want request timed out", code)
+	if code := cresp.Topics[0].Partitions[0].ErrorCode; code != kerr.CoordinatorNotAvailable.Code {
+		t.Errorf("commit answered %d, want coordinator not available", code)
 	}
 	if n := h.Hits(); n != 1 {
 		t.Errorf("fault fired %d times != 1", n)
@@ -1156,7 +1156,7 @@ func TestFaultAfterApplyOffsetCommit(t *testing.T) {
 		t.Fatalf("fetch answered %v", fresp.Groups)
 	}
 	if offset := fresp.Groups[0].Topics[0].Partitions[0].Offset; offset != 7 {
-		t.Errorf("fetched offset %d != 7: the timed out commit was not stored", offset)
+		t.Errorf("fetched offset %d != 7: the failed commit was not stored", offset)
 	}
 }
 
@@ -1308,8 +1308,8 @@ func initTxn(t *testing.T, cl *kgo.Client, txnID string) (int64, int16) {
 	return resp.ProducerID, resp.ProducerEpoch
 }
 
-// A timed-out transactional commit still stores the offsets. Committing the
-// transaction makes them visible.
+// A transactional commit that fails after the write still stores the
+// offsets. Committing the transaction makes them visible.
 func TestFaultAfterApplyTxnOffsetCommit(t *testing.T) {
 	t.Parallel()
 	const topic, txnID, group = "t", "x", "g"
@@ -1327,7 +1327,7 @@ func TestFaultAfterApplyTxnOffsetCommit(t *testing.T) {
 		t.Fatalf("add offsets answered %d", code)
 	}
 
-	h := c.Fault(Fault{Keys: []kmsg.Key{kmsg.TxnOffsetCommit}, Group: group, Err: kerr.RequestTimedOut})
+	h := c.Fault(Fault{Keys: []kmsg.Key{kmsg.TxnOffsetCommit}, Group: group, Err: kerr.CoordinatorNotAvailable})
 
 	commit := kmsg.NewPtrTxnOffsetCommitRequest()
 	commit.TransactionalID = txnID
@@ -1344,8 +1344,8 @@ func TestFaultAfterApplyTxnOffsetCommit(t *testing.T) {
 	if len(cresp.Topics) != 1 || len(cresp.Topics[0].Partitions) != 1 {
 		t.Fatalf("txn offset commit answered %v", cresp.Topics)
 	}
-	if code := cresp.Topics[0].Partitions[0].ErrorCode; code != kerr.RequestTimedOut.Code {
-		t.Errorf("txn offset commit answered %d, want request timed out", code)
+	if code := cresp.Topics[0].Partitions[0].ErrorCode; code != kerr.CoordinatorNotAvailable.Code {
+		t.Errorf("txn offset commit answered %d, want coordinator not available", code)
 	}
 	if n := h.Hits(); n != 1 {
 		t.Errorf("fault fired %d times != 1", n)
@@ -1451,7 +1451,7 @@ func TestFaultFromSleepingControl(t *testing.T) {
 	}
 }
 
-// A timed-out delete still deletes the group.
+// A delete that fails after the write still deletes the group.
 func TestFaultAfterApplyDeleteGroups(t *testing.T) {
 	t.Parallel()
 	const group = "g"
@@ -1459,7 +1459,7 @@ func TestFaultAfterApplyDeleteGroups(t *testing.T) {
 	cl := newPlainClient(t, c)
 	joinGroup(t, cl, group)
 
-	h := c.Fault(Fault{Keys: []kmsg.Key{kmsg.DeleteGroups}, Group: group, Err: kerr.RequestTimedOut})
+	h := c.Fault(Fault{Keys: []kmsg.Key{kmsg.DeleteGroups}, Group: group, Err: kerr.CoordinatorNotAvailable})
 
 	del := kmsg.NewPtrDeleteGroupsRequest()
 	del.Groups = []string{group}
@@ -1467,8 +1467,8 @@ func TestFaultAfterApplyDeleteGroups(t *testing.T) {
 	if len(dresp.Groups) != 1 {
 		t.Fatalf("delete answered %d groups", len(dresp.Groups))
 	}
-	if code := dresp.Groups[0].ErrorCode; code != kerr.RequestTimedOut.Code {
-		t.Errorf("delete answered %d, want request timed out", code)
+	if code := dresp.Groups[0].ErrorCode; code != kerr.CoordinatorNotAvailable.Code {
+		t.Errorf("delete answered %d, want coordinator not available", code)
 	}
 	if n := h.Hits(); n != 1 {
 		t.Errorf("fault fired %d times != 1", n)
@@ -1477,7 +1477,7 @@ func TestFaultAfterApplyDeleteGroups(t *testing.T) {
 	list := faultReq(t, cl, 0, kmsg.NewPtrListGroupsRequest()).(*kmsg.ListGroupsResponse)
 	for _, g := range list.Groups {
 		if g.Group == group {
-			t.Error("the group still exists: the timed out delete did not happen")
+			t.Error("the group still exists: the failed delete did not happen")
 		}
 	}
 }

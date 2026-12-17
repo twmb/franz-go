@@ -114,7 +114,7 @@ if creq.skipsWork(e) {
     continue
 }
 ```
-- A kind whose real broker can answer REQUEST_TIMED_OUT after applying the work goes in the `afterApply` table in `faults.go`.
+- A kind whose real broker can answer an error after applying the work goes in the `afterApply` table in `faults.go`, with the codes the broker answers.
 - Such a kind's emission closure keeps the first answer for an entity; see `donep` in `00_produce.go`.
 
 Tests after touching a handler:

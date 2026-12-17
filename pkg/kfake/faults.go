@@ -41,12 +41,11 @@ import (
 // request is handled. It never fires on a request version whose response
 // has no top-level ErrorCode.
 //
-// A faulted entity is rejected before the broker acts on it, except with
-// REQUEST_TIMED_OUT, on the requests a real broker can answer that way after
-// applying them, or NOT_ENOUGH_REPLICAS_AFTER_APPEND on produce: those are
-// answered and the work still happens. Faults are checked in the order added
-// and the first match answers; a ControlKey control that answers a request
-// bypasses them.
+// A faulted entity is rejected before the broker acts on it, except with an
+// error that a real broker can answer after applying the work (see
+// afterApply): those are answered and the work still happens. Faults are
+// checked in the order added and the first match answers; a ControlKey
+// control that answers a request bypasses them.
 type Fault struct {
 	Keys  []kmsg.Key // which requests this should apply to; nil means all
 	Nodes []int32    // which nodes this should apply to; nil means all; see above
@@ -350,17 +349,19 @@ func (fc *faultCheck) when(f *fault) bool {
 	return f.when(fc.kreq)
 }
 
-// afterApply is the requests a broker can answer REQUEST_TIMED_OUT after
-// applying them, and the codes it answers with.
+// afterApply is the requests a broker can fail after applying them, and the
+// codes it fails them with. The group coordinator answers
+// COORDINATOR_NOT_AVAILABLE if replicating a write times out, and the share
+// persister can answer REQUEST_TIMED_OUT for share offsets.
 var afterApply = map[int16][]*kerr.Error{
 	int16(kmsg.Produce):                   {kerr.RequestTimedOut, kerr.NotEnoughReplicasAfterAppend},
 	int16(kmsg.WriteTxnMarkers):           {kerr.RequestTimedOut, kerr.NotEnoughReplicasAfterAppend},
 	int16(kmsg.DeleteRecords):             {kerr.RequestTimedOut},
-	int16(kmsg.OffsetCommit):              {kerr.RequestTimedOut},
-	int16(kmsg.TxnOffsetCommit):           {kerr.RequestTimedOut},
-	int16(kmsg.DeleteGroups):              {kerr.RequestTimedOut},
-	int16(kmsg.AlterShareGroupOffsets):    {kerr.RequestTimedOut},
-	int16(kmsg.DeleteShareGroupOffsets):   {kerr.RequestTimedOut},
+	int16(kmsg.OffsetCommit):              {kerr.CoordinatorNotAvailable},
+	int16(kmsg.TxnOffsetCommit):           {kerr.CoordinatorNotAvailable},
+	int16(kmsg.DeleteGroups):              {kerr.CoordinatorNotAvailable},
+	int16(kmsg.AlterShareGroupOffsets):    {kerr.CoordinatorNotAvailable, kerr.RequestTimedOut},
+	int16(kmsg.DeleteShareGroupOffsets):   {kerr.CoordinatorNotAvailable, kerr.RequestTimedOut},
 	int16(kmsg.CreateTopics):              {kerr.RequestTimedOut},
 	int16(kmsg.DeleteTopics):              {kerr.RequestTimedOut},
 	int16(kmsg.CreatePartitions):          {kerr.RequestTimedOut},
