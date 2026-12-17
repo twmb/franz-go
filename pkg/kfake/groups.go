@@ -577,7 +577,7 @@ func (gs *groups) handleDelete(creq *clientReq) *kmsg.DeleteGroupsResponse {
 		// ACL check: DELETE on Group
 		if e := gs.c.deny(creq, rg, kmsg.ACLResourceTypeGroup, kmsg.ACLOperationDelete, faultKey{group: rg, misrouted: !gs.c.isCoordinator(creq, rg)}); e != nil {
 			sg.ErrorCode = e.Code
-			if creq.skipsWork(e) { // a timed-out delete still deletes
+			if creq.skipsWork(e) { // a delete that fails after the write still deletes
 				continue
 			}
 		}
@@ -1405,7 +1405,7 @@ func (c *Cluster) fillOffsetCommitWithACL(creq *clientReq, req *kmsg.OffsetCommi
 		st.Topic = t.Topic
 		st.TopicID = t.TopicID
 		tk := faultKey{group: req.Group, topic: t.Topic, topicID: t.TopicID, misrouted: misrouted}
-		if e := c.deny(creq, t.Topic, kmsg.ACLResourceTypeTopic, kmsg.ACLOperationRead, tk); e != nil && creq.skipsWork(e) { // a timed-out commit falls through to the per-partition checks
+		if e := c.deny(creq, t.Topic, kmsg.ACLResourceTypeTopic, kmsg.ACLOperationRead, tk); e != nil && creq.skipsWork(e) { // a commit that fails after the write falls through to the per-partition checks
 			for _, p := range t.Partitions {
 				sp := kmsg.NewOffsetCommitResponseTopicPartition()
 				sp.Partition = p.Partition
@@ -1422,7 +1422,7 @@ func (c *Cluster) fillOffsetCommitWithACL(creq *clientReq, req *kmsg.OffsetCommi
 				sp.Partition = p.Partition
 				e := creq.faults.check(tk.part(p.Partition))
 				switch {
-				case e != nil && creq.skipsWork(e): // a timed-out commit is still stored
+				case e != nil && creq.skipsWork(e): // a commit that fails after the write is still stored
 					sp.ErrorCode = e.Code
 				case !topicExists || p.Partition < 0 || p.Partition >= nparts:
 					sp.ErrorCode = kerr.UnknownTopicOrPartition.Code

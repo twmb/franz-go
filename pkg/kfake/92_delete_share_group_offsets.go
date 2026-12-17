@@ -27,7 +27,7 @@ func (c *Cluster) handleDeleteShareGroupOffsets(creq *clientReq) (kmsg.Response,
 	// ACL: require GROUP DELETE.
 	if e := c.deny(creq, req.GroupID, kmsg.ACLResourceTypeGroup, kmsg.ACLOperationDelete, faultKey{group: req.GroupID, misrouted: !c.isCoordinator(creq, req.GroupID)}); e != nil {
 		resp.ErrorCode = e.Code
-		if creq.skipsWork(e) { // a timed-out delete still deletes
+		if creq.skipsWork(e) { // a delete that fails after the write still deletes
 			return resp, nil
 		}
 	}
@@ -57,7 +57,7 @@ func (c *Cluster) handleDeleteShareGroupOffsets(creq *clientReq) (kmsg.Response,
 		e := c.deny(creq, rt.Topic, kmsg.ACLResourceTypeTopic, kmsg.ACLOperationRead, faultKey{group: req.GroupID, topic: rt.Topic, topicID: id})
 		if e != nil {
 			rst.ErrorCode = e.Code
-			if creq.skipsWork(e) { // a timed-out delete still deletes
+			if creq.skipsWork(e) { // a delete that fails after the write still deletes
 				rst.TopicID = uuid{} // Kafka names no ID for a topic it refuses
 				resp.Topics = append(resp.Topics, rst)
 				continue

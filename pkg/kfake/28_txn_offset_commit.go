@@ -75,8 +75,8 @@ func (c *Cluster) handleTxnOffsetCommit(creq *clientReq) (kmsg.Response, error) 
 	}
 
 	// Faults fire only on the group's coordinator; elsewhere
-	// doTxnOffsetCommit answers NOT_COORDINATOR. A timed-out commit falls
-	// through to the per-partition checks.
+	// doTxnOffsetCommit answers NOT_COORDINATOR. A commit that fails after
+	// the write falls through to the per-partition checks.
 	misrouted := !c.isCoordinator(creq, req.Group)
 
 	// ACL check: WRITE on TxnID

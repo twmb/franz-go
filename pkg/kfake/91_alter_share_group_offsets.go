@@ -28,7 +28,7 @@ func (c *Cluster) handleAlterShareGroupOffsets(creq *clientReq) (kmsg.Response, 
 	// ACL: require GROUP READ (Kafka uses READ, not ALTER).
 	if e := c.deny(creq, req.GroupID, kmsg.ACLResourceTypeGroup, kmsg.ACLOperationRead, faultKey{group: req.GroupID, misrouted: !c.isCoordinator(creq, req.GroupID)}); e != nil {
 		resp.ErrorCode = e.Code
-		if creq.skipsWork(e) { // a timed-out reset still resets
+		if creq.skipsWork(e) { // a reset that fails after the write still resets
 			return resp, nil
 		}
 	}
@@ -62,7 +62,7 @@ func (c *Cluster) handleAlterShareGroupOffsets(creq *clientReq) (kmsg.Response, 
 		rst.TopicID = id
 
 		// ACL: per-topic READ check.
-		if e := c.deny(creq, rt.Topic, kmsg.ACLResourceTypeTopic, kmsg.ACLOperationRead, faultKey{group: req.GroupID, topic: rt.Topic, topicID: id}); e != nil && creq.skipsWork(e) { // a timed-out reset falls through to the per-partition check
+		if e := c.deny(creq, rt.Topic, kmsg.ACLResourceTypeTopic, kmsg.ACLOperationRead, faultKey{group: req.GroupID, topic: rt.Topic, topicID: id}); e != nil && creq.skipsWork(e) { // a reset that fails after the write falls through to the per-partition check
 			for j := range rt.Partitions {
 				rsp := kmsg.NewAlterShareGroupOffsetsResponseTopicPartition()
 				rsp.Partition = rt.Partitions[j].Partition
@@ -81,7 +81,7 @@ func (c *Cluster) handleAlterShareGroupOffsets(creq *clientReq) (kmsg.Response, 
 			e := creq.faults.check(faultKey{group: req.GroupID, topic: rt.Topic, topicID: id}.part(rp.Partition))
 			if e != nil {
 				rsp.ErrorCode = e.Code
-				if creq.skipsWork(e) { // a timed-out reset still resets
+				if creq.skipsWork(e) { // a reset that fails after the write still resets
 					rst.Partitions = append(rst.Partitions, rsp)
 					continue
 				}

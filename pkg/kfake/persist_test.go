@@ -3739,7 +3739,7 @@ func TestShutdownDrainsOffsetCommit(t *testing.T) {
 	}{
 		{"v10 commit by topic ID", 10, nil, nil, true},
 		{"unauthenticated", 9, []Opt{EnableSASL(), Superuser("PLAIN", "u", "p")}, nil, false},
-		{"faulted", 9, nil, []Fault{{Keys: []kmsg.Key{kmsg.OffsetCommit}, Err: kerr.CoordinatorNotAvailable}}, false},
+		{"faulted", 9, nil, []Fault{{Keys: []kmsg.Key{kmsg.OffsetCommit}, Err: kerr.CoordinatorLoadInProgress}}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
