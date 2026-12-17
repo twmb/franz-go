@@ -3009,7 +3009,7 @@ func (cl *Client) handleShardedReq(ctx context.Context, req kmsg.Request) ([]Res
 	case *kmsg.DescribeLogDirsRequest:
 		sharder = &describeLogDirsSharder{cl}
 	case *kmsg.DeleteGroupsRequest:
-		sharder, byCoordinator = &deleteGroupsSharder{Client: cl}, true
+		sharder, byCoordinator = &deleteGroupsSharder{cl}, true
 	case *kmsg.IncrementalAlterConfigsRequest:
 		sharder = &incrementalAlterConfigsSharder{cl}
 	case *kmsg.DescribeProducersRequest:
@@ -3152,10 +3152,6 @@ func (cl *Client) handleShardedReq(ctx context.Context, req kmsg.Request) ([]Res
 						if _, ok := errors.AsType[*kerr.Error](err); ok {
 							errIsFromResp = true
 						}
-					} else if del, ok := sharder.(*deleteGroupsSharder); ok && !isAnyDialErr(err) {
-						// We may have lost the reply after Kafka
-						// deleted every group in the request.
-						del.markMaybeDeleted(myIssue.req.(*kmsg.DeleteGroupsRequest).Groups...)
 					}
 					retryErr = err
 					if (byCoordinator || byLeader) && !myIssue.any {
@@ -5312,28 +5308,7 @@ func (*describeLogDirsSharder) merge(sresps []ResponseShard) (kmsg.Response, err
 }
 
 // handles sharding DeleteGroupsRequest
-type deleteGroupsSharder struct {
-	*Client
-
-	// Kafka can delete a group and still fail the request, such as if
-	// replicating the delete times out. We can also lose the reply after
-	// Kafka deletes the group. In both cases, a retry fails with
-	// GROUP_ID_NOT_FOUND. onResp reads maybeDeleted to answer such a group
-	// as deleted, even if the group never existed.
-	mu           xsync.Mutex
-	maybeDeleted map[string]bool
-}
-
-func (cl *deleteGroupsSharder) markMaybeDeleted(groups ...string) {
-	cl.mu.Lock()
-	defer cl.mu.Unlock()
-	if cl.maybeDeleted == nil {
-		cl.maybeDeleted = make(map[string]bool)
-	}
-	for _, group := range groups {
-		cl.maybeDeleted[group] = true
-	}
-}
+type deleteGroupsSharder struct{ *Client }
 
 func (cl *deleteGroupsSharder) shard(ctx context.Context, kreq kmsg.Request, _ error) ([]issueShard, bool, error) {
 	req := kreq.(*kmsg.DeleteGroupsRequest)
@@ -5351,15 +5326,6 @@ func (cl *deleteGroupsSharder) onResp(_ context.Context, _ kmsg.Request, kresp k
 	for i := range resp.Groups {
 		group := &resp.Groups[i]
 		err := kerr.ErrorForCode(group.ErrorCode)
-		if kerr.IsRetriable(err) {
-			cl.markMaybeDeleted(group.Group)
-		} else if errors.Is(err, kerr.GroupIDNotFound) {
-			cl.mu.Lock()
-			if cl.maybeDeleted[group.Group] {
-				group.ErrorCode, group.ErrorMessage, err = 0, nil, nil
-			}
-			cl.mu.Unlock()
-		}
 		cl.maybeDeleteStaleCoordinator(group.Group, coordinatorTypeGroup, err)
 		onRespShardErr(&retErr, err)
 	}

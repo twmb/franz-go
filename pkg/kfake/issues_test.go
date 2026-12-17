@@ -6469,8 +6469,7 @@ func TestKadmLogDirsRetriedShard(t *testing.T) {
 }
 
 // Ensure sharded requests retry if FindCoordinator fails, if a cached
-// coordinator or leader is down or removed, if a coordinator moved, or if a
-// DeleteGroups try may have deleted a group.
+// coordinator or leader is down or removed, or if a coordinator moved.
 func TestShardedRequestsRetry(t *testing.T) {
 	t.Parallel()
 	names := []string{"a", "b", "c"}
@@ -6565,27 +6564,6 @@ func TestShardedRequestsRetry(t *testing.T) {
 		})
 	}
 
-	// A refused dial sends nothing, so a missing group keeps its error.
-	// The client knows only the other broker, so the first dial to the
-	// coordinator is for DeleteGroups.
-	t.Run("DeleteGroups, missing, dial refused", func(t *testing.T) {
-		t.Parallel()
-		c := newCluster(t, NumBrokers(2))
-		addrs := c.ListenAddrs()
-		coordinator := addrs[c.CoordinatorFor("a")]
-		var refused atomic.Bool
-		cl := newPlainClient(t, c, retryFast, kgo.SeedBrokers(addrs[1-c.CoordinatorFor("a")]), kgo.Dialer(func(ctx context.Context, network, addr string) (net.Conn, error) {
-			if addr == coordinator && refused.CompareAndSwap(false, true) {
-				return nil, &net.OpError{Op: "dial", Net: network, Err: syscall.ECONNREFUSED}
-			}
-			return new(net.Dialer).DialContext(ctx, network, addr)
-		}))
-		rs, err := kadm.NewClient(cl).DeleteGroups(context.Background(), "a")
-		if err != nil || !errors.Is(rs.Error(), kerr.GroupIDNotFound) || !refused.Load() {
-			t.Errorf("responses %v, err %v, refused a dial %v; want GROUP_ID_NOT_FOUND after a refused dial", rs, err, refused.Load())
-		}
-	})
-
 	// The broker deletes "a" in the first try and "b" in the second. If we
 	// sent "a" again, "a" would fail with GROUP_ID_NOT_FOUND.
 	t.Run("DeleteGroups, one coordinator moved", func(t *testing.T) {
@@ -6651,55 +6629,6 @@ func TestShardedRequestsRetry(t *testing.T) {
 			})
 			if err := issue(newPlainClient(t, c, retryFast), req); err != nil {
 				t.Errorf("after the leader was removed: %v", err)
-			}
-		})
-	}
-
-	// Kafka can delete a group and then answer with a retryable error, or
-	// we can lose the reply. The retry fails with GROUP_ID_NOT_FOUND, and we
-	// answer the group as deleted.
-	for _, test := range []struct {
-		name    string
-		exists  bool
-		fault   func(*Cluster)
-		wantErr error
-	}{
-		{"deleted, then timed out", true, func(c *Cluster) {
-			c.Fault(Fault{Keys: []kmsg.Key{kmsg.DeleteGroups}, Err: kerr.RequestTimedOut, Count: 1})
-		}, nil},
-		{"missing, reply lost", false, func(c *Cluster) {
-			c.ControlKey(int16(kmsg.DeleteGroups), func(kmsg.Request) (kmsg.Response, error, bool) {
-				return nil, errors.New("close the connection"), true
-			})
-		}, nil},
-		{"missing", false, func(*Cluster) {}, kerr.GroupIDNotFound},
-		{"missing, FindCoordinator failed", false, func(c *Cluster) {
-			c.ControlKey(int16(kmsg.FindCoordinator), func(kmsg.Request) (kmsg.Response, error, bool) {
-				return nil, errors.New("close the connection"), true
-			})
-		}, kerr.GroupIDNotFound},
-	} {
-		t.Run("DeleteGroups, "+test.name, func(t *testing.T) {
-			t.Parallel()
-			ctx := context.Background()
-			c := newCluster(t, NumBrokers(1), SeedTopics(1, "t"))
-			adm := kadm.NewClient(newPlainClient(t, c, retryFast))
-			if test.exists {
-				var os kadm.Offsets
-				os.AddOffset("t", 0, 1, -1)
-				if err := adm.CommitAllOffsets(ctx, "a", os); err != nil {
-					t.Fatal(err)
-				}
-			}
-			// kgo does not retry a connection that closes on its first
-			// request, so we send ListGroups first on the connection.
-			if _, err := adm.ListGroups(ctx); err != nil {
-				t.Fatal(err)
-			}
-			test.fault(c)
-			rs, err := adm.DeleteGroups(ctx, "a")
-			if err != nil || !errors.Is(rs.Error(), test.wantErr) {
-				t.Errorf("responses %v, err %v; want the group error %v", rs, err, test.wantErr)
 			}
 		})
 	}
