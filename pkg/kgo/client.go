@@ -2792,6 +2792,12 @@ func (cl *Client) handleReqWithCoordinator(
 			code = t.ErrorCode
 		case *kmsg.ShareGroupHeartbeatResponse:
 			code = t.ErrorCode
+		case *kmsg.OffsetDeleteResponse:
+			code = t.ErrorCode
+		case *kmsg.AlterShareGroupOffsetsResponse:
+			code = t.ErrorCode
+		case *kmsg.DeleteShareGroupOffsetsResponse:
+			code = t.ErrorCode
 		}
 
 		// ListGroups, OffsetFetch, DeleteGroups, DescribeGroups, and

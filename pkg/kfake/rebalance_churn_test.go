@@ -322,8 +322,9 @@ func TestAudit848LeaveUnknownMemberIsSuccess(t *testing.T) {
 }
 
 // Classic control for F3: LeaveGroup rides the coordinator request wrapper,
-// which deletes the stale cached coordinator and retries.
-func TestAuditClassicLeaveGroupRetried(t *testing.T) {
+// which deletes the stale cached coordinator and retries. OffsetDelete and the
+// share group offset requests do as well.
+func TestCoordinatorRequestsRetried(t *testing.T) {
 	t.Parallel()
 	const topic = "audit-classic-leave"
 	c := newCluster(t, SeedTopics(1, topic))
@@ -349,5 +350,35 @@ func TestAuditClassicLeaveGroupRetried(t *testing.T) {
 	}
 	if attempts.Hits() < 2 {
 		t.Fatalf("classic leave was not retried: %d attempts", attempts.Hits())
+	}
+
+	offsetDelete := kmsg.NewPtrOffsetDeleteRequest()
+	offsetDelete.Group = "audit-classic-leave-g"
+	rt := kmsg.NewOffsetDeleteRequestTopic()
+	rt.Topic = topic
+	rt.Partitions = append(rt.Partitions, kmsg.NewOffsetDeleteRequestTopicPartition())
+	offsetDelete.Topics = append(offsetDelete.Topics, rt)
+	alterShare := kmsg.NewPtrAlterShareGroupOffsetsRequest()
+	alterShare.GroupID = "share-g"
+	deleteShare := kmsg.NewPtrDeleteShareGroupOffsetsRequest()
+	deleteShare.GroupID = "share-g"
+	for _, req := range []kmsg.Request{offsetDelete, alterShare, deleteShare} {
+		c.Fault(Fault{Keys: []kmsg.Key{kmsg.Key(req.Key())}, Err: kerr.NotCoordinator})
+		resp, err := consumer.Request(ctx, req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var code int16
+		switch resp := resp.(type) {
+		case *kmsg.OffsetDeleteResponse:
+			code = resp.ErrorCode
+		case *kmsg.AlterShareGroupOffsetsResponse:
+			code = resp.ErrorCode
+		case *kmsg.DeleteShareGroupOffsetsResponse:
+			code = resp.ErrorCode
+		}
+		if code == kerr.NotCoordinator.Code {
+			t.Errorf("%s was not retried after NOT_COORDINATOR", kmsg.NameForKey(req.Key()))
+		}
 	}
 }
