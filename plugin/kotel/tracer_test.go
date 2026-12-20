@@ -8,7 +8,10 @@ import (
 	"github.com/stretchr/testify/assert"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/propagation"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	semconv "go.opentelemetry.io/otel/semconv/v1.18.0"
 	"go.opentelemetry.io/otel/trace"
 	tracenoop "go.opentelemetry.io/otel/trace/noop"
@@ -228,4 +231,74 @@ func BenchmarkTracerRecordLifecycle(b *testing.B) {
 			span.End()
 		}
 	})
+}
+
+func TestTracerOnProduceRecordUnbuffered(t *testing.T) {
+	errProduce := errors.New("produce failed")
+	tests := []struct {
+		name       string
+		sampler    sdktrace.Sampler
+		err        error
+		wantSpans  int
+		wantStatus sdktrace.Status
+		wantErrors int
+	}{
+		{
+			name:      "sampled",
+			sampler:   sdktrace.AlwaysSample(),
+			wantSpans: 1,
+		},
+		{
+			name:       "sampled with error",
+			sampler:    sdktrace.AlwaysSample(),
+			err:        errProduce,
+			wantSpans:  1,
+			wantStatus: sdktrace.Status{Code: codes.Error, Description: errProduce.Error()},
+			wantErrors: 1,
+		},
+		{
+			name:    "not sampled",
+			sampler: sdktrace.NeverSample(),
+		},
+		{
+			name:    "not sampled with error",
+			sampler: sdktrace.NeverSample(),
+			err:     errProduce,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			sr := tracetest.NewSpanRecorder()
+			tp := sdktrace.NewTracerProvider(
+				sdktrace.WithSampler(test.sampler),
+				sdktrace.WithSpanProcessor(sr),
+			)
+			tracer := NewTracer(TracerProvider(tp))
+			record := &kgo.Record{Topic: "orders", Context: context.Background()}
+			tracer.OnProduceRecordBuffered(record)
+			record.Partition = 3
+			record.Offset = 42
+			tracer.OnProduceRecordUnbuffered(record, test.err)
+
+			spans := sr.Ended()
+			assert.Len(t, spans, test.wantSpans)
+			if test.wantSpans == 0 {
+				// A span that is not recording only needs to end.
+				allocs := testing.AllocsPerRun(100, func() {
+					tracer.OnProduceRecordUnbuffered(record, test.err)
+				})
+				assert.Zero(t, allocs)
+				return
+			}
+
+			span := spans[0]
+			assert.Subset(t, span.Attributes(), []attribute.KeyValue{
+				semconv.MessagingKafkaDestinationPartition(3),
+				semconv.MessagingKafkaMessageOffsetKey.Int64(42),
+			})
+			assert.Equal(t, test.wantStatus, span.Status())
+			assert.Len(t, span.Events(), test.wantErrors)
+		})
+	}
 }

@@ -253,10 +253,14 @@ func (t *Tracer) OnProduceRecordBuffered(r *kgo.Record) {
 // unbuffered record.
 //
 // It sets attributes with values unset when producing and records any error
-// that occurred during the publish operation.
+// that occurred during the publish operation. If the span is not recording,
+// such as when it was not sampled, it only ends the span.
 func (t *Tracer) OnProduceRecordUnbuffered(r *kgo.Record, err error) {
 	span := trace.SpanFromContext(r.Context)
 	defer span.End()
+	if !span.IsRecording() {
+		return
+	}
 	span.SetAttributes(
 		semconv.MessagingKafkaDestinationPartition(int(r.Partition)),
 		semconv.MessagingKafkaMessageOffsetKey.Int64(r.Offset),
