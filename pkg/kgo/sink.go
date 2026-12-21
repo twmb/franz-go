@@ -1825,6 +1825,9 @@ func (recBuf *recBuf) bufferRecord(pr promisedRec, abortOnNewBatch bool) bool {
 			return true
 		}
 
+		if recBuf.cl.cfg.recordTimeout > 0 {
+			newBatch.bufferedAt = time.Now()
+		}
 		recBuf.batches = append(recBuf.batches, newBatch)
 	}
 
@@ -2060,6 +2063,13 @@ type recBatch struct {
 
 	tries atomic.Int64 // how many times this batch has been sent, or should have been sent but requests leading up to it failed (metadata, add partitions to txn, etc)
 
+	// When the batch's first record was buffered; zero unless
+	// RecordDeliveryTimeout is set. When StreamingCompression merges batches,
+	// the merged batch keeps the first source batch's time, and a tail split
+	// from a source keeps that source's time. isTimedOut measures from this
+	// because the caller can set a record's Timestamp to any time.
+	bufferedAt time.Time
+
 	// Once this batch is actually selected to be sent in a produce request,
 	// we freeze it. No more records can be added.
 	frozen bool
@@ -2237,12 +2247,12 @@ func (b *recBatch) isOwnersFirstBatch() bool {
 	return len(b.owner.batches) > 0 && b.owner.batches[0] == b
 }
 
-// Returns whether the first record in a batch is past the limit.
+// Returns whether the batch was buffered longer ago than the limit.
 func (b *recBatch) isTimedOut(limit time.Duration) bool {
 	if limit == 0 {
 		return false
 	}
-	return time.Since(b.records[0].Timestamp) > limit
+	return time.Since(b.bufferedAt) > limit
 }
 
 // Decrements the inflight count for this batch.
@@ -2844,9 +2854,12 @@ func (recBuf *recBuf) mergeBacklog(cc *compressor, codec CompressionCodecType) {
 	}
 	// Load errors counted against the head keep counting. They bump tries
 	// under recBuf.mu, so the copies are made here rather than in mergeSpan.
+	// The timeout keeps counting from when the source batch was buffered.
 	m.tries.Store(span[0].tries.Load())
+	m.bufferedAt = span[0].bufferedAt
 	if tail != nil {
 		tail.tries.Store(span[consumed-1].tries.Load())
+		tail.bufferedAt = span[consumed-1].bufferedAt
 	}
 	for _, b := range span[:consumed] {
 		b.recycle()
