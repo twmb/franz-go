@@ -46,7 +46,8 @@ type HookNewClient interface {
 // has been closed. This hook can be used to perform final cleanup work.
 type HookClientClosed interface {
 	// OnClientClosed is passed the client that has been closed, after
-	// all client-internal close cleanup has happened. This is called
+	// all client-internal close cleanup has happened. Other hooks can
+	// still be called after this hook; see [Client.Wait]. This is called
 	// once, even if you close the client again.
 	OnClientClosed(*Client)
 }

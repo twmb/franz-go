@@ -456,7 +456,7 @@ func (b *broker) push(pr promisedReq) {
 	if dead {
 		pr.promise(nil, errChosenBrokerDead)
 	} else if first {
-		go b.handleReqs(pr)
+		b.cl.workers.Go(func() { b.handleReqs(pr) })
 	}
 }
 
@@ -515,7 +515,7 @@ func (w *respWaiter) wait() (kmsg.Response, error) {
 	return w.resp, w.err
 }
 
-// growStack grows a goroutine's stack while it has one frame. Our request
+// growStack grows a goroutine's stack while it has few frames. Our request
 // and response workers exit when idle, so each new one starts with the
 // minimum stack and would otherwise grow it midway through serializing or
 // compressing, copying every frame above it. CockroachDB's growstack package
@@ -884,7 +884,7 @@ func (b *broker) loadConnection(ctx context.Context, req kmsg.Request) (*brokerC
 		expired := cxn.hasDiscard && !cxn.expiry.IsZero() && time.Now().After(cxn.expiry)
 		if cxn.isIdleTimeout(b.cl.cfg.connIdleTimeout) || expired {
 			// die() in a goroutine to avoid blocking
-			go cxn.die()
+			b.cl.workers.Go(cxn.die)
 			reuse = false
 		}
 	}
@@ -940,7 +940,7 @@ doConnect:
 
 		isNormalCxn: pcxn == &b.cxnNormal,
 	}
-	cxn.unwatchClientCtx = context.AfterFunc(b.cl.ctx, func() { conn.SetDeadline(time.Now()) })
+	cxn.unwatchClientCtx = b.cl.workers.AfterFunc(b.cl.ctx, func() { conn.SetDeadline(time.Now()) })
 	if err = cxn.init(isProduceCxn, tries); err != nil {
 		// EventHubs does not handle v4 and resets the connection. We
 		// retry twice. On the first and second attempt, we try our max
@@ -1115,7 +1115,7 @@ func (b *broker) connect(ctx context.Context) (net.Conn, error) {
 	// Close ends the dial.
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	stop := context.AfterFunc(b.cl.ctx, cancel)
+	stop := b.cl.workers.AfterFunc(b.cl.ctx, cancel)
 	defer stop()
 
 	b.cl.cfg.logger.Log(LogLevelDebug, "opening connection to broker", "addr", b.addr, "broker", logID(b.meta.NodeID))
@@ -1278,7 +1278,7 @@ func (cxn *brokerCxn) init(isProduceCxn bool, tries int) error {
 
 	if isProduceCxn && cxn.cl.cfg.acks.val == 0 {
 		cxn.hasDiscard = true
-		go cxn.discard() // see docs on discard for why we do this
+		cxn.cl.workers.Go(cxn.discard) // see docs on discard for why we do this
 	}
 	return nil
 }
@@ -1811,7 +1811,7 @@ func (cxn *brokerCxn) watchCtxCancel(ctx context.Context, deadlineFn func(net.Co
 		return func() bool { return false }
 	}
 	fired := make(chan struct{})
-	stopFn := context.AfterFunc(ctx, func() {
+	stopFn := cxn.cl.workers.AfterFunc(ctx, func() {
 		deadlineFn(cxn.conn, time.Now())
 		close(fired)
 	})
@@ -2049,7 +2049,7 @@ func (cxn *brokerCxn) abandonOnCancel(pr promisedReq) (context.Context, func(kms
 	if !cxn.isNormalCxn && (cxn.resps.empty() || pr.claimed == nil) {
 		return ioCtx, promise, func() bool { return true }
 	}
-	stop := context.AfterFunc(ctx, func() {
+	stop := cxn.cl.workers.AfterFunc(ctx, func() {
 		err := ctx.Err()
 		if cxn.cl.ctx.Err() != nil {
 			err = ErrClientClosed
@@ -2068,7 +2068,7 @@ func (cxn *brokerCxn) abandonOnCancel(pr promisedReq) (context.Context, func(kms
 func (cxn *brokerCxn) waitResp(pr promisedResp) {
 	first, dead := cxn.resps.push(pr)
 	if first {
-		go cxn.handleResps(pr)
+		cxn.cl.workers.Go(func() { cxn.handleResps(pr) })
 	} else if dead {
 		pr.promise(nil, errChosenBrokerDead)
 		cxn.hookWriteE2E(pr.resp.Key(), pr.bytesWritten, pr.writeWait, pr.timeToWrite, errChosenBrokerDead)
@@ -2150,7 +2150,7 @@ func (cxn *brokerCxn) discard() {
 		}
 		cxn.conn.SetReadDeadline(deadline)
 
-		go func() {
+		cxn.cl.workers.Go(func() {
 			defer close(readDone)
 			if nread, err = io.ReadFull(cxn.br, discardBuf[:4]); err != nil {
 				if i == 0 && errors.Is(err, os.ErrDeadlineExceeded) {
@@ -2187,7 +2187,7 @@ func (cxn *brokerCxn) discard() {
 				nread += nread2
 				size -= int32(nread2) // nread2 max is len(discardBuf), 256
 			}
-		}()
+		})
 
 		select {
 		case <-readDone:

@@ -251,7 +251,7 @@ func (s *sink) maybeDrain() {
 		return
 	}
 	if s.drainState.maybeBegin() {
-		go s.drain()
+		s.cl.workers.Go(s.drain)
 	}
 }
 
@@ -629,7 +629,7 @@ func (s *sink) doSequenced(
 	}
 
 	if first, _ := s.seqResps.push(wait); first {
-		go s.handleSeqResps(wait)
+		s.cl.workers.Go(func() { s.handleSeqResps(wait) })
 	}
 }
 
@@ -1292,7 +1292,7 @@ func (s *sink) handleReqRespBatch(
 			// sink's response processing. The callback is an
 			// informational notification with no ordering contract
 			// (same dispatch style as HookProduceBatchWritten).
-			go s.cl.cfg.onDataLoss(topic, rp.Partition)
+			s.cl.workers.Go(func() { s.cl.cfg.onDataLoss(topic, rp.Partition) })
 		}
 
 		// For OOOSN, and UnknownProducerID
@@ -1725,9 +1725,9 @@ type recBuf struct {
 	// interactions of triggering the sink to loop or not. Ideally, with
 	// the sticky partition hashers, we will only have a few partitions
 	// lingering and that this is on a RecBuf should not matter.
-	lingering   *time.Timer
+	lingering   workerTimer
 	lingerFn    func() // stored once to avoid method value closure alloc per linger cycle
-	isLingering bool   // whether the linger timer is active; lingering may be non-nil but stopped
+	isLingering bool   // whether the linger timer is set
 
 	// failing is set when we encounter a temporary partition error during
 	// producing, such as UnknownTopicOrPartition (signifying the partition
@@ -1868,18 +1868,14 @@ func (recBuf *recBuf) lockedMaybeLinger() bool {
 	}
 	if !recBuf.isLingering {
 		recBuf.isLingering = true
-		if recBuf.lingering == nil {
-			recBuf.lingering = time.AfterFunc(recBuf.cl.cfg.linger, recBuf.lingerFn)
-		} else {
-			recBuf.lingering.Reset(recBuf.cl.cfg.linger)
-		}
+		recBuf.lingering.reset(&recBuf.cl.workers, recBuf.cl.cfg.linger, recBuf.lingerFn)
 	}
 	return true
 }
 
 func (recBuf *recBuf) lockedStopLinger() {
 	if recBuf.isLingering {
-		recBuf.lingering.Stop()
+		recBuf.lingering.stop(&recBuf.cl.workers)
 		recBuf.isLingering = false
 	}
 }
@@ -2342,7 +2338,7 @@ func (p produceMetrics) hook(cfg *cfg, br *broker) {
 	if len(hooks) == 0 {
 		return
 	}
-	go func() {
+	br.cl.workers.Go(func() {
 		for _, h := range hooks {
 			for topic, partitions := range p {
 				for partition, metrics := range partitions {
@@ -2350,7 +2346,7 @@ func (p produceMetrics) hook(cfg *cfg, br *broker) {
 				}
 			}
 		}
-	}()
+	})
 }
 
 func (p *produceRequest) idempotent() bool { return p.producerID >= 0 }

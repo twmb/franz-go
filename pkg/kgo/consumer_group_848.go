@@ -95,7 +95,7 @@ func (g *groupConsumer) manage848() {
 		g.cooperative.Store(true) // next gen is always cooperative
 		if !g.cfg.autocommitDisable && g.cfg.autocommitInterval > 0 {
 			g.cfg.logger.Log(LogLevelInfo, "beginning autocommit loop", "group", g.cfg.group)
-			go g.loopCommit()
+			g.cl.workers.Go(g.loopCommit)
 		}
 	}
 
@@ -144,7 +144,7 @@ outer:
 						g.memberGen.store("", -1)
 						g.cfg.logger.Log(LogLevelInfo, "falling back to standard consumer group management due to lack of broker support", "group", g.cfg.group)
 						fallbackToClassic = true
-						go g.manage()
+						g.cl.workers.Go(g.manage)
 						return
 					}
 					optInKnown() // A kerr that is NOT UnsupportVersion means this is supported.

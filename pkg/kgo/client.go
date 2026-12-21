@@ -110,11 +110,96 @@ type Client struct {
 	metawait             metawait
 	metadone             chan struct{}
 
+	workers workerGroup
+
 	metaCache struct {
 		mu     xsync.Mutex
 		topics map[string]cachedMetaTopic
 		byID   map[[16]byte]string // TopicID => topic name
 		allAt  time.Time           // when the last all-topics fetch completed; zero makes the next all-topics request refetch
+	}
+}
+
+// workerGroup counts the client's running goroutines, set timers, and
+// context.AfterFunc callbacks that have not run, plus 1 until the first Close
+// finishes and 1 for each Close that is running. Wait returns once the count
+// reaches 0. Every goroutine, timer, and AfterFunc in this package starts
+// through workerGroup or workerTimer. A sync.WaitGroup does not work here: a
+// Produce after Close can start a goroutine while Wait returns.
+type workerGroup struct {
+	n    atomic.Int64
+	once sync.Once // a Produce after Close takes n from 0 to 1 and back to 0
+	done chan struct{}
+}
+
+// Go runs fn in a goroutine that Wait waits for.
+func (g *workerGroup) Go(fn func()) {
+	g.n.Add(1)
+	go func() {
+		defer g.release()
+		fn()
+	}()
+}
+
+// AfterFunc is context.AfterFunc, and Wait waits for fn until stop stops it or
+// fn returns.
+func (g *workerGroup) AfterFunc(ctx context.Context, fn func()) (stop func() bool) {
+	g.n.Add(1)
+	stopFn := context.AfterFunc(ctx, func() {
+		defer g.release()
+		fn()
+	})
+	return func() bool {
+		if stopFn() {
+			g.release()
+			return true
+		}
+		return false
+	}
+}
+
+// workerTimer is a reusable time.AfterFunc timer that Wait waits for while it
+// is set.
+type workerTimer struct{ t *time.Timer }
+
+// reset sets the timer to call fn after d; g and fn must be the same every time.
+func (w *workerTimer) reset(g *workerGroup, d time.Duration, fn func()) {
+	g.n.Add(1)
+	if w.t == nil {
+		w.t = time.AfterFunc(d, func() {
+			defer g.release()
+			fn()
+		})
+		return
+	}
+	if w.t.Reset(d) { // the timer was still set, and that setting already counts
+		g.release()
+	}
+}
+
+func (w *workerTimer) stop(g *workerGroup) {
+	if w.t != nil && w.t.Stop() {
+		g.release()
+	}
+}
+
+func (g *workerGroup) release() {
+	if g.n.Add(-1) == 0 {
+		g.once.Do(func() { close(g.done) })
+	}
+}
+
+func (g *workerGroup) Wait(ctx context.Context) error {
+	select {
+	case <-g.done:
+		return nil
+	default:
+	}
+	select {
+	case <-g.done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 
@@ -603,6 +688,7 @@ func NewClient(opts ...Opt) (*Client, error) {
 		updateMetadataNowCh:  make(chan string, 1),
 		blockingMetadataFnCh: make(chan func()),
 		metadone:             make(chan struct{}),
+		workers:              workerGroup{done: make(chan struct{})},
 	}
 
 	// Before we start any goroutines below, we must notify any interested
@@ -629,9 +715,10 @@ func NewClient(opts ...Opt) (*Client, error) {
 	}
 	cl.anySeedIdx = cl.randomSeedIdx(len(seedBrokers))
 	cl.seeds.Store(seedBrokers)
-	go cl.updateMetadataLoop()
-	go cl.reapConnectionsLoop()
-	go cl.pushMetrics()
+	cl.workers.n.Add(1) // the open client; the first Close releases it
+	cl.workers.Go(cl.updateMetadataLoop)
+	cl.workers.Go(cl.reapConnectionsLoop)
+	cl.workers.Go(cl.pushMetrics)
 
 	return cl, nil
 }
@@ -747,14 +834,14 @@ func (cl *Client) PurgeTopicsFromClient(topics ...string) {
 	cl.blockingMetadataFn(func() { // make reasoning about concurrency easier
 		var wg sync.WaitGroup
 		wg.Add(2)
-		go func() {
+		cl.workers.Go(func() {
 			defer wg.Done()
 			cl.producer.purgeTopics(topics)
-		}()
-		go func() {
+		})
+		cl.workers.Go(func() {
 			defer wg.Done()
 			cl.consumer.purgeTopics(topics)
-		}()
+		})
 		wg.Wait()
 
 		cl.metaCache.mu.Lock()
@@ -1097,7 +1184,7 @@ func (cl *Client) fetchBrokerMetadata(ctx context.Context) error {
 			err  error
 		}{done: make(chan struct{})}
 		cl.fetchingBrokers = wait
-		go func() {
+		cl.workers.Go(func() {
 			defer func() {
 				cl.fetchingBrokersMu.Lock()
 				defer cl.fetchingBrokersMu.Unlock()
@@ -1107,7 +1194,7 @@ func (cl *Client) fetchBrokerMetadata(ctx context.Context) error {
 			req := kmsg.NewPtrMetadataRequest()
 			req.Topics = []kmsg.MetadataRequestTopic{}
 			_, _, wait.err = cl.fetchMetadata(cl.ctx, req, true, false, nil) // prune: no; brokers only, no opinion on topics
-		}()
+		})
 	}
 	cl.fetchingBrokersMu.Unlock()
 
@@ -1396,15 +1483,31 @@ func (cl *Client) CloseAllowingRebalance() {
 // If you are using static membership, Close does not send a leave group
 // request, except for one specific case noted in the [InstanceID] docs.
 //
-// Do not rely on Close to stop calls to your logger, hooks, and promises:
-// Close does not wait for every goroutine to exit, so the client can still call
-// your logger, hooks, and promises for a short time after Close returns.
+// The client can still call your logger, hooks, promises, and callbacks after
+// Close returns. Use [Client.Wait] to wait until the client is finished.
 func (cl *Client) Close() {
 	cl.close(cl.ctx)
 }
 
+// Wait waits until the client is closed and all goroutines it was running have
+// exited, or until ctx ends, in which case Wait returns the context's error.
+// Call Wait after Close if you clean up anything that your logger, hooks,
+// promises, or callbacks use.
+//
+// A client method that is still running, or that you call after closing the
+// client, can still call your logger, hooks, promises, and callbacks. For
+// example, a Produce after Close still calls its promise.
+//
+// If you call Wait from within a hook, promise, or callback, Wait returns only
+// once ctx ends: the client is not finished until you return.
+func (cl *Client) Wait(ctx context.Context) error {
+	return cl.workers.Wait(ctx)
+}
+
 func (cl *Client) close(ctx context.Context) (rerr error) {
 	first := !cl.consumer.kill.Swap(true)
+	cl.workers.n.Add(1) // Wait also waits for a second Close that is still running
+	defer cl.workers.release()
 	defer func() {
 		if !first {
 			return
@@ -1414,6 +1517,7 @@ func (cl *Client) close(ctx context.Context) (rerr error) {
 				h.OnClientClosed(cl)
 			}
 		})
+		cl.workers.release() // the open client
 	}()
 
 	c := &cl.consumer
@@ -1498,6 +1602,9 @@ func (cl *Client) close(ctx context.Context) (rerr error) {
 	for _, sns := range cl.sinksAndSources {
 		sns.sink.maybeDrain()     // awaken anything in backoff
 		sns.source.maybeConsume() // same
+		sns.source.retryMu.Lock()
+		sns.source.retryWake.stop(&cl.workers) // Wait would otherwise wait for it to fire
+		sns.source.retryMu.Unlock()
 	}
 
 	cl.failBufferedRecords(ErrClientClosed)
@@ -2200,7 +2307,7 @@ func (cl *Client) loadCoordinators(ctx context.Context, typ int8, keys ...string
 	}
 
 	mch := make(chan map[string]brokerOrErr, 1)
-	go func() { mch <- cl.doLoadCoordinators(ctx, typ, keys...) }()
+	cl.workers.Go(func() { mch <- cl.doLoadCoordinators(ctx, typ, keys...) })
 	select {
 	case m := <-mch:
 		return m
@@ -3123,7 +3230,7 @@ func (cl *Client) handleShardedReq(ctx context.Context, req kmsg.Request) ([]Res
 			}
 
 			wg.Add(1)
-			go func() {
+			cl.workers.Go(func() {
 				defer wg.Done()
 			start:
 				tries++
@@ -3250,7 +3357,7 @@ func (cl *Client) handleShardedReq(ctx context.Context, req kmsg.Request) ([]Res
 					}
 				}
 				addShard(shard(br, myIssue.req, resp, err)) // the error was not retryable
-			}()
+			})
 		}
 	}
 

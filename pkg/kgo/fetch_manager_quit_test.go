@@ -45,7 +45,7 @@ func TestFetchManagerQuitDrainsPendingFetches(t *testing.T) {
 
 	// 0 == poll-gated mode: explicit MaxConcurrentFetches(0), or forced by
 	// ShareMaxRecordsStrict; not the default, which is -1 (unbounded).
-	fm := newFetchManager(ctx, cancel, &pollActive, pollWake, 0)
+	fm := newFetchManager(ctx, &Client{workers: workerGroup{done: make(chan struct{})}}, cancel, &pollActive, pollWake, 0)
 
 	var registered sync.WaitGroup
 	var finished sync.WaitGroup

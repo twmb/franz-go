@@ -145,7 +145,7 @@ func (cl *Client) dowaitmeta(ctx context.Context, wait time.Duration, force bool
 	timeout := time.NewTimer(wait)
 	defer timeout.Stop()
 
-	go func() {
+	cl.workers.Go(func() {
 		defer close(done)
 		cl.metawait.mu.Lock()
 		defer cl.metawait.mu.Unlock()
@@ -156,7 +156,7 @@ func (cl *Client) dowaitmeta(ctx context.Context, wait time.Duration, force bool
 			}
 			cl.metawait.c.Wait()
 		}
-	}()
+	})
 
 	select {
 	case <-done:
@@ -568,11 +568,11 @@ func (cl *Client) updateMetadata() (retryWhy multiUpdateWhy, err error) {
 			}
 		}
 		if len(purgeTopics) > 0 {
-			// We have to `go` because Purge issues a blocking
+			// We purge in a goroutine because Purge issues a blocking
 			// metadata fn; this will wait for our current
 			// execution to finish then purge.
 			cl.cfg.logger.Log(LogLevelInfo, "regex consumer purging topics that were previously consumed because they are missing in a metadata response, we are assuming they are deleted", "topics", purgeTopics)
-			go cl.PurgeTopicsFromClient(purgeTopics...)
+			cl.workers.Go(func() { cl.PurgeTopicsFromClient(purgeTopics...) })
 		}
 	}
 

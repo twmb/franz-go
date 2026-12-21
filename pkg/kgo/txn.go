@@ -470,10 +470,10 @@ func (s *GroupTransactSession) End(ctx context.Context, commit TransactionEndTry
 		defer func() {
 			if committed {
 				s.cl.cfg.logger.Log(LogLevelDebug, "sleeping 500ms before allowing a rebalance to continue to give the brokers a chance to write txn markers and avoid duplicates")
-				go func() {
+				s.cl.workers.Go(func() {
 					time.Sleep(500 * time.Millisecond)
 					s.failMu.Unlock()
-				}()
+				})
 			} else {
 				s.failMu.Unlock()
 			}
@@ -520,7 +520,7 @@ func (s *GroupTransactSession) End(ctx context.Context, commit TransactionEndTry
 	// does a Close that follows the LeaveGroup.
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	stop := context.AfterFunc(s.cl.consumer.g.ctx, func() {
+	stop := s.cl.workers.AfterFunc(s.cl.consumer.g.ctx, func() {
 		if s.cl.consumer.kill.Load() {
 			cancel()
 		}
@@ -1553,7 +1553,7 @@ func (g *groupConsumer) commitTxn(ctx context.Context, tx890p2 bool, req *kmsg.T
 	commitDone := make(chan struct{})
 	g.commitDone = commitDone
 
-	go func() {
+	g.cl.workers.Go(func() {
 		defer close(commitDone) // allow future commits to continue when we are done
 		if priorDone != nil {   // wait for any prior request to finish
 			// Same as commit(): we must NOT cancel the prior commit.
@@ -1621,7 +1621,7 @@ func (g *groupConsumer) commitTxn(ctx context.Context, tx890p2 bool, req *kmsg.T
 		g.cl.metrics.observeTime(&g.cl.metrics.cCommitLatency, time.Since(start).Milliseconds())
 
 		onDone(req, resp, nil)
-	}()
+	})
 }
 
 func (g *groupConsumer) prepareTxnOffsetCommit(ctx context.Context, uncommitted map[string]map[int32]EpochOffset) (*kmsg.TxnOffsetCommitRequest, error) {

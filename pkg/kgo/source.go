@@ -49,7 +49,7 @@ type source struct {
 
 	retryMu   xsync.Mutex
 	retryAt   time.Time   // until this time, fetch requests skip cursors whose last fetch errored
-	retryWake *time.Timer // calls maybeConsume at retryAt
+	retryWake workerTimer // calls maybeConsume at retryAt
 
 	share sourceShare
 }
@@ -75,7 +75,7 @@ type sourceShare struct {
 	// these three.
 	ackRequeues  int         // consecutive requeues, for the backoff
 	ackRetryAt   time.Time   // shareAck drains nothing before this
-	ackRetryWake *time.Timer // signals a flush at ackRetryAt
+	ackRetryWake workerTimer // signals a flush at ackRetryAt
 }
 
 func (cl *Client) newSource(nodeID int32) *source {
@@ -978,7 +978,7 @@ func (s *source) maybeConsume() {
 		return
 	}
 	if s.fetchState.maybeBegin() {
-		go s.loopFetch()
+		s.cl.workers.Go(s.loopFetch)
 	}
 }
 
@@ -986,11 +986,7 @@ func (s *source) setRetryAt(backoff time.Duration) {
 	s.retryMu.Lock()
 	defer s.retryMu.Unlock()
 	s.retryAt = time.Now().Add(backoff)
-	if s.retryWake == nil {
-		s.retryWake = time.AfterFunc(backoff, s.maybeConsume)
-	} else {
-		s.retryWake.Reset(backoff)
-	}
+	s.retryWake.reset(&s.cl.workers, backoff, s.maybeConsume)
 }
 
 // retryWait returns how long building a request still skips cursors whose
@@ -1350,7 +1346,7 @@ func (s *source) fetch(consumerSession *consumerSession, doneFetch chan<- bool) 
 		// loadWithSessionNow triggers a metadata update IF there are
 		// offsets to reload. If there are no offsets to reload, we
 		// trigger one here.
-		if !reloadOffsets.loadWithSessionNow(consumerSession, why) {
+		if !reloadOffsets.loadWithSessionNow(s.cl, consumerSession, why) {
 			if updateWhy.isOnly(kerr.UnknownTopicOrPartition) || updateWhy.isOnly(kerr.UnknownTopicID) {
 				s.cl.triggerUpdateMetadata(false, why)
 			} else {

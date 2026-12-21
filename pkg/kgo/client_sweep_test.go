@@ -4,8 +4,11 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"os"
 	"slices"
+	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/twmb/franz-go/pkg/kmsg"
@@ -99,6 +102,102 @@ func TestOptValuesTxnIDAndShare(t *testing.T) {
 	if v, ok := shcl.OptValue(WithPools).([]Pool); !ok || len(v) != 1 {
 		t.Errorf("OptValue(WithPools) = %v (%T), want a one-element []Pool", v, shcl.OptValue(WithPools))
 	}
+}
+
+// Client.Wait waits only for goroutines that start through workerGroup, so a
+// plain go statement, time.AfterFunc, or context.AfterFunc anywhere else would
+// escape it.
+func TestEveryGoroutineStartsThroughWorkerGroup(t *testing.T) {
+	t.Parallel()
+
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fset := token.NewFileSet()
+	for _, e := range entries {
+		name := e.Name()
+		if !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		f, err := parser.ParseFile(fset, name, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pkgs := make(map[string]string) // import name => path
+		for _, imp := range f.Imports {
+			path := strings.Trim(imp.Path.Value, `"`)
+			local := path[strings.LastIndex(path, "/")+1:]
+			if imp.Name != nil {
+				local = imp.Name.Name
+			}
+			if local == "." {
+				t.Errorf("%s: a dot import of %s", fset.Position(imp.Pos()), path)
+			}
+			pkgs[local] = path
+		}
+		for _, decl := range f.Decls {
+			if fn, ok := decl.(*ast.FuncDecl); ok && fn.Recv != nil {
+				if recv, ok := fn.Recv.List[0].Type.(*ast.StarExpr); ok {
+					if id, ok := recv.X.(*ast.Ident); ok && (id.Name == "workerGroup" || id.Name == "workerTimer") {
+						continue // the helpers themselves
+					}
+				}
+			}
+			ast.Inspect(decl, func(n ast.Node) bool {
+				switch n := n.(type) {
+				case *ast.GoStmt:
+					t.Errorf("%s: a go statement outside workerGroup.Go", fset.Position(n.Pos()))
+				case *ast.SelectorExpr:
+					if pkg, ok := n.X.(*ast.Ident); ok && (pkgs[pkg.Name] == "time" || pkgs[pkg.Name] == "context") && n.Sel.Name == "AfterFunc" {
+						t.Errorf("%s: %s.AfterFunc outside workerGroup", fset.Position(n.Pos()), pkgs[pkg.Name])
+					}
+					// A Go method that is not workers.Go, such as
+					// sync.WaitGroup.Go, starts a goroutine we do not count.
+					var onWorkers bool
+					switch x := n.X.(type) {
+					case *ast.Ident:
+						onWorkers = x.Name == "workers"
+					case *ast.SelectorExpr:
+						onWorkers = x.Sel.Name == "workers"
+					}
+					if n.Sel.Name == "Go" && !onWorkers {
+						t.Errorf("%s: a Go method other than workerGroup.Go", fset.Position(n.Pos()))
+					}
+				}
+				return true
+			})
+		}
+	}
+}
+
+// Ensure a timer counts once while it is set, however it is set again or
+// stopped.
+func TestWorkerTimerCounts(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := &workerGroup{done: make(chan struct{})}
+		var w workerTimer
+		fn := func() {}
+		for i, step := range []struct {
+			do   func()
+			want int64
+		}{
+			{func() { w.reset(g, time.Second, fn) }, 1},
+			{func() { w.reset(g, time.Second, fn) }, 1}, // still set
+			{func() { time.Sleep(2 * time.Second) }, 0}, // fired
+			{func() { w.reset(g, time.Second, fn) }, 1}, // set again after firing
+			{func() { w.stop(g) }, 0},
+			{func() { w.stop(g) }, 0},                   // already stopped
+			{func() { w.reset(g, time.Second, fn) }, 1}, // set again after stopping
+			{func() { time.Sleep(2 * time.Second) }, 0},
+		} {
+			step.do()
+			synctest.Wait()
+			if n := g.n.Load(); n != step.want {
+				t.Fatalf("step %d: count %d, want %d", i, n, step.want)
+			}
+		}
+	})
 }
 
 // Every exported option constructor in config.go must have a case in

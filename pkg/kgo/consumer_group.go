@@ -301,7 +301,7 @@ func (cl *Client) LeaveGroupContext(ctx context.Context) error {
 
 	if c.s != nil {
 		if start {
-			go c.s.leave(ctx)
+			cl.workers.Go(func() { c.s.leave(ctx) })
 		}
 		if immediate {
 			return nil
@@ -315,14 +315,14 @@ func (cl *Client) LeaveGroupContext(ctx context.Context) error {
 	}
 
 	if start {
-		go func() {
+		cl.workers.Go(func() {
 			c.waitAndAddRebalanceSilent()
 			c.mu.Lock() // lock for assign
 			c.assignPartitions(nil, assignInvalidateAll, nil, "invalidating all assignments in LeaveGroup")
 			c.g.leave(ctx)
 			c.mu.Unlock()
 			c.unaddRebalance()
-		}()
+		})
 	}
 
 	if immediate {
@@ -452,7 +452,7 @@ func (c *consumer) initGroup() {
 // and we wait on AllowRebalance, which the user calls after End returns.
 func (g *groupConsumer) answerForcedHeartbeats(err error) (stop func()) {
 	quit, done := make(chan struct{}), make(chan struct{})
-	go func() {
+	g.cl.workers.Go(func() {
 		defer close(done)
 		for {
 			select {
@@ -462,7 +462,7 @@ func (g *groupConsumer) answerForcedHeartbeats(err error) (stop func()) {
 				return
 			}
 		}
-	}()
+	})
 	return func() { close(quit); <-done }
 }
 
@@ -607,7 +607,7 @@ func (g *groupConsumer) manage() {
 	g.cfg.logger.Log(LogLevelInfo, "beginning to manage the group lifecycle", "group", g.cfg.group)
 	if !g.cfg.autocommitDisable && g.cfg.autocommitInterval > 0 {
 		g.cfg.logger.Log(LogLevelInfo, "beginning autocommit loop", "group", g.cfg.group)
-		go g.loopCommit()
+		g.cl.workers.Go(g.loopCommit)
 	}
 
 	var consecutiveErrors int
@@ -650,7 +650,7 @@ func (g *groupConsumer) leave(ctx context.Context) {
 	g.cancel()
 	g.mu.Unlock()
 
-	go func() {
+	g.cl.workers.Go(func() {
 		if wasManaging {
 			// We want to wait for the manage goroutine to be done
 			// so that we call the user's on{Assign,RevokeLost}.
@@ -714,7 +714,7 @@ func (g *groupConsumer) leave(ctx context.Context) {
 			return
 		}
 		g.leaveErr = kerr.ErrorForCode(resp.ErrorCode)
-	}()
+	})
 }
 
 // needsReassign returns whether the assignment names a topic in reassign with
@@ -1037,7 +1037,7 @@ func (s *assignRevokeSession) prerevoke(g *groupConsumer, lost map[string][]int3
 	if g848 != nil {
 		g848.prerevoking.Store(true)
 	}
-	go func() {
+	g.cl.workers.Go(func() {
 		defer close(s.prerevokeDone)
 		if g.cooperative.Load() && len(lost) > 0 {
 			g.c.waitAndAddRebalance()
@@ -1051,12 +1051,12 @@ func (s *assignRevokeSession) prerevoke(g *groupConsumer, lost map[string][]int3
 		if g848 != nil {
 			g848.prerevoking.Store(false)
 		}
-	}()
+	})
 	return s.prerevokeDone
 }
 
 func (s *assignRevokeSession) assign(g *groupConsumer, newAssigned map[string][]int32) <-chan struct{} {
-	go func() {
+	g.cl.workers.Go(func() {
 		defer close(s.assignDone)
 		<-s.prerevokeDone
 		// We always call onAssigned, even if nothing new is assigned.
@@ -1078,7 +1078,7 @@ func (s *assignRevokeSession) assign(g *groupConsumer, newAssigned map[string][]
 			defer g.c.unaddRebalance()
 		}
 		g.cfg.onAssigned(g.cl.ctx, g.cl, newAssigned)
-	}()
+	})
 	return s.assignDone
 }
 
@@ -1097,7 +1097,7 @@ func (s *assignRevokeSession) assign(g *groupConsumer, newAssigned map[string][]
 // fetchOffsets and waits for it to return so it cannot assign partitions this
 // revoke takes away.
 func (s *assignRevokeSession) revoke(g *groupConsumer) <-chan struct{} {
-	go func() {
+	g.cl.workers.Go(func() {
 		defer close(s.revokeDone)
 		<-s.assignDone
 		g.c.waitAndAddRebalance()
@@ -1105,7 +1105,7 @@ func (s *assignRevokeSession) revoke(g *groupConsumer) <-chan struct{} {
 		s.cancelFetch()
 		<-s.fetchDone
 		g.revoke(revokeThisSession, nil)
-	}()
+	})
 	return s.revokeDone
 }
 
@@ -1169,12 +1169,12 @@ func (g *groupConsumer) setupAssignedAndHeartbeat(initialHb time.Duration, hbfn 
 	// or the fetch offsets below errors.
 	ctx, cancel := context.WithCancel(g.ctx)
 	s.cancelFetch = cancel
-	go func() {
+	g.cl.workers.Go(func() {
 		defer cancel() // potentially kill offset fetching
 		g.cfg.logger.Log(LogLevelInfo, "beginning heartbeat loop", "group", g.cfg.group)
 		rejoinWhy, err := g.heartbeat(initialHb, fetchErrCh, s, hbfn)
 		hbErrCh <- hbquit{rejoinWhy, err}
-	}()
+	})
 
 	// We immediately begin fetching offsets. We want to wait until the
 	// fetch function returns, since it assumes within it that another
@@ -1230,11 +1230,11 @@ func (g *groupConsumer) setupAssignedAndHeartbeat(initialHb time.Duration, hbfn 
 	}
 
 	if len(fetch) > 0 {
-		go func() {
+		g.cl.workers.Go(func() {
 			defer close(s.fetchDone)
 			defer close(fetchErrCh)
 			fetchErrCh <- g.fetchOffsets(ctx, fetch)
-		}()
+		})
 	} else {
 		close(s.fetchDone)
 		close(fetchErrCh)
@@ -2543,10 +2543,10 @@ func (g *groupConsumer) findNewAssignments() {
 		g.managing = true
 		if g.should848() {
 			g.is848 = true
-			go g.manage848()
+			g.cl.workers.Go(g.manage848)
 			return
 		}
-		go g.manage()
+		g.cl.workers.Go(g.manage)
 		return
 	}
 
@@ -3546,7 +3546,7 @@ func (cl *Client) CommitOffsetsSync(
 
 // waitLock is a rather insane way to try to grab a lock, but also return
 // early if we have to wait and the context is canceled.
-func waitLock(ctx context.Context, tryLock func() bool, lock, unlock func()) error {
+func waitLock(ctx context.Context, workers *workerGroup, tryLock func() bool, lock, unlock func()) error {
 	if tryLock() {
 		return nil
 	}
@@ -3565,11 +3565,11 @@ func waitLock(ctx context.Context, tryLock func() bool, lock, unlock func()) err
 		}
 	)
 
-	go func() {
+	workers.Go(func() {
 		lock()
 		close(locked)
 		maybeUnlock()
-	}()
+	})
 
 	select {
 	case <-locked:
@@ -3582,7 +3582,7 @@ func waitLock(ctx context.Context, tryLock func() bool, lock, unlock func()) err
 
 func (g *groupConsumer) waitJoinSyncMu(ctx context.Context) error {
 	mu := &g.noCommitDuringJoinAndSync
-	return waitLock(ctx, mu.TryRLock, mu.RLock, mu.RUnlock)
+	return waitLock(ctx, &g.cl.workers, mu.TryRLock, mu.RLock, mu.RUnlock)
 }
 
 func (g *groupConsumer) commitOffsetsSync(
@@ -3608,7 +3608,7 @@ func (g *groupConsumer) commitOffsetsSync(
 
 	// Block all other concurrent commits until our OnDone is done. If our
 	// context ends while we wait, we return without sending anything.
-	if err := waitLock(ctx, g.syncCommitMu.TryLock, g.syncCommitMu.Lock, g.syncCommitMu.Unlock); err != nil {
+	if err := waitLock(ctx, &g.cl.workers, g.syncCommitMu.TryLock, g.syncCommitMu.Lock, g.syncCommitMu.Unlock); err != nil {
 		g.noCommitDuringJoinAndSync.RUnlock()
 		onDone(g.cl, kmsg.NewPtrOffsetCommitRequest(), kmsg.NewPtrOffsetCommitResponse(), err)
 		close(done)
@@ -3704,7 +3704,7 @@ func (cl *Client) CommitOffsets(
 	}
 
 	// Block sync commits, but allow other concurrent CommitOffsets.
-	if err := waitLock(ctx, g.syncCommitMu.TryRLock, g.syncCommitMu.RLock, g.syncCommitMu.RUnlock); err != nil {
+	if err := waitLock(ctx, &g.cl.workers, g.syncCommitMu.TryRLock, g.syncCommitMu.RLock, g.syncCommitMu.RUnlock); err != nil {
 		g.noCommitDuringJoinAndSync.RUnlock()
 		onDone(g.cl, kmsg.NewPtrOffsetCommitRequest(), kmsg.NewPtrOffsetCommitResponse(), err)
 		return
@@ -3796,7 +3796,7 @@ func (g *groupConsumer) commit(
 	if len(uncommitted) == 0 { // only empty if called thru autocommit / default revoke
 		// We have to do this concurrently because the expectation is
 		// that commit itself does not block.
-		go onDone(g.cl, kmsg.NewPtrOffsetCommitRequest(), kmsg.NewPtrOffsetCommitResponse(), nil)
+		g.cl.workers.Go(func() { onDone(g.cl, kmsg.NewPtrOffsetCommitRequest(), kmsg.NewPtrOffsetCommitResponse(), nil) })
 		return
 	}
 
@@ -3850,7 +3850,7 @@ func (g *groupConsumer) commit(
 		req.Topics = append(req.Topics, reqTopic)
 	}
 
-	go func() {
+	g.cl.workers.Go(func() {
 		defer close(commitDone) // allow future commits to continue when we are done
 		defer commitCancel()
 		if priorDone != nil { // wait for any prior request to finish
@@ -4133,7 +4133,7 @@ func (g *groupConsumer) commit(
 
 		g.updateCommitted(req, resp, tc.numSets)
 		onDone(g.cl, req, resp, nil)
-	}()
+	})
 }
 
 // commitHasFatalMemberError returns the first per-partition error that
