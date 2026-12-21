@@ -1395,6 +1395,10 @@ func (cl *Client) CloseAllowingRebalance() {
 //
 // If you are using static membership, Close does not send a leave group
 // request, except for one specific case noted in the [InstanceID] docs.
+//
+// Do not rely on Close to stop calls to your logger, hooks, and promises:
+// Close does not wait for every goroutine to exit, so the client can still call
+// your logger, hooks, and promises for a short time after Close returns.
 func (cl *Client) Close() {
 	cl.close(cl.ctx)
 }
