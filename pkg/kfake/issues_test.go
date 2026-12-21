@@ -6882,7 +6882,9 @@ func TestClassicJoinRebalanceInProgressRejoins(t *testing.T) {
 func TestIssue1632(t *testing.T) {
 	t.Parallel()
 	c := newCluster(t, NumBrokers(1), SeedTopics(1, "foo"))
-	cl := newPlainClient(t, c, kgo.DefaultProduceTopic("foo"), kgo.ProducerLinger(0))
+	// The hook replaces Context, as kotel does.
+	cl := newPlainClient(t, c, kgo.DefaultProduceTopic("foo"), kgo.ProducerLinger(0),
+		kgo.WithHooks(onBuffered(func(r *kgo.Record) { r.Context = context.WithValue(r.Context, issue1632Key{}, true) })))
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	canceled, cancelNow := context.WithCancel(ctx)
@@ -6908,7 +6910,8 @@ func TestIssue1632(t *testing.T) {
 	}
 
 	var canceledErr error
-	cl.Produce(canceled, kgo.StringRecord("canceled"), func(_ *kgo.Record, err error) { canceledErr = err })
+	canceledRec := kgo.StringRecord("canceled")
+	cl.Produce(canceled, canceledRec, func(_ *kgo.Record, err error) { canceledErr = err })
 	if n := cl.BufferedProduceRecords(); n != 1 {
 		t.Errorf("%d records are buffered after the canceled Produce, want only the first", n)
 	}
@@ -6925,7 +6928,17 @@ func TestIssue1632(t *testing.T) {
 	if live.Offset != 2 {
 		t.Errorf("live record: got offset %d, want 2", live.Offset)
 	}
+
+	// Producing the record again with a live context must not fail with the
+	// canceled context's error.
+	produceSync(t, cl, canceledRec)
 }
+
+type issue1632Key struct{}
+
+type onBuffered func(*kgo.Record)
+
+func (fn onBuffered) OnProduceRecordBuffered(r *kgo.Record) { fn(r) }
 
 // RecordDeliveryTimeout counts from when a record is buffered, not from the
 // record's Timestamp, which the caller can set to any time. A record that waits

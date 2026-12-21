@@ -577,8 +577,8 @@ func (cl *Client) produce(
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if r.Context == nil {
-		r.Context = ctx
+	if r.Context == nil || r.contextFromProduce {
+		r.Context, r.contextFromProduce = ctx, true
 	}
 	if promise == nil {
 		promise = noPromise
