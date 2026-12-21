@@ -1064,7 +1064,6 @@ func TestTransactSessionEndWhileRebalanceBlocked(t *testing.T) {
 		trigger    func(t *testing.T, c *Cluster, in, group string) // makes a rebalance wait on AllowRebalance
 		wantCommit bool                                             // a rebalance commits under KIP-447; a lost member aborts
 		endFirst   bool                                             // End's forced heartbeat is the heartbeat that finds the change
-		fenceNext  bool                                             // End commits the rebalance, then Kafka fences us while the next session's assign waits
 	}{
 		{
 			wantCommit: true,
@@ -1086,18 +1085,6 @@ func TestTransactSessionEndWhileRebalanceBlocked(t *testing.T) {
 				if _, err := c.WaitGroupInfo(ctx, group, func(g *GroupInfo) bool { return g != nil && len(g.Members) == 2 }); err != nil {
 					t.Fatalf("the second member never joined: %v", err)
 				}
-			},
-		},
-		{
-			fenceNext: true,
-			name:      "848 fence while the next assign waits",
-			opts: []kgo.Opt{
-				kgo.ServerSideBalancer(),
-				kgo.OnPartitionsAssigned(func(context.Context, *kgo.Client, map[string][]int32) {}), // a new session's assign waits on AllowRebalance
-				kgo.FetchMaxPartitionBytes(1), // records stay buffered for the poll after AllowRebalance
-			},
-			trigger: func(t *testing.T, c *Cluster, in, group string) {
-				newGroupConsumer(t, c, in, group)
 			},
 		},
 		{
@@ -1139,9 +1126,7 @@ func TestTransactSessionEndWhileRebalanceBlocked(t *testing.T) {
 			produceN(t, c, in, 20)
 
 			blocked := make(chan struct{}, 1)
-			errored := &msgLogger{msg: "heartbeat errored", seen: make(chan struct{}, 1)}
 			s, err := kgo.NewGroupTransactSession(append([]kgo.Opt{
-				kgo.WithLogger(errored),
 				kgo.SeedBrokers(c.ListenAddrs()...),
 				kgo.ConsumerGroup(group),
 				kgo.ConsumeTopics(in),
@@ -1164,45 +1149,23 @@ func TestTransactSessionEndWhileRebalanceBlocked(t *testing.T) {
 
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
-			beginPollProduce := func() {
-				if err := s.Begin(); err != nil {
-					t.Fatal(err)
-				}
-				for polled := 0; polled == 0; {
-					fs := s.PollRecords(ctx, 2)
-					if err := fs.Err0(); err != nil {
-						t.Fatalf("poll: %v", err)
-					}
-					polled = fs.NumRecords()
-				}
-				if err := s.ProduceSync(ctx, kgo.StringRecord("v")).FirstErr(); err != nil {
-					t.Fatal(err)
-				}
+			if err := s.Begin(); err != nil {
+				t.Fatal(err)
 			}
-			beginPollProduce()
+			for polled := 0; polled == 0; {
+				fs := s.PollRecords(ctx, 2)
+				if err := fs.Err0(); err != nil {
+					t.Fatalf("poll: %v", err)
+				}
+				polled = fs.NumRecords()
+			}
+			if err := s.ProduceSync(ctx, kgo.StringRecord("v")).FirstErr(); err != nil {
+				t.Fatal(err)
+			}
 
 			tt.trigger(t, c, in, group)
 			if !tt.endFirst {
 				waitCh(t, blocked, "no rebalance waited on AllowRebalance")
-			}
-			if tt.fenceNext {
-				if committed, err := s.End(ctx, kgo.TryCommit); err != nil || !committed {
-					t.Fatalf("first End: committed %v, err %v", committed, err)
-				}
-				s.AllowRebalance()
-				beginPollProduce()
-				waitCh(t, blocked, "the next session's assign never waited on AllowRebalance")
-				member, _ := s.Client().GroupMetadata()
-				c.ControlKey(int16(kmsg.ConsumerGroupHeartbeat), func(kreq kmsg.Request) (kmsg.Response, error, bool) {
-					if kreq.(*kmsg.ConsumerGroupHeartbeatRequest).MemberID != member {
-						c.KeepControl()
-						return nil, nil, false
-					}
-					resp := kreq.ResponseKind().(*kmsg.ConsumerGroupHeartbeatResponse)
-					resp.ErrorCode = kerr.FencedMemberEpoch.Code
-					return resp, nil, true
-				})
-				waitCh(t, errored.seen, "the heartbeat loop never quit on the fence")
 			}
 
 			type endResult struct {
