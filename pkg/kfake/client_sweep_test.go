@@ -106,6 +106,11 @@ func TestAuditAddPartitionsVerifyOnlyNotPinnedToV3(t *testing.T) {
 	}
 }
 
+// Counts calls of OnClientClosed.
+type closedHook struct{ atomic.Int32 }
+
+func (h *closedHook) OnClientClosed(*kgo.Client) { h.Add(1) }
+
 // On Close, the client must deliver exactly one PushTelemetry with
 // Terminating=true (KIP-714) before connections die. Before the fix, two
 // defects each independently broke this: close() selected on the
@@ -150,7 +155,23 @@ func TestAuditCloseSendsTerminatingTelemetryPush(t *testing.T) {
 		},
 	})
 
-	cl := newPlainClient(t, c)
+	// We answer the request that ends the fetch session only once the push
+	// arrives: Close must send both at the same time.
+	var together atomic.Bool
+	c.ControlKey(int16(kmsg.Fetch), func(kreq kmsg.Request) (kmsg.Response, error, bool) {
+		c.KeepControl()
+		if kreq.(*kmsg.FetchRequest).SessionEpoch == -1 {
+			c.SleepControl(func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+				defer cancel()
+				together.Store(termPushes.Wait(ctx, 1) == nil)
+			})
+		}
+		return nil, nil, false
+	})
+
+	closed := new(closedHook)
+	cl := newPlainClient(t, c, kgo.ConsumeTopics("t"), kgo.WithHooks(closed))
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
@@ -173,6 +194,13 @@ func TestAuditCloseSendsTerminatingTelemetryPush(t *testing.T) {
 	waitHits(t, termPushes, 1, "no terminating telemetry push was delivered during Close")
 	if n := termPushes.Hits(); n != 1 {
 		t.Errorf("got %d terminating pushes, want exactly 1", n)
+	}
+	cl.Close()
+	if n := closed.Load(); n != 1 {
+		t.Errorf("two Closes called OnClientClosed %d times, want 1", n)
+	}
+	if !together.Load() {
+		t.Error("the terminating push waited for the fetch session to end")
 	}
 	if !withMetrics.Load() {
 		t.Error("the terminating push carried no producer metrics")

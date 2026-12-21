@@ -1395,19 +1395,28 @@ func (cl *Client) CloseAllowingRebalance() {
 //
 // If you are using static membership, Close does not send a leave group
 // request, except for one specific case noted in the [InstanceID] docs.
+//
+// Do not rely on Close to stop calls to your logger, hooks, and promises:
+// Close does not wait for every goroutine to exit, so the client can still call
+// your logger, hooks, and promises for a short time after Close returns.
 func (cl *Client) Close() {
 	cl.close(cl.ctx)
 }
 
 func (cl *Client) close(ctx context.Context) (rerr error) {
-	defer cl.cfg.hooks.each(func(h Hook) {
-		if h, ok := h.(HookClientClosed); ok {
-			h.OnClientClosed(cl)
+	first := !cl.consumer.kill.Swap(true)
+	defer func() {
+		if !first {
+			return
 		}
-	})
+		cl.cfg.hooks.each(func(h Hook) {
+			if h, ok := h.(HookClientClosed); ok {
+				h.OnClientClosed(cl)
+			}
+		})
+	}()
 
 	c := &cl.consumer
-	c.kill.Store(true)
 	if c.g != nil || c.s != nil {
 		rerr = cl.LeaveGroupContext(ctx)
 		if c.g != nil {
@@ -1430,35 +1439,35 @@ func (cl *Client) close(ctx context.Context) (rerr error) {
 	// the leave sequence before we proceed. For direct consumers,
 	// assignPartitions above is synchronous.
 
-	sessCloseCtx, sessCloseCancel := context.WithTimeout(ctx, time.Second)
+	// We end our fetch sessions and send a final Terminating=true metrics
+	// push at the same time, with one 1s limit for both. Both must happen
+	// BEFORE we cancel the client context: the entire request path (the
+	// dial and the broker connection write/read loops) aborts requests
+	// once cl.ctx is dead, so a terminating push started after cancelation
+	// could never be delivered. The metrics loop cancels metrics.ctx when
+	// it exits; a client with metrics disabled, unsupported, or never
+	// observed does not wait for the push.
+	lastCtx, lastCancel := context.WithTimeout(ctx, time.Second)
 	var kills []*respWaiter
 	cl.allSources(func(s *source) {
 		if s.session.id != 0 {
-			if w := s.killSessionOnClose(sessCloseCtx); w != nil {
+			if w := s.killSessionOnClose(lastCtx); w != nil {
 				kills = append(kills, w)
 			}
 		}
 	})
+	// The push does not depend on the fetches above, so we start it before
+	// waiting on them, and both share the 1s limit.
+	cl.metrics.quit()
 	for _, w := range kills {
 		w.wait()
 	}
-	sessCloseCancel()
-
-	// Tell the metrics loop to send its final Terminating=true push and
-	// give it 1s to do so. This must happen BEFORE we cancel the client
-	// context: the entire request path (the dial and the broker connection
-	// write/read loops) aborts requests once cl.ctx is dead, so a terminating
-	// push started after cancelation could never be delivered. The metrics
-	// loop cancels metrics.ctx when it exits; clients with metrics
-	// disabled, unsupported, or never observed pass through instantly.
-	cl.metrics.quit()
-	after := time.NewTimer(time.Second)
 	select {
 	case <-cl.metrics.ctx.Done():
-		after.Stop()
-	case <-after.C:
+	case <-lastCtx.Done():
 		cl.metrics.ctxCancel()
 	}
+	lastCancel()
 
 	// Now we kill the client context and all brokers, ensuring all
 	// requests fail. This will finish all producer callbacks and

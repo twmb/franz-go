@@ -65,6 +65,7 @@ type RWMutex struct {
 	mu           Mutex
 	gate         chan struct{}
 	readerCount  int
+	writing      bool // a writer has the lock or is waiting for readers; guarded by mu
 	writerSignal chan struct{}
 }
 
@@ -88,15 +89,13 @@ func (rw *RWMutex) RLock() {
 
 func (rw *RWMutex) TryRLock() bool {
 	rw.init()
-	select {
-	case <-rw.gate:
-	default:
+	// The gate can be empty because of a reader, so we check `writing`.
+	rw.mu.Lock()
+	defer rw.mu.Unlock()
+	if rw.writing {
 		return false
 	}
-	rw.mu.Lock()
 	rw.readerCount++
-	rw.mu.Unlock()
-	rw.gate <- struct{}{}
 	return true
 }
 
@@ -119,11 +118,12 @@ func (rw *RWMutex) RUnlock() {
 func (rw *RWMutex) Lock() {
 	rw.init()
 	<-rw.gate
+	rw.mu.Lock()
+	rw.writing = true
 	select {
 	case <-rw.writerSignal:
 	default:
 	}
-	rw.mu.Lock()
 	if rw.readerCount > 0 {
 		rw.mu.Unlock()
 		<-rw.writerSignal
@@ -139,21 +139,20 @@ func (rw *RWMutex) TryLock() bool {
 	default:
 		return false
 	}
-	select {
-	case <-rw.writerSignal:
-	default:
-	}
 	rw.mu.Lock()
+	defer rw.mu.Unlock()
 	if rw.readerCount > 0 {
-		rw.mu.Unlock()
 		rw.gate <- struct{}{}
 		return false
 	}
-	rw.mu.Unlock()
+	rw.writing = true
 	return true
 }
 
 func (rw *RWMutex) Unlock() {
+	rw.mu.Lock()
+	rw.writing = false
+	rw.mu.Unlock()
 	select {
 	case rw.gate <- struct{}{}:
 	default:
