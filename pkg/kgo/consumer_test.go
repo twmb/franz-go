@@ -1391,3 +1391,24 @@ func TestMetadataErrReachesPolls(t *testing.T) {
 		})
 	}
 }
+
+// Ensure guardSessionChange starts a session only while the client is open.
+func TestGuardSessionChangeAfterClose(t *testing.T) {
+	for _, closing := range []bool{false, true} {
+		cl, err := NewClient(SeedBrokers("127.0.0.1:1"), ConsumeTopics("t"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := &cl.consumer
+		tps := newTopicsPartitions()
+		tps.storeTopics([]string{"t"})
+		c.kill.Store(closing)
+		started := c.guardSessionChange(tps) != noConsumerSession
+		c.sessionChangeMu.Unlock()
+		if started == closing {
+			t.Errorf("closing %v: started a session %v", closing, started)
+		}
+		c.kill.Store(false)
+		cl.Close()
+	}
+}

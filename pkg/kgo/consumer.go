@@ -2033,7 +2033,7 @@ func (c *consumer) loadSession() *consumerSession {
 }
 
 // Guards against a session being stopped, and must be paired with an unguard.
-// This returns a new session if there was no session.
+// This returns a new session if there was no session, unless Close has begun.
 //
 // The purpose of this function is when performing additive-only changes to an
 // existing session, because additive-only changes can avoid killing a running
@@ -2042,7 +2042,10 @@ func (c *consumer) guardSessionChange(tps *topicsPartitions) *consumerSession {
 	c.sessionChangeMu.Lock()
 
 	session := c.loadSession()
-	if session == noConsumerSession {
+	// Once Close has begun, we start no session: Close already stopped the
+	// sessions, and a new session's buffered fetch is never polled, so its
+	// manageFetchConcurrency would never exit.
+	if session == noConsumerSession && !c.kill.Load() {
 		// If there is no session, we simply store one. This is fine;
 		// sources will be able to begin a fetch loop, but they will
 		// have no cursors to consume yet.
