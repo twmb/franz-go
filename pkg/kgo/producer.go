@@ -419,67 +419,16 @@ func (cl *Client) ProduceSync(ctx context.Context, rs ...*Record) ProduceResults
 
 	wg.Add(len(rs))
 
-	// After each Produce call for a known topic, the record's Partition
-	// field is already set (see bufferRecord), allowing us to collect
-	// which recBufs to unlinger without a second pass over the records.
-	// We use a [16] base array to avoid heap allocation in the common
-	// case, and linear dedup since the number of unique partitions is
-	// typically small.
-	//
-	// We load partition data BEFORE calling Produce to avoid a data
-	// race on r.Partition. If partitions exist before Produce,
-	// partitionsForTopicProduce will also see them (partition counts
-	// are monotonically increasing) and will partition the record
-	// synchronously in bufferRecord, making r.Partition safe to read
-	// after Produce returns. If pd is nil, we never read r.Partition,
-	// avoiding a race with the metadata goroutine which partitions
-	// unknownTopics records asynchronously.
+	// After producing every record, we unlinger each recBuf that produce
+	// returned. produce returns nil for a record that waits for its topic,
+	// because the metadata goroutine buffers that record later.
 	var (
-		buf      [16]*recBuf
+		buf      [16]*recBuf // avoids a heap allocation in the common case
 		unlinger = buf[:0]
-		topics   topicsPartitionsData
-
-		lastTopic string
-		lastPD    *topicPartitionsData
 	)
-	if cl.cfg.linger > 0 {
-		topics = cl.producer.topics.load()
-	}
-
 	for _, r := range rs {
-		var pd *topicPartitionsData
-		if topics != nil {
-			if r.Topic == "" || cl.cfg.defaultProduceTopicAlways {
-				r.Topic = cl.cfg.defaultProduceTopic
-			}
-			if r.Topic == lastTopic {
-				pd = lastPD
-			} else if parts, ok := topics[r.Topic]; ok {
-				if v := parts.load(); len(v.partitions) > 0 {
-					pd = v
-				}
-				lastTopic = r.Topic
-				lastPD = pd
-			}
-		}
-
-		cl.Produce(ctx, r, promise)
-
-		if pd == nil {
-			continue
-		}
-		if r.Partition < 0 || int(r.Partition) >= len(pd.partitions) {
-			continue
-		}
-		rb := pd.partitions[r.Partition].records
-		var seen bool
-		for _, have := range unlinger {
-			if have == rb {
-				seen = true
-				break
-			}
-		}
-		if !seen {
+		rb := cl.produce(ctx, r, promise, true)
+		if rb != nil && cl.cfg.linger > 0 && !slices.Contains(unlinger, rb) {
 			unlinger = append(unlinger, rb)
 		}
 	}
@@ -587,7 +536,8 @@ func (cl *Client) TryProduce(
 // If the topic field is empty, the client will use the DefaultProduceTopic; if
 // that is also empty, the record is failed immediately. If the record is too
 // large to fit in a batch on its own in a produce request, the record will be
-// failed immediately with kerr.MessageTooLarge.
+// failed immediately with kerr.MessageTooLarge. If ctx is already canceled or
+// expired, the record is failed immediately with the context's error.
 //
 // If the client is configured to automatically flush and the client currently has
 // the configured maximum amount of records buffered, Produce will block. The
@@ -623,12 +573,12 @@ func (cl *Client) produce(
 	r *Record,
 	promise func(*Record, error),
 	block bool,
-) {
+) *recBuf {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if r.Context == nil {
-		r.Context = ctx
+	if r.Context == nil || r.contextFromProduce {
+		r.Context, r.contextFromProduce = ctx, true
 	}
 	if promise == nil {
 		promise = noPromise
@@ -656,15 +606,15 @@ func (cl *Client) produce(
 	// We can now fail the rec after the buffered hook.
 	if r.Topic == "" {
 		p.promiseRecordBeforeBuf(promisedRec{ctx, promise, r}, errNoTopic)
-		return
+		return nil
 	}
 	if len(r.Topic) > maxTopicLen {
 		p.promiseRecordBeforeBuf(promisedRec{ctx, promise, r}, fmt.Errorf("invalid long topic name of (len %d) greater than max allowed %d", len(r.Topic), maxTopicLen))
-		return
+		return nil
 	}
 	if cl.cfg.txnID != nil && !p.producingTxn.Load() {
 		p.promiseRecordBeforeBuf(promisedRec{ctx, promise, r}, errNotInTransaction)
-		return
+		return nil
 	}
 
 	// A record larger than any request we write can never be sent, and
@@ -676,7 +626,12 @@ func (cl *Client) produce(
 			promisedRec{ctx, promise, r},
 			fmt.Errorf("%w (uncompressed_bytes=%d)", kerr.MessageTooLarge, userSize),
 		)
-		return
+		return nil
+	}
+
+	if err := ctx.Err(); err != nil {
+		p.promiseRecordBeforeBuf(promisedRec{ctx, promise, r}, err)
+		return nil
 	}
 
 	// We have to grab the produce lock to check if this record will exceed
@@ -689,7 +644,7 @@ func (cl *Client) produce(
 		if !block || cl.cfg.manualFlushing {
 			p.mu.Unlock()
 			p.promiseRecordBeforeBuf(promisedRec{ctx, promise, r}, ErrMaxBuffered)
-			return
+			return nil
 		}
 
 		// Before we potentially unlinger, add that we are blocked to
@@ -766,11 +721,11 @@ func (cl *Client) produce(
 		case <-cl.ctx.Done():
 			drainBuffered(ErrClientClosed)
 			cl.cfg.logger.Log(LogLevelDebug, "client ctx canceled while blocked in Produce, returning")
-			return
+			return nil
 		case <-ctx.Done():
 			drainBuffered(ctx.Err())
 			cl.cfg.logger.Log(LogLevelDebug, "produce ctx canceled while blocked in Produce, returning")
-			return
+			return nil
 		}
 	}
 	p.bufferedRecords++
@@ -787,7 +742,7 @@ func (cl *Client) produce(
 		p.producedInTxn.Store(true)
 	}
 
-	cl.loadPartsAndPartition(promisedRec{ctx, promise, r})
+	return cl.loadPartsAndPartition(promisedRec{ctx, promise, r})
 }
 
 type batchPromise struct {
@@ -938,21 +893,23 @@ func (cl *Client) finishRecordPromise(pr promisedRec, err error, beforeBuffering
 	return broadcast
 }
 
-// loadPartsAndPartition loads the partitions for a topic and produce to them.
+// loadPartsAndPartition loads the partitions for a topic and partitions the
+// record.
 // If the topic does not currently exist, the record is buffered in
 // unknownTopics for a metadata update to deal with.
-func (cl *Client) loadPartsAndPartition(pr promisedRec) {
+func (cl *Client) loadPartsAndPartition(pr promisedRec) *recBuf {
 	parts, partsData := cl.partitionsForTopicProduce(pr)
 	if parts == nil { // saved in unknownTopics
-		return
+		return nil
 	}
-	cl.doPartition(parts, partsData, pr)
+	return cl.doPartition(parts, partsData, pr)
 }
 
-func (cl *Client) doPartition(parts *topicPartitions, partsData *topicPartitionsData, pr promisedRec) {
+// doPartition returns the buffer that the record went to, if it reached one.
+func (cl *Client) doPartition(parts *topicPartitions, partsData *topicPartitionsData, pr promisedRec) *recBuf {
 	if partsData.loadErr != nil && !kerr.IsRetriable(partsData.loadErr) {
 		cl.producer.promiseRecord(pr, partsData.loadErr)
-		return
+		return nil
 	}
 
 	parts.partsMu.Lock()
@@ -996,7 +953,7 @@ func (cl *Client) doPartition(parts *topicPartitions, partsData *topicPartitions
 	if len(mapping) == 0 {
 		parts.partsMu.Unlock()
 		cl.producer.promiseRecord(pr, errors.New("unable to partition record due to no usable partitions"))
-		return
+		return nil
 	}
 
 	var pick int
@@ -1013,7 +970,7 @@ func (cl *Client) doPartition(parts *topicPartitions, partsData *topicPartitions
 	if pick < 0 || pick >= len(mapping) {
 		parts.partsMu.Unlock()
 		cl.producer.promiseRecord(pr, fmt.Errorf("invalid record partitioning choice of %d from %d available", pick, len(mapping)))
-		return
+		return nil
 	}
 
 	partition := mapping[pick]
@@ -1026,7 +983,7 @@ func (cl *Client) doPartition(parts *topicPartitions, partsData *topicPartitions
 	if onNewBatch == nil {
 		parts.partsMu.Unlock()
 		partition.records.bufferRecord(pr, false)
-		return
+		return partition.records
 	}
 	defer parts.partsMu.Unlock()
 	processed := partition.records.bufferRecord(pr, true) // KIP-480
@@ -1042,11 +999,12 @@ func (cl *Client) doPartition(parts *topicPartitions, partsData *topicPartitions
 
 		if pick < 0 || pick >= len(mapping) {
 			cl.producer.promiseRecord(pr, fmt.Errorf("invalid record partitioning choice of %d from %d available", pick, len(mapping)))
-			return
+			return nil
 		}
 		partition = mapping[pick]
 		partition.records.bufferRecord(pr, false) // KIP-480
 	}
+	return partition.records
 }
 
 // ProducerID returns, loading if necessary, the current producer ID and epoch.

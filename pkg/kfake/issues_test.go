@@ -6839,3 +6839,94 @@ func TestClassicJoinRebalanceInProgressRejoins(t *testing.T) {
 		t.Errorf("OnPartitionsLost ran %d time(s), want 0", n)
 	}
 }
+
+// A record produced with an already canceled context is failed rather than
+// buffered, even while an earlier batch for its partition is in flight.
+func TestIssue1632(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, NumBrokers(1), SeedTopics(1, "foo"))
+	// The hook replaces Context, as kotel does.
+	cl := newPlainClient(t, c, kgo.DefaultProduceTopic("foo"), kgo.ProducerLinger(0),
+		kgo.WithHooks(onBuffered(func(r *kgo.Record) { r.Context = context.WithValue(r.Context, issue1632Key{}, true) })))
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	canceled, cancelNow := context.WithCancel(ctx)
+	cancelNow()
+
+	// We send a second batch behind an unanswered one only after the
+	// partition's first success.
+	produceSync(t, cl, kgo.StringRecord("warm"))
+
+	inflight, release := make(chan struct{}), make(chan struct{})
+	c.ControlKey(int16(kmsg.Produce), func(kmsg.Request) (kmsg.Response, error, bool) {
+		c.DropControl()
+		close(inflight)
+		c.SleepControl(func() { <-release })
+		return nil, nil, false
+	})
+
+	cl.Produce(ctx, kgo.StringRecord("first"), nil)
+	select {
+	case <-inflight:
+	case <-ctx.Done():
+		t.Fatal("the first record did not reach the broker")
+	}
+
+	var canceledErr error
+	canceledRec := kgo.StringRecord("canceled")
+	cl.Produce(canceled, canceledRec, func(_ *kgo.Record, err error) { canceledErr = err })
+	if n := cl.BufferedProduceRecords(); n != 1 {
+		t.Errorf("%d records are buffered after the canceled Produce, want only the first", n)
+	}
+	live := kgo.StringRecord("live")
+	cl.Produce(ctx, live, nil)
+
+	close(release)
+	if err := cl.Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(canceledErr, context.Canceled) {
+		t.Errorf("canceled record: got err %v, want %v", canceledErr, context.Canceled)
+	}
+	if live.Offset != 2 {
+		t.Errorf("live record: got offset %d, want 2", live.Offset)
+	}
+
+	// Producing the record again with a live context must not fail with the
+	// canceled context's error.
+	produceSync(t, cl, canceledRec)
+}
+
+type issue1632Key struct{}
+
+type onBuffered func(*kgo.Record)
+
+func (fn onBuffered) OnProduceRecordBuffered(r *kgo.Record) { fn(r) }
+
+// RecordDeliveryTimeout counts from when a record is buffered, not from the
+// record's Timestamp, which the caller can set to any time. A record that waits
+// longer than the timeout fails.
+func TestRecordDeliveryTimeoutFromBuffering(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var stack VirtualNetwork
+		c := newCluster(t, NumBrokers(1), Ports(19633), ListenFn(stack.Listen), SeedTopics(1, "foo"))
+		cl := newPlainClient(t, c,
+			kgo.Dialer(stack.DialContext),
+			kgo.DefaultProduceTopic("foo"),
+			kgo.RecordDeliveryTimeout(time.Second),
+			kgo.MetadataMinAge(10*time.Millisecond),
+			kgo.RetryBackoffFn(func(int) time.Duration { return 10 * time.Millisecond }),
+		)
+
+		old := kgo.StringRecord("old")
+		old.Timestamp = time.Now().Add(-time.Hour)
+		produceSync(t, cl, old)
+
+		c.Fault(Fault{Keys: []kmsg.Key{kmsg.Produce}, Err: kerr.NotLeaderForPartition, Count: -1})
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := cl.ProduceSync(ctx, kgo.StringRecord("waits")).FirstErr(); !errors.Is(err, kgo.ErrRecordTimeout) {
+			t.Errorf("record that waits: got err %v, want %v", err, kgo.ErrRecordTimeout)
+		}
+	})
+}

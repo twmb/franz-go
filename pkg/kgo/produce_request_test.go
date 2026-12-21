@@ -293,13 +293,15 @@ func TestIssue831(t *testing.T) {
 	)
 	defer cl.Close()
 
+	// The first record to finish cancels the rest, which are waiting for
+	// the space that record frees.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	var wg sync.WaitGroup
 	for range 500 {
-		ctx, cancel := context.WithCancel(context.Background())
-		cancel()
-
 		wg.Add(1)
 		go cl.Produce(ctx, &Record{Value: []byte("foo")}, func(*Record, error) {
+			cancel()
 			wg.Done()
 		})
 	}

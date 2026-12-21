@@ -157,6 +157,10 @@ type Record struct {
 	// before the record is unbuffered.
 	Attrs RecordAttrs
 
+	// Whether Produce set Context because Context was nil. Produce sets
+	// Context again on the record's next produce only if this is true.
+	contextFromProduce bool
+
 	// ProducerEpoch is the producer epoch of this message if it was
 	// produced with a producer ID. An epoch and ID of 0 means it was not.
 	//

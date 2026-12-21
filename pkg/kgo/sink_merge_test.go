@@ -23,6 +23,7 @@ func mergeHarness(t *testing.T, codec CompressionCodec, limit int32, n int, rand
 	t.Helper()
 	cl, s, r := sinkHarness(t)
 	cl.cfg.streamCompression = true
+	cl.cfg.recordTimeout = time.Hour // so each batch has a buffered time
 	cl.cfg.compressor, _ = DefaultCompressor(codec)
 	r.maxRecordBatchBytes = limit
 	rng := rand.New(rand.NewSource(1))
@@ -131,6 +132,9 @@ func TestMergeBacklog(t *testing.T) {
 					s.mergeBacklogs()
 					b := r.batches[0]
 					got = append(got, verifyBatch(t, r, b)...)
+					if b.isTimedOut(time.Hour) {
+						t.Fatal("a merged batch lost the time its source batch was buffered")
+					}
 					if b.stream != nil {
 						merged++
 					}
