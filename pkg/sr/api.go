@@ -1,6 +1,7 @@
 package sr
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"net/url"
@@ -766,18 +767,24 @@ func (cl *Client) SetCompatibility(ctx context.Context, compat SetCompatibility,
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			// The pointers in compat are shared with the caller and
+			// with the other subjects. We clear them in our copy so
+			// that decoding the response does not write through them.
+			// If the response omits one, the result has the one sent.
 			c := compat
-			err := cl.put(ctx, pathConfig(subject), c, &c)
+			c.DefaultMetadata, c.OverrideMetadata = nil, nil
+			c.DefaultRuleSet, c.OverrideRuleSet = nil, nil
+			err := cl.put(ctx, pathConfig(subject), compat, &c)
 			results[slot] = CompatibilityResult{
 				Subject:          subject,
 				Level:            c.Level,
 				Alias:            c.Alias,
 				Normalize:        c.Normalize,
 				Group:            c.Group,
-				DefaultMetadata:  c.DefaultMetadata,
-				OverrideMetadata: c.OverrideMetadata,
-				DefaultRuleSet:   c.DefaultRuleSet,
-				OverrideRuleSet:  c.OverrideRuleSet,
+				DefaultMetadata:  cmp.Or(c.DefaultMetadata, compat.DefaultMetadata),
+				OverrideMetadata: cmp.Or(c.OverrideMetadata, compat.OverrideMetadata),
+				DefaultRuleSet:   cmp.Or(c.DefaultRuleSet, compat.DefaultRuleSet),
+				OverrideRuleSet:  cmp.Or(c.OverrideRuleSet, compat.OverrideRuleSet),
 				Err:              err,
 			}
 		}()

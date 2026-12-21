@@ -692,6 +692,79 @@ func TestCreateSchemaWithContext(t *testing.T) {
 	}
 }
 
+func TestSetCompatibilitySharedConfig(t *testing.T) {
+	config := func(owner string) SetCompatibility {
+		meta := func() *SchemaMetadata {
+			return &SchemaMetadata{Properties: map[string]string{"owner": owner}}
+		}
+		rules := func() *SchemaRuleSet {
+			return &SchemaRuleSet{DomainRules: []SchemaRule{{Name: owner, Mode: SchemaRuleModeWrite}}}
+		}
+		return SetCompatibility{
+			Level:            CompatFull,
+			DefaultMetadata:  meta(),
+			OverrideMetadata: meta(),
+			DefaultRuleSet:   rules(),
+			OverrideRuleSet:  rules(),
+		}
+	}
+
+	toJSON := func(c SetCompatibility) string {
+		b, err := json.Marshal(c)
+		if err != nil {
+			t.Errorf("unable to marshal config: %v", err)
+		}
+		return string(b)
+	}
+
+	// The registry replies with a config that differs per subject, or, for
+	// "omits", with only the level.
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		subject := strings.TrimPrefix(r.URL.Path, "/config/")
+		var sent SetCompatibility
+		if err := json.NewDecoder(r.Body).Decode(&sent); err != nil {
+			t.Errorf("%s: unable to decode request: %v", subject, err)
+		}
+		if got, want := toJSON(sent), toJSON(config("caller")); got != want {
+			t.Errorf("%s: sent %s, want %s", subject, got, want)
+		}
+		if subject == "omits" {
+			w.Write([]byte(`{"compatibility":"FULL"}`))
+			return
+		}
+		json.NewEncoder(w).Encode(config(subject))
+	}))
+	defer ts.Close()
+
+	c, err := NewClient(URLs(ts.URL))
+	if err != nil {
+		t.Fatalf("unable to create client: %v", err)
+	}
+
+	in := config("caller")
+	results := c.SetCompatibility(context.Background(), in, "foo", "bar", "omits")
+	if got, want := toJSON(in), toJSON(config("caller")); got != want {
+		t.Errorf("the caller's config changed: got %s, want %s", got, want)
+	}
+	for i, owner := range []string{"foo", "bar", "caller"} {
+		r := results[i]
+		if r.Err != nil {
+			t.Errorf("%s: unexpected error: %v", r.Subject, r.Err)
+			continue
+		}
+		got := toJSON(SetCompatibility{
+			Level:            r.Level,
+			DefaultMetadata:  r.DefaultMetadata,
+			OverrideMetadata: r.OverrideMetadata,
+			DefaultRuleSet:   r.DefaultRuleSet,
+			OverrideRuleSet:  r.OverrideRuleSet,
+		})
+		if want := toJSON(config(owner)); got != want {
+			t.Errorf("%s: got %s, want %s", r.Subject, got, want)
+		}
+	}
+}
+
 func TestCommSubjectSchemasDuplicates(t *testing.T) {
 	a := SubjectSchema{Subject: "a", Version: 1, ID: 1}
 	b := SubjectSchema{Subject: "b", Version: 1, ID: 2}
