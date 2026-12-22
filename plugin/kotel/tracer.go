@@ -257,10 +257,10 @@ func (t *Tracer) OnProduceRecordBuffered(r *kgo.Record) {
 func (t *Tracer) OnProduceRecordUnbuffered(r *kgo.Record, err error) {
 	span := trace.SpanFromContext(r.Context)
 	defer span.End()
-	span.SetAttributes(
-		semconv.MessagingKafkaDestinationPartition(int(r.Partition)),
-		semconv.MessagingKafkaMessageOffsetKey.Int64(r.Offset),
-	)
+	span.SetAttributes(semconv.MessagingKafkaDestinationPartition(int(r.Partition)))
+	if r.Offset >= 0 { // the client sets -1 if the offset is unknown, such as when producing fails
+		span.SetAttributes(semconv.MessagingKafkaMessageOffsetKey.Int64(r.Offset))
+	}
 	if err != nil {
 		span.SetStatus(codes.Error, err.Error())
 		span.RecordError(err)
