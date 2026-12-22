@@ -6,9 +6,12 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/propagation"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	semconv "go.opentelemetry.io/otel/semconv/v1.18.0"
 	"go.opentelemetry.io/otel/trace"
 	tracenoop "go.opentelemetry.io/otel/trace/noop"
@@ -228,4 +231,22 @@ func BenchmarkTracerRecordLifecycle(b *testing.B) {
 			span.End()
 		}
 	})
+}
+
+func TestTracerUnknownOffset(t *testing.T) {
+	sr := tracetest.NewSpanRecorder()
+	tracer := NewTracer(TracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(sr))))
+	for _, offset := range []int64{0, -1} { // kgo sets -1 if producing fails
+		r := &kgo.Record{Topic: "orders", Context: context.Background()}
+		tracer.OnProduceRecordBuffered(r)
+		r.Partition, r.Offset = 3, offset
+		tracer.OnProduceRecordUnbuffered(r, nil)
+	}
+
+	spans := sr.Ended()
+	require.Len(t, spans, 2)
+	partition, offset := semconv.MessagingKafkaDestinationPartition(3), semconv.MessagingKafkaMessageOffsetKey
+	assert.Subset(t, spans[0].Attributes(), []attribute.KeyValue{partition, offset.Int64(0)})
+	assert.Contains(t, spans[1].Attributes(), partition)
+	assert.NotContains(t, spans[1].Attributes(), offset.Int64(-1))
 }
