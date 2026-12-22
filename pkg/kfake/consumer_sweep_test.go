@@ -543,6 +543,7 @@ func TestAuditUncommitOrigins(t *testing.T) {
 			return fetched, nil
 		}
 	}
+	kept := map[string]map[int32]kgo.Offset{topic: {0: kgo.NewOffset().At(5)}} // an AdjustFetchOffsetsFn returns this and keeps it
 	for _, tt := range []struct {
 		name  string
 		reset kgo.Offset
@@ -634,12 +635,17 @@ func TestAuditUncommitOrigins(t *testing.T) {
 			consumeN(t, cl, msgs-7, 8*time.Second) // from 7, the seek, not the start
 		}, msgs, 7, none, 7, msgs},
 
-		{"SetOffsets in OnPartitionsAssigned, over a commit", start, 0, func(t *testing.T, c *Cluster) {
+		{"SetOffsets in OnPartitionsAssigned, over a commit and the fn", start, 0, func(t *testing.T, c *Cluster) {
 			commitOffset(t, c, group, topic, 3)
 		}, func(cl *kgo.Client) {
 			cl.SetOffsets(map[string]map[int32]kgo.EpochOffset{topic: {0: {Epoch: -1, Offset: 7}}})
-		}, nil, func(t *testing.T, cl *kgo.Client) {
-			consumeN(t, cl, msgs-7, 8*time.Second) // from 7, the seek, not the commit
+		}, func(context.Context, map[string]map[int32]kgo.Offset) (map[string]map[int32]kgo.Offset, error) {
+			return kept, nil
+		}, func(t *testing.T, cl *kgo.Client) {
+			consumeN(t, cl, msgs-7, 8*time.Second) // from 7, the seek, not the commit nor the fn's 5
+			if got, want := kept[topic][0], kgo.NewOffset().At(5); got != want {
+				t.Errorf("BUG REPRODUCED: the map the fn returned was changed to %v, want %v", got, want)
+			}
 		}, msgs, 7, 3, 7, msgs},
 
 		{"a mark before the first poll", start, kmsg.ListOffsets, nil, nil, nil, func(t *testing.T, cl *kgo.Client) {
