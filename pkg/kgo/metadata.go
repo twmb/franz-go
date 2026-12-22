@@ -77,25 +77,16 @@ func (cl *Client) PartitionLeader(topic string, partition int32) (leader, leader
 		return -1, -1, errors.New("invalid negative partition")
 	}
 
-	var t *topicPartitions
-
-	m := cl.producer.topics.load()
-	if len(m) > 0 {
-		t = m[topic]
+	t := cl.producer.topics.load()[topic]
+	if t == nil || len(t.load().partitions) == 0 {
+		// Producing to a topic for the first time stores the topic
+		// before metadata loads it, and we may already consume it.
+		if consuming := cl.consumer.tps().load()[topic]; consuming != nil {
+			t = consuming
+		}
 	}
 	if t == nil {
-		if cl.consumer.g != nil {
-			if m = cl.consumer.g.tps.load(); len(m) > 0 {
-				t = m[topic]
-			}
-		} else if cl.consumer.d != nil {
-			if m = cl.consumer.d.tps.load(); len(m) > 0 {
-				t = m[topic]
-			}
-		}
-		if t == nil {
-			return -1, -1, nil
-		}
+		return -1, -1, nil
 	}
 
 	tv := t.load()
@@ -103,7 +94,7 @@ func (cl *Client) PartitionLeader(topic string, partition int32) (leader, leader
 		return -1, -1, tv.loadErr
 	}
 	p := tv.partitions[partition]
-	return p.leader, p.leaderEpoch, p.loadErr
+	return max(p.leader, -1), p.leaderEpoch, p.loadErr // a leaderless partition uses a negative seed ID
 }
 
 var noid2t = make(map[[16]byte]string)

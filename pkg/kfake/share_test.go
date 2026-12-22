@@ -143,12 +143,29 @@ func TestShareGroupReject(t *testing.T) {
 			break
 		}
 	}
+	want := c.PartitionInfo("share-reject", 0)
+	if leader, epoch, err := cl1.PartitionLeader("share-reject", 0); leader != want.Leader || epoch != want.Epoch || err != nil {
+		t.Errorf("PartitionLeader: got %d, %d, %v; want %d, %d", leader, epoch, err, want.Leader, want.Epoch)
+	}
 	cl1.Close()
 	t.Logf("consumer 1: rejected %d records", rejected)
 
 	// Consumer 2: should see no records since all were rejected.
 	cl2 := newShareConsumer(t, c, "share-reject", group)
 	verifyZeroRecords(t, cl2, 500*time.Millisecond)
+
+	// Producing to a consumed topic must not hide its leader while the
+	// producer waits for metadata.
+	release := make(chan struct{})
+	defer close(release)
+	c.ControlKey(int16(kmsg.Metadata), func(kmsg.Request) (kmsg.Response, error, bool) {
+		c.SleepControl(func() { <-release })
+		return nil, nil, false
+	})
+	cl2.Produce(ctx, &kgo.Record{Topic: "share-reject"}, nil)
+	if leader, epoch, err := cl2.PartitionLeader("share-reject", 0); leader != want.Leader || epoch != want.Epoch || err != nil {
+		t.Errorf("PartitionLeader after producing: got %d, %d, %v; want %d, %d", leader, epoch, err, want.Leader, want.Epoch)
+	}
 }
 
 // TestShareGroupMaxDeliveryCount verifies that records are archived after

@@ -375,7 +375,8 @@ func proseWorkload(n int) (recs []*kgo.Record, expected map[string][]byte) {
 // on their own. Prose at the slowest zstd level keeps each merge around
 // half a second, so the move lands inside one.
 func TestStreamingCompressionMigration(t *testing.T) {
-	t.Parallel()
+	// Not parallel: the merges take about 5s of CPU under -race, and tests
+	// running at the same time can stretch that past waitCh's 15s.
 	c := newCluster(t, NumBrokers(2), SeedTopics(1, "t"))
 	cl := newPlainClient(t, c,
 		kgo.DefaultProduceTopic("t"),

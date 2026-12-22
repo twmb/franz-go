@@ -2390,6 +2390,12 @@ start:
 		if err != nil {
 			return err
 		}
+		// We write set offsets into offsets below, and the function can
+		// return a map that the caller keeps.
+		offsets = maps.Clone(offsets)
+		for topic, partitions := range offsets {
+			offsets[topic] = maps.Clone(partitions)
+		}
 	}
 
 	// Lock for assign and then updating uncommitted.

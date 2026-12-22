@@ -2051,8 +2051,8 @@ func TestMetadataLeaderNotInBrokers(t *testing.T) {
 			t.Fatalf("record %d went to partition %d, want 1: broker 0 is not in the broker list", i, r.Partition)
 		}
 	}
-	if _, _, err := cl.PartitionLeader("t", 0); !errors.Is(err, kerr.LeaderNotAvailable) {
-		t.Fatalf("partition 0 load error = %v, want LEADER_NOT_AVAILABLE", err)
+	if leader, _, err := cl.PartitionLeader("t", 0); leader != -1 || !errors.Is(err, kerr.LeaderNotAvailable) {
+		t.Fatalf("partition 0 leader = %d, load error = %v; want -1, LEADER_NOT_AVAILABLE", leader, err)
 	}
 }
 
