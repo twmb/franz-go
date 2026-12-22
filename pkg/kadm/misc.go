@@ -44,7 +44,7 @@ type FindCoordinatorResponse struct {
 	Host       string // Host is the host of the coordinator for this key.
 	Port       int32  // Port is the port of the coordinator for this key.
 	Err        error  // Err is any error encountered when requesting the coordinator.
-	ErrMessage string // ErrMessage a potential extra message describing any error.
+	ErrMessage string // ErrMessage is a potential extra message describing any error.
 }
 
 // FindCoordinatorResponses contains responses to finding coordinators for
@@ -555,7 +555,7 @@ type DescribedUserSCRAM struct {
 	User       string     // User is the user this described user credential is for.
 	CredInfos  []CredInfo // CredInfos contains SCRAM mechanisms the user has passwords for.
 	Err        error      // Err is any error encountered when describing the user.
-	ErrMessage string     // ErrMessage a potential extra message describing any error.
+	ErrMessage string     // ErrMessage is a potential extra message describing any error.
 }
 
 // DescribedUserSCRAMs contains described user SCRAM credentials keyed by user.
@@ -673,7 +673,7 @@ type UpsertSCRAM struct {
 type AlteredUserSCRAM struct {
 	User       string // User is the username that was altered.
 	Err        error  // Err is any error encountered when altering the user.
-	ErrMessage string // ErrMessage a potential extra message describing any error.
+	ErrMessage string // ErrMessage is a potential extra message describing any error.
 }
 
 // AlteredUserSCRAMs contains altered user SCRAM credentials keyed by user.
@@ -836,7 +836,7 @@ type ElectLeadersResult struct {
 	Partition  int32           // Partition is the partition this result is for.
 	How        ElectLeadersHow // How is the type of election that was performed.
 	Err        error           // Err is non-nil if electing this partition's leader failed, such as the partition not existing or the preferred leader is not available and you used ElectPreferredReplica.
-	ErrMessage string          // ErrMessage a potential extra message describing any error.
+	ErrMessage string          // ErrMessage is a potential extra message describing any error.
 }
 
 // ElectLeadersResults contains per-topic, per-partition results for an elect
@@ -1018,9 +1018,16 @@ func (cl *Client) OffsetForLeaderEpoch(ctx context.Context, r OffsetForLeaderEpo
 // FeatureUpdate represents a request to update a single feature.
 type FeatureUpdate struct {
 	Feature         string // Feature is the name of the finalized feature to update.
-	MaxVersionLevel int16  // MaxVersionLevel is the new maximum version level for the feature. A value of 0 deletes the feature, which Kafka 3.3+ allows only with UpgradeType 2 or 3.
-	UpgradeType     int8   // UpgradeType determines which type of upgrade: 1 = upgrade only (default), 2 = safe downgrades only (lossless), 3 = unsafe downgrades (lossy). Only used in v1+.
+	MaxVersionLevel int16  // MaxVersionLevel is the new maximum version level for the feature. A value of 0 deletes the feature, which Kafka 3.3+ allows only with FeatureSafeDowngrade or FeatureUnsafeDowngrade.
+	UpgradeType     int8   // UpgradeType is FeatureUpgrade (the default if 0), FeatureSafeDowngrade, or FeatureUnsafeDowngrade. Kafka before 3.3 treats FeatureSafeDowngrade and FeatureUnsafeDowngrade the same.
 }
+
+// The values for FeatureUpdate.UpgradeType.
+const (
+	FeatureUpgrade         int8 = 1 // FeatureUpgrade allows only upgrades.
+	FeatureSafeDowngrade   int8 = 2 // FeatureSafeDowngrade allows only downgrades that lose no metadata.
+	FeatureUnsafeDowngrade int8 = 3 // FeatureUnsafeDowngrade allows downgrades that may lose metadata.
+)
 
 // FeatureUpdateResult contains the result of updating a single feature.
 type FeatureUpdateResult struct {
@@ -1051,10 +1058,10 @@ func (u UpdatedFeatures) Error() error {
 	return nil
 }
 
-// UpdateFeatures updates broker-wide finalized features (KIP-584, Kafka 2.7+).
-//
-// UpgradeType values: 1 = upgrade only (default), 2 = safe downgrades only (lossless),
-// 3 = unsafe downgrades (lossy).
+// UpdateFeatures updates cluster-wide finalized features (KIP-584, Kafka
+// 2.7+). To read the current finalized levels, call ApiVersions, pass Raw() of
+// a broker whose Err is nil to kversion.FromApiVersionsResponse, and call
+// EachFinalizedFeature on the result.
 //
 // If validateOnly is true, the request is validated but not performed.
 // validateOnly is sent only to Kafka 3.3+; older brokers apply the update.
@@ -1074,12 +1081,12 @@ func (cl *Client) UpdateFeatures(ctx context.Context, validateOnly bool, updates
 		reqUpdate.MaxVersionLevel = u.MaxVersionLevel
 		reqUpdate.UpgradeType = u.UpgradeType
 		if reqUpdate.UpgradeType == 0 {
-			reqUpdate.UpgradeType = 1 // Kafka rejects 0
+			reqUpdate.UpgradeType = FeatureUpgrade // Kafka rejects 0
 		}
 		// v0 of UpdateFeatures predates UpgradeType and uses
 		// AllowDowngrade instead. Set it so v0 brokers honor a
 		// requested downgrade/delete.
-		reqUpdate.AllowDowngrade = u.UpgradeType >= 2 || u.MaxVersionLevel < 1
+		reqUpdate.AllowDowngrade = u.UpgradeType >= FeatureSafeDowngrade || u.MaxVersionLevel < 1
 		req.FeatureUpdates = append(req.FeatureUpdates, reqUpdate)
 	}
 
@@ -1117,4 +1124,89 @@ func (cl *Client) UpdateFeatures(ctx context.Context, validateOnly bool, updates
 	}
 
 	return updated, nil
+}
+
+/////////////////////
+// DESCRIBE QUORUM //
+/////////////////////
+
+// QuorumReplica is a voter or an observer of the KRaft metadata log.
+type QuorumReplica struct {
+	NodeID                int32    // NodeID is the node this replica is on.
+	DirectoryID           [16]byte // DirectoryID is the replica's metadata log directory ID, if talking to Kafka 3.9+.
+	LogEndOffset          int64    // LogEndOffset is the replica's last known log end offset, or -1 if unknown.
+	LastFetchTimestamp    int64    // LastFetchTimestamp is the leader's time in millis when the replica last fetched, the current time for the leader, or -1 if unknown.
+	LastCaughtUpTimestamp int64    // LastCaughtUpTimestamp is the leader's time in millis when the replica last caught up to the leader's log end offset, the current time for the leader, or -1 if unknown.
+}
+
+// DescribedQuorum is the state of the KRaft metadata quorum, as reported by
+// the quorum leader.
+type DescribedQuorum struct {
+	LeaderID      int32           // LeaderID is the node ID of the active controller, or -1 if unknown.
+	LeaderEpoch   int32           // LeaderEpoch is the latest known leader epoch.
+	HighWatermark int64           // HighWatermark is the metadata log's high watermark, or -1 if unknown.
+	Voters        []QuorumReplica // Voters are the controllers that vote in leader elections, the leader included.
+	Observers     []QuorumReplica // Observers are the nodes that replicate the metadata log without voting, such as brokers.
+}
+
+// DescribeQuorum describes the KRaft metadata quorum (KIP-595, KIP-836). A
+// ZooKeeper cluster does not support this request, and the client returns an
+// error without sending the request. To tell a ZooKeeper cluster from a KRaft
+// cluster before calling DescribeQuorum, call ApiVersions and check
+// KeyMaxVersion(int16(kmsg.DescribeQuorum)).
+//
+// This may return *AuthError or *ErrAndMessage.
+func (cl *Client) DescribeQuorum(ctx context.Context) (DescribedQuorum, error) {
+	const metaTopic = "__cluster_metadata"
+	req := kmsg.NewPtrDescribeQuorumRequest()
+	rt := kmsg.NewDescribeQuorumRequestTopic()
+	rt.Topic = metaTopic
+	rt.Partitions = append(rt.Partitions, kmsg.NewDescribeQuorumRequestTopicPartition()) // partition 0
+	req.Topics = append(req.Topics, rt)
+
+	resp, err := req.RequestWith(ctx, cl.cl)
+	if err != nil {
+		return DescribedQuorum{}, err
+	}
+	if err := maybeAuthErr(resp.ErrorCode); err != nil {
+		return DescribedQuorum{}, err
+	}
+	if err := kerr.ErrorForCode(resp.ErrorCode); err != nil {
+		return DescribedQuorum{}, &ErrAndMessage{err, unptrStr(resp.ErrorMessage)}
+	}
+
+	replicas := func(rs []kmsg.DescribeQuorumResponseTopicPartitionReplicaState) []QuorumReplica {
+		qs := make([]QuorumReplica, 0, len(rs))
+		for _, r := range rs {
+			qs = append(qs, QuorumReplica{
+				NodeID:                r.ReplicaID,
+				DirectoryID:           r.ReplicaDirectoryID,
+				LogEndOffset:          r.LogEndOffset,
+				LastFetchTimestamp:    r.LastFetchTimestamp,
+				LastCaughtUpTimestamp: r.LastCaughtUpTimestamp,
+			})
+		}
+		return qs
+	}
+	for _, t := range resp.Topics {
+		if t.Topic != metaTopic {
+			continue
+		}
+		for _, p := range t.Partitions {
+			if p.Partition != 0 {
+				continue
+			}
+			if err := kerr.ErrorForCode(p.ErrorCode); err != nil {
+				return DescribedQuorum{}, &ErrAndMessage{err, unptrStr(p.ErrorMessage)}
+			}
+			return DescribedQuorum{
+				LeaderID:      p.LeaderID,
+				LeaderEpoch:   p.LeaderEpoch,
+				HighWatermark: p.HighWatermark,
+				Voters:        replicas(p.CurrentVoters),
+				Observers:     replicas(p.Observers),
+			}, nil
+		}
+	}
+	return DescribedQuorum{}, errors.New("describe quorum response is missing the metadata log partition")
 }
