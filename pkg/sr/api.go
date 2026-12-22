@@ -1,6 +1,7 @@
 package sr
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"net/url"
@@ -682,7 +683,7 @@ const GlobalSubject = ""
 
 // CompatibilityResult is the compatibility level for a subject.
 type CompatibilityResult struct {
-	Subject string `json:"-"` // The subject this compatibility result is for, or empty for the global compatibility..
+	Subject string `json:"-"` // The subject this compatibility result is for, or empty for the global compatibility.
 
 	Level            CompatibilityLevel `json:"compatibilityLevel"` // The subject (or global) compatibility level.
 	Alias            string             `json:"alias"`              // The subject alias, if any.
@@ -766,18 +767,24 @@ func (cl *Client) SetCompatibility(ctx context.Context, compat SetCompatibility,
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			// The pointers in compat are shared with the caller and
+			// with every request, so we decode the response into nil
+			// pointers. The result has the sent value of any field
+			// that the response omits.
 			c := compat
-			err := cl.put(ctx, pathConfig(subject), c, &c)
+			c.DefaultMetadata, c.OverrideMetadata = nil, nil
+			c.DefaultRuleSet, c.OverrideRuleSet = nil, nil
+			err := cl.put(ctx, pathConfig(subject), compat, &c)
 			results[slot] = CompatibilityResult{
 				Subject:          subject,
 				Level:            c.Level,
 				Alias:            c.Alias,
 				Normalize:        c.Normalize,
 				Group:            c.Group,
-				DefaultMetadata:  c.DefaultMetadata,
-				OverrideMetadata: c.OverrideMetadata,
-				DefaultRuleSet:   c.DefaultRuleSet,
-				OverrideRuleSet:  c.OverrideRuleSet,
+				DefaultMetadata:  cmp.Or(c.DefaultMetadata, compat.DefaultMetadata),
+				OverrideMetadata: cmp.Or(c.OverrideMetadata, compat.OverrideMetadata),
+				DefaultRuleSet:   cmp.Or(c.DefaultRuleSet, compat.DefaultRuleSet),
+				OverrideRuleSet:  cmp.Or(c.OverrideRuleSet, compat.OverrideRuleSet),
 				Err:              err,
 			}
 		}()

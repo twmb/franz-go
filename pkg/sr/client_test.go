@@ -55,6 +55,10 @@ func TestSchemaRegistryAPI(t *testing.T) {
 				default:
 					output = CompatibilityResult{Subject: dummySchema.Subject, Level: CompatFull}
 				}
+			case "/config/bar":
+				output = json.RawMessage(`{"compatibility":"NONE","defaultMetadata":{"properties":{"k":"dm"}},"overrideMetadata":{"properties":{"k":"om"}},"defaultRuleSet":{"domainRules":[{"name":"dr"}]},"overrideRuleSet":{"domainRules":[{"name":"or"}]}}`)
+			case "/config":
+				output = json.RawMessage(`{}`)
 			case "/mode":
 				output = map[string]string{"mode": "READWRITE"}
 			case "/mode/foo":
@@ -319,6 +323,23 @@ func TestSchemaRegistryAPI(t *testing.T) {
 				return c.SetCompatibility(ctx, SetCompatibility{Level: CompatForward}, dummySchema.Subject), nil
 			},
 			expected: `[{"compatibilityLevel":"FORWARD","alias":"","normalize":false,"compatibilityGroup":"","defaultMetadata":null,"overrideMetadata":null,"defaultRuleSet":null,"overrideRuleSet":null}]`,
+		},
+		{
+			name: "set compatibility leaves the caller's config alone", // the global response omits every field
+			fn: func() (any, error) {
+				meta := func() *SchemaMetadata { return &SchemaMetadata{Properties: map[string]string{"k": "sent"}} }
+				rules := func() *SchemaRuleSet { return &SchemaRuleSet{DomainRules: []SchemaRule{{Name: "sent"}}} }
+				in := SetCompatibility{
+					Level:            CompatFull,
+					DefaultMetadata:  meta(),
+					OverrideMetadata: meta(),
+					DefaultRuleSet:   rules(),
+					OverrideRuleSet:  rules(),
+				}
+				results := c.SetCompatibility(ctx, in, "bar", GlobalSubject)
+				return []any{results[0], results[1], in}, errors.Join(results[0].Err, results[1].Err)
+			},
+			expected: `[{"compatibilityLevel":"NONE","alias":"","normalize":false,"compatibilityGroup":"","defaultMetadata":{"properties":{"k":"dm"}},"overrideMetadata":{"properties":{"k":"om"}},"defaultRuleSet":{"domainRules":[{"name":"dr","kind":"TRANSFORM","mode":"UPGRADE","type":"","tags":null,"expr":""}]},"overrideRuleSet":{"domainRules":[{"name":"or","kind":"TRANSFORM","mode":"UPGRADE","type":"","tags":null,"expr":""}]}},{"compatibilityLevel":"FULL","alias":"","normalize":false,"compatibilityGroup":"","defaultMetadata":{"properties":{"k":"sent"}},"overrideMetadata":{"properties":{"k":"sent"}},"defaultRuleSet":{"domainRules":[{"name":"sent","kind":"TRANSFORM","mode":"UPGRADE","type":"","tags":null,"expr":""}]},"overrideRuleSet":{"domainRules":[{"name":"sent","kind":"TRANSFORM","mode":"UPGRADE","type":"","tags":null,"expr":""}]}},{"compatibility":"FULL","defaultMetadata":{"properties":{"k":"sent"}},"overrideMetadata":{"properties":{"k":"sent"}},"defaultRuleSet":{"domainRules":[{"name":"sent","kind":"TRANSFORM","mode":"UPGRADE","type":"","tags":null,"expr":""}]},"overrideRuleSet":{"domainRules":[{"name":"sent","kind":"TRANSFORM","mode":"UPGRADE","type":"","tags":null,"expr":""}]}}]`,
 		},
 		{
 			name:     "reset subject compatibility",
