@@ -469,6 +469,16 @@ func (cl *Client) storePartitionsUpdate(topic string, l *topicPartitions, lv *to
 		cl.queueUnloadedTopicRemoval(topic)
 	} else {
 		for _, pr := range unknown.buffered {
+			// The records of a ProduceBatch wait for their topic
+			// together; we partition all of them with the first
+			// record we see.
+			if c, ok := pr.ctx.(*groupCtx); ok {
+				if !c.g.partitioned {
+					c.g.partitioned = true
+					cl.partitionGroup(l, lv, c.g)
+				}
+				continue
+			}
 			cl.doPartition(l, lv, pr)
 		}
 	}

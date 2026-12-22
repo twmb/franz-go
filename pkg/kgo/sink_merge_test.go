@@ -121,17 +121,37 @@ func verifyBatch(t *testing.T, r *recBuf, b *recBatch) []*Record {
 func TestMergeBacklog(t *testing.T) {
 	t.Parallel()
 	for _, codec := range []CompressionCodec{GzipCompression(), SnappyCompression(), Lz4Compression(), ZstdCompression()} {
-		for _, random := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%v/random=%v", codec.codec, random), func(t *testing.T) {
+		for _, tc := range []struct{ random, groups bool }{{false, false}, {true, false}, {false, true}} {
+			random := tc.random
+			t.Run(fmt.Sprintf("%v/random=%v/groups=%v", codec.codec, random, tc.groups), func(t *testing.T) {
 				t.Parallel()
 				const n, limit = 500, 4096
 				s, r, want := mergeHarness(t, codec, limit, n, random)
+				// With groups, every third source batch has the
+				// records of a ProduceBatch.
+				group := make(map[*Record]int)
+				for i, b := range r.batches {
+					if b.group = tc.groups && i%3 == 1; b.group {
+						for _, pr := range b.records {
+							group[pr.Record] = i
+						}
+					}
+				}
+				in := make(map[int]*recBatch) // the batch each group ended up in
 				sources, merged, biggest := len(r.batches), 0, 0
 				verifyBatch(t, r, r.batches[0]) // before any merge
 				var got []*Record
 				for len(r.batches) > 0 {
 					s.mergeBacklogs()
 					b := r.batches[0]
+					for _, pr := range b.records {
+						if g, ok := group[pr.Record]; ok {
+							if have, ok := in[g]; ok && have != b {
+								t.Fatalf("the records of the ProduceBatch in source batch %d were split", g)
+							}
+							in[g] = b
+						}
+					}
 					got = append(got, verifyBatch(t, r, b)...)
 					if b.isTimedOut(time.Hour) {
 						t.Fatal("a merged batch lost the time its source batch was buffered")
@@ -150,7 +170,10 @@ func TestMergeBacklog(t *testing.T) {
 				if len(got) != n || merged == 0 {
 					t.Fatalf("saw %d of %d records across %d merged batches", len(got), n, merged)
 				}
-				if avg := n / sources; !random && biggest < 3*avg {
+				// A group that fills its source batch cannot be merged, so
+				// only a run without groups checks that the biggest merged
+				// batch has 3x the records of a source batch.
+				if avg := n / sources; !random && !tc.groups && biggest < 3*avg {
 					t.Fatalf("biggest merged batch holds %d records, want at least 3x the %d per source", biggest, avg)
 				}
 			})

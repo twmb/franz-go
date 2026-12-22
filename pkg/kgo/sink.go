@@ -1876,6 +1876,62 @@ func (recBuf *recBuf) bufferRecord(pr promisedRec, abortOnNewBatch bool) bool {
 	return true
 }
 
+// Buffers the records of one ProduceBatch into a new batch, or fails them all.
+func (recBuf *recBuf) bufferGroup(prs []promisedRec) {
+	recBuf.mu.Lock()
+	defer recBuf.mu.Unlock()
+
+	p := &recBuf.cl.producer
+	for _, pr := range prs {
+		pr.Partition = recBuf.partition // set now, for the hook below
+	}
+	if recBuf.abandoned != nil {
+		p.promiseBatch(batchPromise{recs: prs, err: recBuf.abandoned})
+		return
+	}
+	// See bufferRecord for why we check that the client is not closing.
+	select {
+	case <-recBuf.cl.ctx.Done():
+		p.promiseBatch(batchPromise{recs: prs, err: ErrClientClosed})
+		return
+	default:
+	}
+
+	// Before the sink's first response, the produce version is unknown,
+	// and tryBuffer also limits the message set form of a batch, which is
+	// larger. Every broker since Kafka 0.11 takes record batches, so we size
+	// the records only as a record batch. If the client caps Produce below
+	// v3, or the broker is older than 0.11, the message set we write can be
+	// larger than ProducerBatchMaxBytes.
+	produceVersion := recBuf.sink.produceVersion.Load()
+	if produceVersion < 0 {
+		produceVersion = 3
+	}
+	b := recBuf.newRecordBatchN(len(prs))
+	for _, pr := range prs {
+		if appended, _ := b.tryBuffer(pr, produceVersion, recBuf.maxRecordBatchBytes, false); !appended {
+			b.recycle()
+			p.promiseBatch(batchPromise{recs: prs, err: fmt.Errorf("%w: the records do not fit in one batch of at most %d bytes", kerr.MessageTooLarge, recBuf.maxRecordBatchBytes)})
+			return
+		}
+	}
+	b.group = true
+	if recBuf.cl.cfg.recordTimeout > 0 {
+		b.bufferedAt = time.Now()
+	}
+	recBuf.batches = append(recBuf.batches, b)
+	recBuf.maybeTriggerDrain()
+
+	recBuf.buffered.Add(int64(len(prs)))
+	if p.hooks != nil {
+		for _, pr := range prs {
+			for _, h := range p.hooks.partitioned {
+				h.OnProduceRecordPartitioned(pr.Record, recBuf.sink.nodeID)
+			}
+		}
+	}
+}
+
 // Maybe drains, maybe starts a linger.
 // Must be called while locked.
 func (recBuf *recBuf) maybeTriggerDrain() {
@@ -2130,6 +2186,10 @@ type recBatch struct {
 	// Once this batch is actually selected to be sent in a produce request,
 	// we freeze it. No more records can be added.
 	frozen bool
+	// Set if the batch has the records of a ProduceBatch, so that mergeSpan
+	// merges the batch whole or not at all and the records stay in one
+	// batch.
+	group bool
 	// We can only fail a batch if we have never issued it, or we have
 	// issued it and have received a response. If we do not receive a
 	// response, we cannot know whether we actually wrote bytes that Kafka
@@ -2978,6 +3038,22 @@ func (recBuf *recBuf) mergeSpan(span []*recBatch, total int, size int64, cc *com
 			if src.records == nil {
 				swept = true
 				return true
+			}
+			if src.group {
+				// A ProduceBatch's records must stay in one batch, so we
+				// take all of src or none of it. Moving a record can grow
+				// it by at most 14 bytes: 9 for its timestamp delta, 4 for
+				// its offset delta, and 1 for its length.
+				need := int(src.wireLength) - recordBatchOverhead + 14*len(src.records)
+				if !fits(need) && since > 0 {
+					if err = sc.flush(); err != nil {
+						return true
+					}
+					checkpoint, since = buf.Len(), 0
+				}
+				if !fits(need) {
+					return true
+				}
 			}
 			for i, pr := range src.records {
 				nums := m.renumber(pr, int32(i))

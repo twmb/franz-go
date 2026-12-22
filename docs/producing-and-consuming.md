@@ -10,12 +10,14 @@ particularly in the transaction examples.
 
 ## Producing
 
-The client provides three methods to produce, [`Produce`][1],
-[`ProduceSync`][2], and [`TryProduce`][TryProduce]. The first allows for
-asynchronous production, the second for synchronous, and the third for async
-while also failing a record immediately if the [maximum records][max_records]
-are buffered. These methods are also available on [`GroupTransactSession`][3]
-if you are using that for EOS.
+The client provides four methods to produce, [`Produce`][1],
+[`ProduceSync`][2], [`TryProduce`][TryProduce], and
+[`ProduceBatch`][ProduceBatch]. The first allows for asynchronous production,
+the second for synchronous, and the third for async while also failing a
+record immediately if the [maximum records][max_records] are buffered. The
+fourth produces records to one partition in one batch, so that Kafka writes
+all of them or none of them. These methods are also available on
+[`GroupTransactSession`][3] if you are using that for EOS.
 
 Everything is produced through a [`Record`][4]. You can produce to multiple
 topics by creating a record in full (i.e., with a `Value` or `Key` or
@@ -49,6 +51,7 @@ help eliminate promise boilerplate.
 [8]: https://pkg.go.dev/github.com/twmb/franz-go/pkg/kgo#KeySliceRecord
 [9]: https://pkg.go.dev/github.com/twmb/franz-go/pkg/kgo#FirstErrPromise
 [TryProduce]: https://pkg.go.dev/github.com/twmb/franz-go/pkg/kgo#Client.TryProduce
+[ProduceBatch]: https://pkg.go.dev/github.com/twmb/franz-go/pkg/kgo#Client.ProduceBatch
 [max_records]: https://pkg.go.dev/github.com/twmb/franz-go/pkg/kgo#MaxBufferedRecords
 
 ### Record reliability

@@ -1825,6 +1825,312 @@ func TestProduceBatch(t *testing.T) {
 	}
 }
 
+// TestClientProduceBatch verifies kgo's ProduceBatch: the records go to one
+// partition in one batch, the call fails as a whole when they cannot, and
+// when a broker rejects the batch, the error names the rejected records by
+// their position.
+func TestClientProduceBatch(t *testing.T) {
+	t.Parallel()
+	str, key := kgo.StringRecord, kgo.KeyStringRecord
+	repeat := func(n int, v string) []*kgo.Record {
+		rs := make([]*kgo.Record, n)
+		for i := range rs {
+			rs[i] = str(v)
+		}
+		return rs
+	}
+	manual := func(p int32) *kgo.Record { return &kgo.Record{Partition: p, Value: []byte("v")} }
+	manualOpts := []kgo.Opt{kgo.RecordPartitioner(kgo.ManualPartitioner())}
+	var (
+		counted    atomic.Int64 // choices countingPartitioner made
+		stickyPart int32        // the partition of the first ProduceBatch in the sticky row
+	)
+	produceTwo := func(cl *kgo.Client) {
+		cl.Produce(context.Background(), str("x"), nil)
+		cl.Produce(context.Background(), str("y"), nil)
+	}
+	for _, tc := range []struct {
+		name     string
+		opts     []kgo.Opt
+		configs  map[string]string // of topic "t", which is created before producing unless noTopic is set
+		noTopic  bool              // do not create "t"; the cluster creates it when the client asks
+		canceled bool              // call ProduceBatch with a canceled context
+		rs       []*kgo.Record
+		before   func(cl *kgo.Client) // runs before ProduceBatch
+		wantErr  error
+		check    func(t *testing.T, rs []*kgo.Record, err error)
+	}{
+		{name: "keyless records follow the key", rs: []*kgo.Record{str("a"), key("k", "b"), str("c"), key("k", "d")}},
+		// A partitioner such as RoundRobinPartitioner moves on for
+		// every choice.
+		{name: "the partitioner chooses once", opts: []kgo.Opt{kgo.RecordPartitioner(countingPartitioner{&counted})}, rs: repeat(3, "a"), check: func(t *testing.T, _ []*kgo.Record, _ error) {
+			if n := counted.Load(); n != 1 {
+				t.Errorf("the partitioner chose %d times, want 1", n)
+			}
+		}},
+		// Every ProduceBatch starts a new batch, and a sticky partitioner
+		// chooses another partition for each new batch.
+		{name: "a sticky partitioner chooses again", opts: []kgo.Opt{kgo.RecordPartitioner(kgo.StickyPartitioner())}, rs: repeat(2, "a"), before: func(cl *kgo.Client) {
+			done := make(chan []*kgo.Record, 1)
+			cl.ProduceBatch(context.Background(), repeat(2, "b"), func(rs []*kgo.Record, _ error) { done <- rs })
+			stickyPart = (<-done)[0].Partition
+		}, check: func(t *testing.T, rs []*kgo.Record, _ error) {
+			if rs[0].Partition == stickyPart {
+				t.Errorf("both batches in partition %d", stickyPart)
+			}
+		}},
+		{name: "manual partition", opts: manualOpts, rs: []*kgo.Record{manual(1), manual(1)}, check: func(t *testing.T, rs []*kgo.Record, _ error) {
+			if rs[0].Partition != 1 {
+				t.Errorf("records in partition %d, want 1", rs[0].Partition)
+			}
+		}},
+		{name: "manual partitions differ", opts: manualOpts, rs: []*kgo.Record{manual(1), manual(0)}, wantErr: errAny},
+		{name: "manual partition does not exist", opts: manualOpts, rs: []*kgo.Record{manual(1), manual(9)}, wantErr: errAny},
+		{name: "topics differ", rs: []*kgo.Record{str("a"), {Topic: "other", Value: []byte("b")}}, wantErr: errAny},
+		{name: "too large for one batch", opts: []kgo.Opt{kgo.ProducerBatchMaxBytes(1024)}, rs: repeat(3, strings.Repeat("v", 400)), wantErr: kerr.MessageTooLarge},
+		// The message set form of these records is over the limit.
+		{name: "fits a record batch before the first response", opts: []kgo.Opt{kgo.ProducerBatchMaxBytes(2000)}, rs: repeat(100, "v")},
+		{name: "more than MaxBufferedRecords", opts: []kgo.Opt{kgo.MaxBufferedRecords(2)}, rs: repeat(3, "a"), wantErr: kgo.ErrMaxBuffered},
+		{name: "more than MaxBufferedBytes", opts: []kgo.Opt{kgo.MaxBufferedBytes(10)}, rs: repeat(3, "aaaa"), wantErr: kgo.ErrMaxBuffered},
+		// Two lingering records leave one of three slots, too few for
+		// the batch. While ProduceBatch waits, the client stops
+		// lingering and sends the two records, which frees their slots.
+		{name: "waits for buffer space", opts: []kgo.Opt{kgo.MaxBufferedRecords(3), kgo.ProducerLinger(time.Minute)}, rs: repeat(2, "a"), before: produceTwo},
+		// With ManualFlushing, ProduceBatch does not wait.
+		{name: "counts every record against MaxBufferedRecords", opts: []kgo.Opt{kgo.MaxBufferedRecords(3), kgo.ManualFlushing()}, rs: repeat(2, "a"), before: produceTwo, wantErr: kgo.ErrMaxBuffered},
+		// With ManualFlushing, records that ProduceBatch buffered would
+		// stay buffered until the Flush below.
+		{name: "canceled context", opts: []kgo.Opt{kgo.ManualFlushing()}, canceled: true, rs: repeat(2, "a"), wantErr: context.Canceled},
+		{name: "topic not loaded yet", noTopic: true, opts: []kgo.Opt{kgo.AllowAutoTopicCreation()}, rs: []*kgo.Record{str("a"), key("k", "b"), str("c")}},
+		{name: "broker rejects some records", configs: map[string]string{"cleanup.policy": "compact"}, rs: []*kgo.Record{key("k", "a"), str("b"), key("k", "c"), str("d")}, wantErr: kerr.InvalidRecord, check: func(t *testing.T, rs []*kgo.Record, err error) {
+			errs, ok := err.(interface{ Unwrap() []error })
+			if !ok {
+				t.Fatalf("got %T, want an error with Unwrap() []error", err)
+			}
+			for i, err := range errs.Unwrap() {
+				rej, ok := errors.AsType[*kgo.ErrRecordRejected](err)
+				named := ok && rej.RecordMessage != ""
+				if want := len(rs[i].Key) == 0; named != want {
+					t.Errorf("record %d: named %v, want %v (err %v)", i, named, want, err)
+				}
+			}
+			for _, want := range []string{"record 1: ", "record 3: "} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error %q does not contain %q", err, want)
+				}
+			}
+		}},
+		{name: "no records"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			opts := []Opt{NumBrokers(1)}
+			if tc.noTopic {
+				opts = append(opts, AllowAutoTopicCreation())
+			}
+			c := newCluster(t, opts...)
+			if !tc.noTopic {
+				if err := c.CreateTopic("t", 4, tc.configs); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var most atomic.Int64 // the most records in one written batch
+			cl := newPlainClient(t, c, append([]kgo.Opt{
+				kgo.DefaultProduceTopic("t"),
+				kgo.WithHooks(batchWritten(func(n int) {
+					for m := most.Load(); int64(n) > m; m = most.Load() {
+						if most.CompareAndSwap(m, int64(n)) {
+							return
+						}
+					}
+				})),
+			}, tc.opts...)...)
+			if tc.before != nil {
+				tc.before(cl)
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			pctx, pcancel := context.WithCancel(ctx)
+			if tc.canceled {
+				pcancel()
+			}
+			defer pcancel()
+			rs := tc.rs
+			var got []*kgo.Record
+			done := make(chan error, 1)
+			cl.ProduceBatch(pctx, rs, func(rs []*kgo.Record, err error) { got = rs; done <- err })
+			if tc.canceled && cl.BufferedProduceRecords() != 0 {
+				t.Error("ProduceBatch buffered records with a canceled context")
+			}
+			if err := cl.Flush(ctx); err != nil {
+				t.Fatalf("flush: %v", err)
+			}
+			var err error
+			select {
+			case err = <-done:
+			case <-ctx.Done():
+				t.Fatal("the promise was not called")
+			}
+			if len(got) != len(rs) {
+				t.Fatalf("promise got %d records, want %d", len(got), len(rs))
+			}
+			switch {
+			case tc.wantErr == errAny && err == nil, tc.wantErr != errAny && !errors.Is(err, tc.wantErr):
+				t.Fatalf("got err %v, want %v", err, tc.wantErr)
+			}
+			if tc.check != nil {
+				tc.check(t, rs, err)
+			}
+			if err != nil {
+				for i, r := range rs {
+					if r.Offset != -1 {
+						t.Errorf("failed record %d has offset %d, want -1", i, r.Offset)
+					}
+				}
+				return
+			}
+			if len(rs) > 1 {
+				// OnProduceBatchWritten can run after the promise.
+				waitFor(t, 5*time.Second, "no written batch had all of the records", func() bool { return most.Load() >= int64(len(rs)) })
+			}
+			for i, r := range rs {
+				if r.Partition != rs[0].Partition || r.Offset != rs[0].Offset+int64(i) {
+					t.Errorf("record %d at %d/%d, want %d/%d", i, r.Partition, r.Offset, rs[0].Partition, rs[0].Offset+int64(i))
+				}
+				if len(r.Key) > 0 {
+					if p := keyPartition(t, cl, string(r.Key)); r.Partition != p {
+						t.Errorf("record %d with key %q in partition %d, want the key's partition %d", i, r.Key, r.Partition, p)
+					}
+				}
+			}
+		})
+	}
+}
+
+// TestClientProduceBatchRandom produces random records to a topic that is
+// loaded and to topics that are not, including a record twice, records with
+// empty keys, and records for another topic. Each ProduceBatch must call the
+// promise once with all of the records and leave nothing buffered, and records
+// that a ProduceBatch accepts must succeed. On success with no record twice,
+// the records must be in one partition at consecutive offsets. Half of the
+// time, the test overwrites rs as soon as ProduceBatch returns; otherwise, rs
+// must be unchanged.
+func TestClientProduceBatchRandom(t *testing.T) {
+	t.Parallel()
+	rng := rand.New(rand.NewSource(1))
+	c := newCluster(t, NumBrokers(1), AllowAutoTopicCreation(), SeedTopics(4, "t"))
+	cl := newPlainClient(t, c, kgo.AllowAutoTopicCreation(), kgo.MetadataMinAge(50*time.Millisecond), kgo.ProducerBatchMaxBytes(4096))
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	for i := range 200 {
+		topic := "t"
+		if i%2 == 1 {
+			topic = "new" + strconv.Itoa(i) // not loaded yet
+		}
+		var dup, other bool
+		rs := make([]*kgo.Record, rng.Intn(8))
+		for j := range rs {
+			r := &kgo.Record{Topic: topic, Value: []byte("v")}
+			switch rng.Intn(10) {
+			case 0:
+				if j > 0 {
+					r, dup = rs[rng.Intn(j)], true
+				}
+			case 1:
+				r.Key = []byte{}
+			case 2:
+				r.Key = []byte(strconv.Itoa(rng.Intn(4)))
+			case 3:
+				r.Topic, other = "other", true
+			case 4:
+				r.Value = make([]byte, rng.Intn(2048))
+			}
+			rs[j] = r
+		}
+		// A ProduceBatch accepts records for one topic, with at most one
+		// key, that fit in one batch.
+		keys, size := make(map[string]bool), 0
+		for _, r := range rs {
+			if r.Key != nil {
+				keys[string(r.Key)] = true
+			}
+			size += len(r.Value)
+		}
+		valid := !dup && !other && len(keys) <= 1 && size < 2048
+		orig, reuse := slices.Clone(rs), rng.Intn(2) == 0
+		var err error
+		done := make(chan []*kgo.Record, 2)
+		cl.ProduceBatch(ctx, rs, func(got []*kgo.Record, perr error) { err = perr; done <- got })
+		if reuse {
+			for j := range rs {
+				rs[j] = kgo.StringRecord("reused")
+			}
+		}
+		if ferr := cl.Flush(ctx); ferr != nil {
+			t.Fatalf("call %d: flush: %v", i, ferr)
+		}
+		select {
+		case got := <-done:
+			if len(got) != len(orig) {
+				t.Fatalf("call %d: promise got %d records, want %d", i, len(got), len(orig))
+			}
+		case <-ctx.Done():
+			t.Fatalf("call %d: the promise was not called", i)
+		}
+		if n := cl.BufferedProduceRecords(); n != 0 {
+			t.Fatalf("call %d: %d records still buffered", i, n)
+		}
+		if valid && err != nil {
+			t.Fatalf("call %d: valid records failed: %v", i, err)
+		}
+		if !reuse && !slices.Equal(rs, orig) {
+			t.Fatalf("call %d: ProduceBatch changed rs", i)
+		}
+		if err != nil || dup || len(orig) == 0 {
+			continue
+		}
+		for j, r := range orig {
+			if r.Partition != orig[0].Partition || r.Offset != orig[0].Offset+int64(j) {
+				t.Errorf("call %d: record %d at %d/%d, want %d/%d", i, j, r.Partition, r.Offset, orig[0].Partition, orig[0].Offset+int64(j))
+			}
+		}
+	}
+}
+
+var errAny = errors.New("any error")
+
+// countingPartitioner sends every record to partition 0 and counts its
+// choices.
+type countingPartitioner struct{ n *atomic.Int64 }
+
+func (p countingPartitioner) ForTopic(string) kgo.TopicPartitioner { return p }
+func (countingPartitioner) RequiresConsistency(*kgo.Record) bool   { return false }
+func (p countingPartitioner) Partition(*kgo.Record, int) int {
+	p.n.Add(1)
+	return 0
+}
+
+// batchWritten is a hook that receives the NumRecords of each written batch.
+type batchWritten func(int)
+
+func (f batchWritten) OnProduceBatchWritten(_ kgo.BrokerMetadata, _ string, _ int32, m kgo.ProduceBatchMetrics) {
+	f(m.NumRecords)
+}
+
+// keyPartition produces a record with the given key to topic "t" and returns
+// the record's partition.
+func keyPartition(t *testing.T, cl *kgo.Client, key string) int32 {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	r, err := cl.ProduceSync(ctx, &kgo.Record{Topic: "t", Key: []byte(key)}).First()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r.Partition
+}
+
 // TestConnectionClose verifies that we close a connection as Kafka does: on
 // a request key we do not know, on a request over socket.request.max.bytes,
 // and on an acks=0 produce with a partition error. An acks=0 client reads no

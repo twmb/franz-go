@@ -215,6 +215,14 @@ func (s *GroupTransactSession) TryProduce(ctx context.Context, r *Record, promis
 	s.cl.TryProduce(ctx, r, promise)
 }
 
+// ProduceBatch is a wrapper around Client.ProduceBatch, with the exact same
+// semantics. Refer to that function's documentation.
+//
+// It is invalid to call ProduceBatch concurrently with Begin or End.
+func (s *GroupTransactSession) ProduceBatch(ctx context.Context, rs []*Record, promise func([]*Record, error)) {
+	s.cl.ProduceBatch(ctx, rs, promise)
+}
+
 // Begin begins a transaction, returning an error if the client has no
 // transactional id or is already in a transaction. Begin must be called
 // before producing records in a transaction.

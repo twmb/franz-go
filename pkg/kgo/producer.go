@@ -397,8 +397,8 @@ func (rs ProduceResults) First() (*Record, error) {
 	return rs[0].Record, rs[0].Err
 }
 
-// ProduceSync is a synchronous produce. See the [Produce] documentation for an
-// in depth description of how producing works.
+// ProduceSync is a synchronous produce. See the [Client.Produce] documentation
+// for an in depth description of how producing works.
 //
 // This function produces all records and waits for them all to be produced
 // before returning. If the client has a non-zero linger configured, after all
@@ -406,7 +406,7 @@ func (rs ProduceResults) First() (*Record, error) {
 // drain on all partitions that records were produced to. This avoids
 // unnecessarily waiting for linger timers when the caller is synchronously
 // waiting for results. Partitions that are lingering due to concurrent
-// [Produce] calls are not affected.
+// [Client.Produce] calls are not affected.
 func (cl *Client) ProduceSync(ctx context.Context, rs ...*Record) ProduceResults {
 	var (
 		wg      sync.WaitGroup
@@ -531,7 +531,8 @@ func (cl *Client) TryProduce(
 // up; if the record fails before buffering while the client is saturated
 // with an extreme backlog of failing records, delivering that failure blocks
 // the promise worker on itself. If a record's timestamp is unset, this sets
-// the timestamp to time.Now.
+// the timestamp to time.Now. A record must not be produced again until its
+// promise is called.
 //
 // If the topic field is empty, the client will use the DefaultProduceTopic; if
 // that is also empty, the record is failed immediately. If the record is too
@@ -568,6 +569,147 @@ func (cl *Client) Produce(
 	cl.produce(ctx, r, promise, true)
 }
 
+// ProduceBatch produces rs to one partition in one record batch, so that
+// Kafka writes all of the records or none of them. The promise is called once,
+// with rs and the batch's error. On success, every record has its partition
+// and offset set. See [Client.Produce] for more on how producing works.
+//
+// A record must not appear in rs twice. Until the promise is called, rs must
+// not change, and no record in rs may be produced again.
+//
+// Records that the partitioner must send to a fixed partition, such as records
+// with keys under the default partitioner, or every record if you use
+// [ManualPartitioner], must all map to the same partition, and the other
+// records go to that partition. If no record needs a fixed partition, the
+// partitioner chooses the partition for the first record, and the other
+// records go there as well. If the records are for different topics, map to
+// different partitions, or do not fit in one batch of [ProducerBatchMaxBytes],
+// nothing is produced and the promise is called with an error.
+//
+// All of rs counts against [MaxBufferedRecords] and [MaxBufferedBytes]
+// together, and ProduceBatch blocks until all of rs fits. If rs has more
+// records than MaxBufferedRecords or more bytes than MaxBufferedBytes, or if
+// you use [ManualFlushing] and rs does not fit now, the promise is called
+// immediately with [ErrMaxBuffered]. While the client stays at its buffer
+// limits, ProduceBatch can wait until ctx ends, because records from other
+// calls can take the space that finished records free.
+//
+// Records from other calls can be in the batch of rs or in an earlier batch
+// for the same partition, so rs can fail because the context of a record from
+// another call ended.
+//
+// If the broker rejects the batch and names records of rs as the cause, the
+// error's message names those records by their position in rs, and the error
+// implements Unwrap() []error, returning the error of each record in rs, in
+// order.
+//
+// If rs is empty, ProduceBatch calls the promise with a nil error before
+// returning.
+func (cl *Client) ProduceBatch(ctx context.Context, rs []*Record, promise func([]*Record, error)) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if promise == nil {
+		promise = func([]*Record, error) {}
+	}
+	if len(rs) == 0 {
+		promise(rs, nil)
+		return
+	}
+
+	var (
+		p    = &cl.producer
+		g    = &produceGroup{rs: rs, promise: promise, errs: make([]error, len(rs))}
+		gctx = &groupCtx{ctx, g}
+
+		size int64
+		err  error
+	)
+	g.prs = make([]promisedRec, len(rs))
+	finish := g.finish // one closure for every record
+	for i, r := range rs {
+		cl.prepRecord(ctx, r)
+		g.prs[i] = promisedRec{gctx, finish, r}
+
+		userSize := r.userSize()
+		size += userSize
+		if err != nil {
+			continue
+		}
+		if err = cl.produceRecordErr(r, userSize); err == nil && r.Topic != rs[0].Topic {
+			err = fmt.Errorf("topic %q is not the first record's topic %q", r.Topic, rs[0].Topic)
+		}
+		if err != nil {
+			err = fmt.Errorf("record %d: %w", i, err)
+		}
+	}
+	n := int64(len(rs))
+	switch {
+	case err != nil:
+	case n > cl.cfg.maxBufferedRecords:
+		err = fmt.Errorf("%w: %d records is more than MaxBufferedRecords %d", ErrMaxBuffered, n, cl.cfg.maxBufferedRecords)
+	case cl.cfg.maxBufferedBytes > 0 && size > cl.cfg.maxBufferedBytes:
+		err = fmt.Errorf("%w: %d bytes is more than MaxBufferedBytes %d", ErrMaxBuffered, size, cl.cfg.maxBufferedBytes)
+	default:
+		if err = ctx.Err(); err == nil {
+			err = cl.reserveBuffer(ctx, n, size, true)
+		}
+	}
+	if err != nil {
+		p.promiseBeforeBuf(g.prs, err)
+		return
+	}
+
+	if cl.cfg.txnID != nil && !p.producedInTxn.Load() {
+		p.producedInTxn.Store(true)
+	}
+	if parts, partsData := cl.partitionsForTopicProduce(g.prs[0], g.prs[1:]); parts != nil {
+		cl.partitionGroup(parts, partsData, g)
+	}
+}
+
+// The records of one ProduceBatch.
+type produceGroup struct {
+	// The caller's slice, which we only pass to the promise. We read prs
+	// instead, so that a caller that changes rs early cannot break the
+	// client.
+	rs          []*Record
+	prs         []promisedRec // rs as promisedRecs, each with finish as its promise
+	promise     func([]*Record, error)
+	errs        []error // the error of each record, in the order of rs
+	done        int     // how many records finish has seen
+	partitioned bool    // storePartitionsUpdate partitions the records only if this is false
+}
+
+// The context ProduceBatch buffers each of its records with. When the topic
+// loads, storePartitionsUpdate finds the group through this context, and
+// partitions all of the records together.
+type groupCtx struct {
+	context.Context
+	g *produceGroup
+}
+
+// The promise of each record of a ProduceBatch. Promises run on one goroutine
+// at a time, and the records of a ProduceBatch finish together, in order.
+func (g *produceGroup) finish(_ *Record, err error) {
+	g.errs[g.done] = err
+	g.done++
+	if g.done < len(g.errs) {
+		return
+	}
+	// The records succeed or fail together. If the broker named the
+	// records that caused a rejection, their errors differ.
+	if g.errs[0] != nil {
+		for _, err := range g.errs {
+			if rej, ok := errors.AsType[*ErrRecordRejected](err); ok && rej.RecordMessage != "" {
+				g.promise(g.rs, batchErrs(g.errs))
+				return
+			}
+		}
+	}
+	g.promise(g.rs, g.errs[0])
+}
+
 func (cl *Client) produce(
 	ctx context.Context,
 	r *Record,
@@ -577,11 +719,42 @@ func (cl *Client) produce(
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if r.Context == nil || r.contextFromProduce {
-		r.Context, r.contextFromProduce = ctx, true
-	}
 	if promise == nil {
 		promise = noPromise
+	}
+	cl.prepRecord(ctx, r)
+
+	// We can now fail the rec after the buffered hook.
+	p := &cl.producer
+	userSize := r.userSize()
+	err := cl.produceRecordErr(r, userSize)
+	if err == nil {
+		err = ctx.Err()
+	}
+	if err == nil {
+		err = cl.reserveBuffer(ctx, 1, userSize, block)
+	}
+	if err != nil {
+		p.promiseBeforeBuf([]promisedRec{{ctx, promise, r}}, err)
+		return nil
+	}
+
+	// Set at buffer time, before any produce reaches the broker, so this can
+	// over-set: a record counted here may still be failed locally (client
+	// close, unknown-topic timeout) before it is ever sent. The only
+	// consequence is an unnecessary EndTxn abort, which is always legal under
+	// KIP-890p2 -- an empty abort succeeds, bumps the epoch, and has nothing to
+	// commit. See the producedInTxn field doc and EndTransaction.
+	if cl.cfg.txnID != nil && !p.producedInTxn.Load() {
+		p.producedInTxn.Store(true)
+	}
+
+	return cl.loadPartsAndPartition(promisedRec{ctx, promise, r})
+}
+
+func (cl *Client) prepRecord(ctx context.Context, r *Record) {
+	if r.Context == nil || r.contextFromProduce {
+		r.Context, r.contextFromProduce = ctx, true
 	}
 	if r.Topic == "" || cl.cfg.defaultProduceTopicAlways {
 		r.Topic = cl.cfg.defaultProduceTopic
@@ -602,49 +775,43 @@ func (cl *Client) produce(
 			h.OnProduceRecordBuffered(r)
 		}
 	}
+}
 
-	// We can now fail the rec after the buffered hook.
-	if r.Topic == "" {
-		p.promiseRecordBeforeBuf(promisedRec{ctx, promise, r}, errNoTopic)
-		return nil
+// Returns why a record cannot be produced now, if it cannot.
+func (cl *Client) produceRecordErr(r *Record, userSize int64) error {
+	switch {
+	case r.Topic == "":
+		return errNoTopic
+	case len(r.Topic) > maxTopicLen:
+		return fmt.Errorf("invalid long topic name of (len %d) greater than max allowed %d", len(r.Topic), maxTopicLen)
+	case cl.cfg.txnID != nil && !cl.producer.producingTxn.Load():
+		return errNotInTransaction
+	case userSize > int64(cl.cfg.maxBrokerWriteBytes) || cl.cfg.maxBufferedBytes > 0 && userSize > cl.cfg.maxBufferedBytes:
+		// A record larger than any request we write can never be sent,
+		// and a record past math.MaxInt32 bytes would wrap the int32
+		// length we encode it with.
+		return fmt.Errorf("%w (uncompressed_bytes=%d)", kerr.MessageTooLarge, userSize)
 	}
-	if len(r.Topic) > maxTopicLen {
-		p.promiseRecordBeforeBuf(promisedRec{ctx, promise, r}, fmt.Errorf("invalid long topic name of (len %d) greater than max allowed %d", len(r.Topic), maxTopicLen))
-		return nil
-	}
-	if cl.cfg.txnID != nil && !p.producingTxn.Load() {
-		p.promiseRecordBeforeBuf(promisedRec{ctx, promise, r}, errNotInTransaction)
-		return nil
-	}
+	return nil
+}
 
-	// A record larger than any request we write can never be sent, and
-	// a record past math.MaxInt32 bytes would wrap the int32 length we
-	// encode it with.
-	userSize := r.userSize()
-	if userSize > int64(cl.cfg.maxBrokerWriteBytes) || cl.cfg.maxBufferedBytes > 0 && userSize > cl.cfg.maxBufferedBytes {
-		p.promiseRecordBeforeBuf(
-			promisedRec{ctx, promise, r},
-			fmt.Errorf("%w (uncompressed_bytes=%d)", kerr.MessageTooLarge, userSize),
-		)
-		return nil
-	}
+// Counts n records of size bytes in total as buffered. If they do not fit
+// under MaxBufferedRecords and MaxBufferedBytes, this returns ErrMaxBuffered
+// if block is false or the client uses ManualFlushing, and otherwise waits
+// until they fit, ctx ends, or the client closes.
+func (cl *Client) reserveBuffer(ctx context.Context, n, size int64, block bool) error {
+	p := &cl.producer
 
-	if err := ctx.Err(); err != nil {
-		p.promiseRecordBeforeBuf(promisedRec{ctx, promise, r}, err)
-		return nil
-	}
-
-	// We have to grab the produce lock to check if this record will exceed
-	// configured limits. We try to keep the logic tight since this is
-	// effectively a global lock around producing.
+	// We have to grab the produce lock to check if these records will
+	// exceed configured limits. We try to keep the logic tight since this
+	// is effectively a global lock around producing.
 	p.mu.Lock()
-	overMaxRecs := p.bufferedRecords >= cl.cfg.maxBufferedRecords
-	overMaxBytes := cl.cfg.maxBufferedBytes > 0 && p.bufferedBytes+userSize > cl.cfg.maxBufferedBytes
+	overMaxRecs := p.bufferedRecords+n > cl.cfg.maxBufferedRecords
+	overMaxBytes := cl.cfg.maxBufferedBytes > 0 && p.bufferedBytes+size > cl.cfg.maxBufferedBytes
 	if overMaxRecs || overMaxBytes {
 		if !block || cl.cfg.manualFlushing {
 			p.mu.Unlock()
-			p.promiseRecordBeforeBuf(promisedRec{ctx, promise, r}, ErrMaxBuffered)
-			return nil
+			return ErrMaxBuffered
 		}
 
 		// Before we potentially unlinger, add that we are blocked to
@@ -652,8 +819,8 @@ func (cl *Client) produce(
 		// anything that is actively lingering. Note that blocked is
 		// also used when finishing promises to see if we need to be
 		// notified.
-		p.blocked.Add(1)
-		p.blockedBytes += userSize
+		p.blocked.Add(int32(n))
+		p.blockedBytes += size
 		p.mu.Unlock()
 
 		cl.cfg.logger.Log(LogLevelDebug, "blocking Produce because we are either over max buffered records or max buffered bytes",
@@ -664,8 +831,8 @@ func (cl *Client) produce(
 		cl.unlingerDueToMaxRecsBuffered()
 
 		// We keep the lock when we exit. If we are flushing, we want
-		// this blocked record to be produced before we return from
-		// flushing. This blocked record will be accounted for in the
+		// these blocked records to be produced before we return from
+		// flushing. These blocked records will be accounted for in the
 		// bufferedRecords addition below, after being removed from
 		// blocked in the goroutine.
 		wait := make(chan struct{})
@@ -673,15 +840,15 @@ func (cl *Client) produce(
 		go func() {
 			defer close(wait)
 			p.mu.Lock()
-			for !quit && (p.bufferedRecords >= cl.cfg.maxBufferedRecords ||
-				(cl.cfg.maxBufferedBytes > 0 && p.bufferedBytes+userSize > cl.cfg.maxBufferedBytes)) {
+			for !quit && (p.bufferedRecords+n > cl.cfg.maxBufferedRecords ||
+				(cl.cfg.maxBufferedBytes > 0 && p.bufferedBytes+size > cl.cfg.maxBufferedBytes)) {
 				p.c.Wait()
 			}
-			p.blocked.Add(-1)
-			p.blockedBytes -= userSize
+			p.blocked.Add(-int32(n))
+			p.blockedBytes -= size
 		}()
 
-		drainBuffered := func(err error) {
+		drainBuffered := func() {
 			// The expected case here is that a context was
 			// canceled while we waiting for space, so we are
 			// exiting and need to kill the goro above.
@@ -701,48 +868,37 @@ func (cl *Client) produce(
 			<-wait // we wait for the goroutine to exit, then unlock again (since the goroutine leaves the mutex locked)
 			p.mu.Unlock()
 			// The goroutine above decremented p.blocked, but this is the
-			// cancel path: the record is failed, not buffered, so there is
-			// no compensating bufferedRecords++ (the success path below
-			// has one, keeping the sum unchanged). The bufferedRecords +
-			// blocked sum that Flush waits on therefore just dropped, and
-			// the only broadcast on this path - the one that woke the
-			// goroutine above - fired BEFORE its decrement, so a Flush that
-			// re-checked its predicate in between observed the stale
-			// pre-decrement sum and went back to waiting. Broadcast now,
-			// after the decrement is visible, so a Flush whose sum reached
-			// zero is woken; without this it can hang forever.
+			// cancel path: the records are failed, not buffered, so there
+			// is no compensating bufferedRecords addition (the success path
+			// below has one, keeping the sum unchanged). The
+			// bufferedRecords + blocked sum that Flush waits on therefore
+			// just dropped, and the only broadcast on this path - the one
+			// that woke the goroutine above - fired BEFORE its decrement,
+			// so a Flush that re-checked its predicate in between observed
+			// the stale pre-decrement sum and went back to waiting.
+			// Broadcast now, after the decrement is visible, so a Flush
+			// whose sum reached zero is woken; without this it can hang
+			// forever.
 			p.c.Broadcast()
-			p.promiseRecordBeforeBuf(promisedRec{ctx, promise, r}, err)
 		}
 
 		select {
 		case <-wait:
 			cl.cfg.logger.Log(LogLevelDebug, "Produce block awoken, we now have space to produce, continuing to partition and produce")
 		case <-cl.ctx.Done():
-			drainBuffered(ErrClientClosed)
+			drainBuffered()
 			cl.cfg.logger.Log(LogLevelDebug, "client ctx canceled while blocked in Produce, returning")
-			return nil
+			return ErrClientClosed
 		case <-ctx.Done():
-			drainBuffered(ctx.Err())
+			drainBuffered()
 			cl.cfg.logger.Log(LogLevelDebug, "produce ctx canceled while blocked in Produce, returning")
-			return nil
+			return ctx.Err()
 		}
 	}
-	p.bufferedRecords++
-	p.bufferedBytes += userSize
+	p.bufferedRecords += n
+	p.bufferedBytes += size
 	p.mu.Unlock()
-
-	// Set at buffer time, before any produce reaches the broker, so this can
-	// over-set: a record counted here may still be failed locally (client
-	// close, unknown-topic timeout) before it is ever sent. The only
-	// consequence is an unnecessary EndTxn abort, which is always legal under
-	// KIP-890p2 -- an empty abort succeeds, bumps the epoch, and has nothing to
-	// commit. See the producedInTxn field doc and EndTransaction.
-	if cl.cfg.txnID != nil && !p.producedInTxn.Load() {
-		p.producedInTxn.Store(true)
-	}
-
-	return cl.loadPartsAndPartition(promisedRec{ctx, promise, r})
+	return nil
 }
 
 type recErr struct {
@@ -781,8 +937,8 @@ func (p *producer) promiseRecord(pr promisedRec, err error) {
 	p.promiseBatch(batchPromise{recs: []promisedRec{pr}, err: err})
 }
 
-// promiseRecordBeforeBuf finishes a record that failed before it was ever
-// buffered (and before it counted toward bufferedRecords). Only this entry
+// promiseBeforeBuf finishes records that failed before they were ever
+// buffered (and before they counted toward bufferedRecords). Only this entry
 // applies the ring's maxLen backpressure: pre-buffer failures are the one
 // promise source not bounded by the max-buffered admission, so a spin loop
 // of failing produces - blocking Produce or TryProduce alike - could
@@ -794,8 +950,8 @@ func (p *producer) promiseRecord(pr promisedRec, err error) {
 // a record that fails pre-buffer); produce-from-promise is documented to
 // spawn a goroutine, whose park is safe: the worker keeps draining and the
 // goroutine proceeds when space frees.
-func (p *producer) promiseRecordBeforeBuf(pr promisedRec, err error) {
-	b := batchPromise{recs: []promisedRec{pr}, beforeBuf: true, err: err}
+func (p *producer) promiseBeforeBuf(recs []promisedRec, err error) {
+	b := batchPromise{recs: recs, beforeBuf: true, err: err}
 	if first, _ := p.batchPromises.push(b); first {
 		go p.finishPromises(b)
 	}
@@ -909,7 +1065,7 @@ func (cl *Client) finishRecordPromise(pr promisedRec, err error, beforeBuffering
 // If the topic does not currently exist, the record is buffered in
 // unknownTopics for a metadata update to deal with.
 func (cl *Client) loadPartsAndPartition(pr promisedRec) *recBuf {
-	parts, partsData := cl.partitionsForTopicProduce(pr)
+	parts, partsData := cl.partitionsForTopicProduce(pr, nil)
 	if parts == nil { // saved in unknownTopics
 		return nil
 	}
@@ -928,39 +1084,9 @@ func (cl *Client) doPartition(parts *topicPartitions, partsData *topicPartitions
 		parts.partitioner = cl.cfg.partitioner.ForTopic(pr.Topic)
 	}
 
-	mapping := partsData.writablePartitions
-	if parts.partitioner.RequiresConsistency(pr.Record) {
-		mapping = partsData.partitions
-	} else if len(mapping) == 0 && len(partsData.partitions) > 0 {
-		// Every partition has a retryable load error, e.g. a rolling
-		// restart of an RF=1 broker briefly left all partitions
-		// leaderless. Rather than failing the record up front with
-		// the synthetic error below, fall back to the full set: the
-		// record buffers and goes through the normal metadata-refresh
-		// retry path, the same as records on consistency-requiring
-		// partitioners via the branch above. If the outage outlasts
-		// the delivery timeout or retry limits, the record fails
-		// with that limit's error and the partition's actual load
-		// error. The Java client falls back identically when no
-		// partition is available.
-		mapping = partsData.partitions
-	} else if cl.cfg.rackAwarePartitioning && cl.cfg.rack != "" {
-		// KIP-1123: prefer partitions whose leader is in our rack. We
-		// filter once per metadata update, which always stores a new
-		// partsData. If no leader is in our rack we use every writable
-		// partition, as the Java client does.
-		if parts.rackData != partsData {
-			racks := cl.brokerRacks()
-			parts.rackData, parts.rackParts = partsData, nil
-			for _, p := range mapping {
-				if racks[p.leader] == cl.cfg.rack {
-					parts.rackParts = append(parts.rackParts, p)
-				}
-			}
-		}
-		if len(parts.rackParts) > 0 {
-			mapping = parts.rackParts
-		}
+	mapping := partsData.partitions
+	if !parts.partitioner.RequiresConsistency(pr.Record) {
+		mapping = cl.writableMapping(parts, partsData)
 	}
 	if len(mapping) == 0 {
 		parts.partsMu.Unlock()
@@ -968,17 +1094,7 @@ func (cl *Client) doPartition(parts *topicPartitions, partsData *topicPartitions
 		return nil
 	}
 
-	var pick int
-	tlp, _ := parts.partitioner.(TopicBackupPartitioner)
-	if tlp != nil {
-		if parts.lb == nil {
-			parts.lb = new(leastBackupInput)
-		}
-		parts.lb.mapping = mapping
-		pick = tlp.PartitionByBackup(pr.Record, len(mapping), parts.lb)
-	} else {
-		pick = parts.partitioner.Partition(pr.Record, len(mapping))
-	}
+	pick := parts.pick(pr.Record, mapping)
 	if pick < 0 || pick >= len(mapping) {
 		parts.partsMu.Unlock()
 		cl.producer.promiseRecord(pr, fmt.Errorf("invalid record partitioning choice of %d from %d available", pick, len(mapping)))
@@ -1002,13 +1118,7 @@ func (cl *Client) doPartition(parts *topicPartitions, partsData *topicPartitions
 	if !processed {
 		onNewBatch.OnNewBatch()
 
-		if tlp != nil {
-			parts.lb.mapping = mapping
-			pick = tlp.PartitionByBackup(pr.Record, len(mapping), parts.lb)
-		} else {
-			pick = parts.partitioner.Partition(pr.Record, len(mapping))
-		}
-
+		pick = parts.pick(pr.Record, mapping)
 		if pick < 0 || pick >= len(mapping) {
 			cl.producer.promiseRecord(pr, fmt.Errorf("invalid record partitioning choice of %d from %d available", pick, len(mapping)))
 			return nil
@@ -1017,6 +1127,117 @@ func (cl *Client) doPartition(parts *topicPartitions, partsData *topicPartitions
 		partition.records.bufferRecord(pr, false) // KIP-480
 	}
 	return partition.records
+}
+
+// Returns the partitions a record that does not need a fixed partition can go
+// to. This must be called with parts.partsMu locked.
+func (cl *Client) writableMapping(parts *topicPartitions, partsData *topicPartitionsData) []*topicPartition {
+	mapping := partsData.writablePartitions
+	if len(mapping) == 0 && len(partsData.partitions) > 0 {
+		// Every partition has a retryable load error, e.g. a rolling
+		// restart of an RF=1 broker briefly left all partitions
+		// leaderless. Rather than failing the record up front, fall
+		// back to the full set: the record buffers and goes through
+		// the normal metadata-refresh retry path, the same as records
+		// on consistency-requiring partitioners. If the outage outlasts
+		// the delivery timeout or retry limits, the record fails
+		// with that limit's error and the partition's actual load
+		// error. The Java client falls back identically when no
+		// partition is available.
+		return partsData.partitions
+	}
+	if cl.cfg.rackAwarePartitioning && cl.cfg.rack != "" {
+		// KIP-1123: prefer partitions whose leader is in our rack. We
+		// filter once per metadata update, which always stores a new
+		// partsData. If no leader is in our rack we use every writable
+		// partition, as the Java client does.
+		if parts.rackData != partsData {
+			racks := cl.brokerRacks()
+			parts.rackData, parts.rackParts = partsData, nil
+			for _, p := range mapping {
+				if racks[p.leader] == cl.cfg.rack {
+					parts.rackParts = append(parts.rackParts, p)
+				}
+			}
+		}
+		if len(parts.rackParts) > 0 {
+			mapping = parts.rackParts
+		}
+	}
+	return mapping
+}
+
+// Returns the index in mapping that the partitioner chooses for r. This must
+// be called with partsMu locked.
+func (parts *topicPartitions) pick(r *Record, mapping []*topicPartition) int {
+	tlp, ok := parts.partitioner.(TopicBackupPartitioner)
+	if !ok {
+		return parts.partitioner.Partition(r, len(mapping))
+	}
+	if parts.lb == nil {
+		parts.lb = new(leastBackupInput)
+	}
+	parts.lb.mapping = mapping
+	return tlp.PartitionByBackup(r, len(mapping), parts.lb)
+}
+
+// Chooses one partition for all records of a ProduceBatch and buffers them
+// there in one batch, or fails them all.
+func (cl *Client) partitionGroup(parts *topicPartitions, partsData *topicPartitionsData, g *produceGroup) {
+	fail := func(err error) { cl.producer.promiseBatch(batchPromise{recs: g.prs, err: err}) }
+	if partsData.loadErr != nil && !kerr.IsRetriable(partsData.loadErr) {
+		fail(partsData.loadErr)
+		return
+	}
+
+	parts.partsMu.Lock()
+	if parts.partitioner == nil {
+		parts.partitioner = cl.cfg.partitioner.ForTopic(g.prs[0].Topic)
+	}
+	// bufferGroup always starts a new batch, and a partitioner with
+	// OnNewBatch chooses its partition again for each new batch (KIP-480).
+	if onNewBatch, ok := parts.partitioner.(TopicPartitionerOnNewBatch); ok {
+		onNewBatch.OnNewBatch()
+	}
+	var (
+		partition *topicPartition // the partition of the first record that needs a fixed partition
+		first     int             // the index of the record that set partition
+	)
+	for i, pr := range g.prs {
+		if !parts.partitioner.RequiresConsistency(pr.Record) {
+			continue
+		}
+		pick := parts.pick(pr.Record, partsData.partitions)
+		if pick < 0 || pick >= len(partsData.partitions) {
+			parts.partsMu.Unlock()
+			fail(fmt.Errorf("record %d: invalid record partitioning choice of %d from %d available", i, pick, len(partsData.partitions)))
+			return
+		}
+		switch p := partsData.partitions[pick]; {
+		case partition == nil:
+			partition, first = p, i
+		case p != partition:
+			parts.partsMu.Unlock()
+			fail(fmt.Errorf("records %d and %d map to partitions %d and %d, but a ProduceBatch produces to one partition", first, i, partition.records.partition, p.records.partition))
+			return
+		}
+	}
+	// Without a fixed partition, the partitioner chooses once per
+	// ProduceBatch. Choosing for every record would move
+	// RoundRobinPartitioner len(rs) partitions per ProduceBatch.
+	if partition == nil {
+		mapping := cl.writableMapping(parts, partsData)
+		pick := parts.pick(g.prs[0].Record, mapping)
+		if pick < 0 || pick >= len(mapping) {
+			parts.partsMu.Unlock()
+			fail(fmt.Errorf("invalid record partitioning choice of %d from %d available", pick, len(mapping)))
+			return
+		}
+		partition = mapping[pick]
+	}
+	parts.partsMu.Unlock()
+
+	partition.records.bufferGroup(g.prs)
 }
 
 // ProducerID returns, loading if necessary, the current producer ID and epoch.
@@ -1281,10 +1502,10 @@ func (cl *Client) doInitProducerID(ctxFn func() context.Context, lastID int64, l
 	return &producerID{resp.ProducerID, resp.ProducerEpoch, nil}, true
 }
 
-// partitionsForTopicProduce returns the topic partitions for a record.
-// If the topic is not loaded yet, this buffers the record and returns
-// nil, nil.
-func (cl *Client) partitionsForTopicProduce(pr promisedRec) (*topicPartitions, *topicPartitionsData) {
+// partitionsForTopicProduce returns the topic partitions for a record. If the
+// topic is not loaded yet, this buffers the record and rest (the other records
+// of a ProduceBatch) and returns nil, nil.
+func (cl *Client) partitionsForTopicProduce(pr promisedRec, rest []promisedRec) (*topicPartitions, *topicPartitionsData) {
 	p := &cl.producer
 	topic := pr.Topic
 
@@ -1308,6 +1529,9 @@ func (cl *Client) partitionsForTopicProduce(pr promisedRec) (*topicPartitions, *
 				p.unknownTopicsMu.Lock()
 				p.topics.storeTopics([]string{topic})
 				cl.addUnknownTopicRecord(pr)
+				for _, pr := range rest {
+					cl.addUnknownTopicRecord(pr)
+				}
 				cl.triggerUpdateMetadataNow("forced load because we are producing to a topic for the first time")
 				p.unknownTopicsMu.Unlock()
 				p.topicsMu.Unlock()
@@ -1346,6 +1570,9 @@ func (cl *Client) partitionsForTopicProduce(pr promisedRec) (*topicPartitions, *
 			return parts, v
 		}
 		cl.addUnknownTopicRecord(pr)
+		for _, pr := range rest {
+			cl.addUnknownTopicRecord(pr)
+		}
 		cl.triggerUpdateMetadata(false, "reload trigger due to produce topic still not known")
 		p.unknownTopicsMu.Unlock()
 

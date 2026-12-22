@@ -340,7 +340,8 @@ var (
 
 	// ErrMaxBuffered is returned when the maximum amount of records are
 	// buffered and either manual flushing is enabled or you are using
-	// TryProduce.
+	// TryProduce. ProduceBatch also fails with it if its records could never
+	// fit under MaxBufferedRecords or MaxBufferedBytes.
 	ErrMaxBuffered = errors.New("the maximum amount of records are buffered, cannot buffer more")
 
 	// ErrAborting is returned for all buffered records while
@@ -551,6 +552,26 @@ func (e *ErrRecordRejected) Error() string {
 
 // Unwrap returns the broker's error.
 func (e *ErrRecordRejected) Unwrap() error { return e.Err }
+
+// The error ProduceBatch passes to its promise when the broker names records of
+// the ProduceBatch as the cause of a rejection.
+type batchErrs []error // the error of each record, in order
+
+func (e batchErrs) Unwrap() []error { return e }
+
+func (e batchErrs) Error() string {
+	var (
+		batch string
+		named []string
+	)
+	for i, err := range e {
+		if rej, ok := errors.AsType[*ErrRecordRejected](err); ok && rej.RecordMessage != "" {
+			batch = (&ErrRecordRejected{Err: rej.Err, Message: rej.Message}).Error()
+			named = append(named, fmt.Sprintf("record %d: %s", i, rej.RecordMessage))
+		}
+	}
+	return batch + ": " + strings.Join(named, "; ")
+}
 
 type errDecompress struct {
 	err error
