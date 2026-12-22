@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"net/http"
 	"net/url"
+	"reflect"
 	"slices"
 	"sort"
 	"strconv"
@@ -395,8 +397,6 @@ func (r *Registry) handleGetSchemaIDsByGUID(w http.ResponseWriter, req *http.Req
    Handlers – Subjects
    ------------------------------------------------------------------------- */
 
-// handleGetSubjects emulates GET /subjects to return a list of all registered
-// subjects.
 // deletedFilter captures the ?deleted and ?deletedOnly query parameters.
 // deletedOnly returns only soft-deleted items, deleted returns active and
 // soft-deleted, and neither returns only active items.
@@ -452,7 +452,7 @@ func hasRuleType(rules *sr.SchemaRuleSet, t string) bool {
 	if rules == nil {
 		return false
 	}
-	for _, rule := range slices.Concat(rules.DomainRules, rules.MigrationRules) {
+	for _, rule := range slices.Concat(rules.DomainRules, rules.MigrationRules, rules.EncodingRules) {
 		if rule.Type == t {
 			return true
 		}
@@ -513,6 +513,8 @@ func (r *Registry) handleGetSchemas(w http.ResponseWriter, req *http.Request) {
 	respondJSON(w, http.StatusOK, page(req, out, schemaSearchLimit))
 }
 
+// handleGetSubjects emulates GET /subjects to return a list of all registered
+// subjects.
 func (r *Registry) handleGetSubjects(w http.ResponseWriter, req *http.Request) {
 	del := parseDeleted(req)
 	// As in Confluent's registry, GET /subjects without a prefix lists every
@@ -799,64 +801,78 @@ func (r *Registry) handleCheckCompatibility(w http.ResponseWriter, req *http.Req
    ------------------------------------------------------------------------- */
 
 // handleGetGlobalConfig emulates GET /config to retrieve the global
-// compatibility level.
+// config.
 func (r *Registry) handleGetGlobalConfig(w http.ResponseWriter, req *http.Request) {
 	r.getConfig(w, req, "")
 }
 
 // handlePutGlobalConfig emulates PUT /config to update the global
-// compatibility level.
+// config.
 func (r *Registry) handlePutGlobalConfig(w http.ResponseWriter, req *http.Request) {
 	r.putConfig(w, req, "")
 }
 
 // handleGetSubjectConfig emulates GET /config/{subject} to retrieve a
-// subject's compatibility level.
+// subject's config.
 func (r *Registry) handleGetSubjectConfig(w http.ResponseWriter, req *http.Request) {
 	r.getConfig(w, req, req.PathValue("subject"))
 }
 
 // handlePutSubjectConfig emulates PUT /config/{subject} to update a subject's
-// compatibility level.
+// config.
 func (r *Registry) handlePutSubjectConfig(w http.ResponseWriter, req *http.Request) {
 	r.putConfig(w, req, req.PathValue("subject"))
 }
 
 // Serves GET /config and GET /config/{subject}, as Confluent's registry does:
-// with ?defaultToGlobal=true, the level that applies to subject, else the level
-// set for subject. A subject without a level returns 40408, and the global
-// level is the default until it is set.
+// with ?defaultToGlobal=true, the config that applies to subject, else the
+// config set for subject. A subject without a config returns 40408, except the
+// global subject and a subject in the .__GLOBAL context. A config without a
+// level has the default level.
 func (r *Registry) getConfig(w http.ResponseWriter, req *http.Request, subject string) {
 	defaultToGlobal := req.URL.Query().Get("defaultToGlobal") == "true"
 
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 
-	level, ok := r.compats[subject]
+	c, ok := r.configs[subject]
 	switch {
 	case defaultToGlobal:
-		level = r.compatInScopeLocked(subject)
-	case !ok && subject == "":
-		level = r.defaultCompat
-	case !ok:
+		c = r.configInScopeLocked(subject)
+	case !ok && subject != "" && subjectContext(subject) != ".__GLOBAL":
 		r.handleAPIError(w, errCompatNotConfigured(subject))
 		return
 	}
-	respondJSON(w, http.StatusOK, map[string]sr.CompatibilityLevel{"compatibilityLevel": r.levelOf(level)})
+	respondJSON(w, http.StatusOK, c.orLevel(r.defaultCompat))
 }
 
 // Serves PUT /config and PUT /config/{subject}. As in Confluent's registry, a
-// body without a level keeps the level that is set, a null level removes it,
-// and a subject in read-only mode refuses the change.
+// field that is not in the body keeps its value, a null field is removed, and a
+// subject in read-only mode refuses the change. A level that does not exist
+// returns 42203, a null body returns 422, and a body or field of the wrong type
+// returns 400. The response is the config that is set after the change.
 func (r *Registry) putConfig(w http.ResponseWriter, req *http.Request, subject string) {
-	req.Body = http.MaxBytesReader(w, req.Body, 1<<10)
-	var body struct {
-		Compatibility json.RawMessage `json:"compatibility"`
-	}
+	req.Body = http.MaxBytesReader(w, req.Body, 1<<20)
+	var body map[string]json.RawMessage
 	var level sr.CompatibilityLevel
-	err := decodeJSONRequest(req.Body, &body, func(string) *registryError { return errInvalidCompatLevel() })
-	if err == nil && body.Compatibility != nil && string(body.Compatibility) != "null" {
-		if json.Unmarshal(body.Compatibility, &level) != nil || level.String() == "" {
+	wrongType := func(string) *registryError {
+		return newErr(http.StatusBadRequest, http.StatusBadRequest, "The config or one of its fields has the wrong type")
+	}
+	err := decodeJSONRequest(req.Body, &body, wrongType)
+	if err == nil && body == nil {
+		err = newErr(http.StatusUnprocessableEntity, http.StatusUnprocessableEntity, "The config must not be null")
+	}
+	compat, hasCompat := body["compatibility"]
+	delete(body, "compatibility") // the level is stored under levelField
+	delete(body, "-")             // the JSON tag of SendEmpty, which is not a config field
+	if err == nil {
+		b, _ := json.Marshal(body)
+		if json.Unmarshal(b, new(sr.SetCompatibility)) != nil || hasCompat && strings.ContainsRune("{[", rune(compat[0])) {
+			err = wrongType("")
+		}
+	}
+	if err == nil && hasCompat && string(compat) != "null" {
+		if json.Unmarshal(compat, &level) != nil || level.String() == "" {
 			err = errInvalidCompatLevel()
 		}
 	}
@@ -876,19 +892,31 @@ func (r *Registry) putConfig(w http.ResponseWriter, req *http.Request, subject s
 		r.handleAPIError(w, err)
 		return
 	}
-	if body.Compatibility == nil {
-		level = r.compats[subject]
+	c := r.ensureConfigLocked(subject)
+	switch {
+	case level != 0:
+		c.setLevel(level)
+	case hasCompat:
+		delete(c, levelField)
 	}
-	r.compats[subject] = level
-	resp := make(map[string]sr.CompatibilityLevel)
-	if level != 0 {
-		resp["compatibility"] = level
+	for _, f := range reflect.VisibleFields(reflect.TypeFor[sr.SetCompatibility]()) {
+		field, _, _ := strings.Cut(f.Tag.Get("json"), ",")
+		if v, ok := body[field]; ok && string(v) != "null" {
+			c[field] = v
+		} else if ok {
+			delete(c, field)
+		}
+	}
+	resp := maps.Clone(c)
+	if v, ok := c[levelField]; ok {
+		delete(resp, levelField)
+		resp["compatibility"] = v
 	}
 	respondJSON(w, http.StatusOK, resp)
 }
 
 // handleDeleteGlobalConfig emulates DELETE /config, which removes the global
-// compatibility level and returns the level that was in effect, as Confluent's
+// config and returns the config that was in effect, as Confluent's
 // registry does.
 func (r *Registry) handleDeleteGlobalConfig(w http.ResponseWriter, _ *http.Request) {
 	r.mu.Lock()
@@ -898,25 +926,22 @@ func (r *Registry) handleDeleteGlobalConfig(w http.ResponseWriter, _ *http.Reque
 		r.handleAPIError(w, err)
 		return
 	}
-	level, ok := r.compats[""]
-	if !ok {
-		level = r.defaultCompat
-	}
-	delete(r.compats, "")
-	respondJSON(w, http.StatusOK, map[string]sr.CompatibilityLevel{"compatibilityLevel": r.levelOf(level)})
+	c := r.configs[""]
+	delete(r.configs, "")
+	respondJSON(w, http.StatusOK, c.orLevel(r.defaultCompat))
 }
 
 // handleDeleteSubjectConfig emulates DELETE /config/{subject}, which removes the
-// compatibility level of a subject and returns it, as Confluent's registry
-// does. A subject without a level returns 40401.
+// config of a subject and returns it, as Confluent's registry does. A subject
+// without a config returns 40401, except in the .__GLOBAL context.
 func (r *Registry) handleDeleteSubjectConfig(w http.ResponseWriter, req *http.Request) {
 	subject := req.PathValue("subject")
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	level, ok := r.compats[subject]
-	if !ok {
+	c, ok := r.configs[subject]
+	if !ok && subjectContext(subject) != ".__GLOBAL" {
 		r.handleAPIError(w, errSubjectNotFound(subject))
 		return
 	}
@@ -924,8 +949,8 @@ func (r *Registry) handleDeleteSubjectConfig(w http.ResponseWriter, req *http.Re
 		r.handleAPIError(w, err)
 		return
 	}
-	delete(r.compats, subject)
-	respondJSON(w, http.StatusOK, map[string]sr.CompatibilityLevel{"compatibilityLevel": r.levelOf(level)})
+	delete(r.configs, subject)
+	respondJSON(w, http.StatusOK, c.orLevel(r.defaultCompat))
 }
 
 /* -------------------------------------------------------------------------
