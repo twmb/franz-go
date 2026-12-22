@@ -19,10 +19,7 @@ import (
 
 func TestSchemaRegistry(t *testing.T) {
     // Create mock registry
-    reg := srfake.New(
-        srfake.WithAuth("Bearer token"),
-        srfake.WithGlobalCompat(sr.CompatBackward),
-    )
+    reg := srfake.New(srfake.WithGlobalCompat(sr.CompatBackward))
     defer reg.Close()
 
     // Seed with a schema
@@ -109,7 +106,7 @@ func TestSchemaIncompatibility(t *testing.T) {
     client, _ := sr.NewClient(sr.URLs(reg.URL()))
     
     // This will return a properly typed ResponseError
-    compatible, err := client.Compatible(context.Background(), schema, "test-subject", sr.VersionLatest)
+    _, err := client.CheckCompatibility(context.Background(), "test-subject", -1, schema)
     if err == nil {
         t.Error("Expected compatibility error")
     }
@@ -141,7 +138,7 @@ The mock implements the core Schema Registry endpoints:
 - **Schemas**: `GET /schemas/ids/{id}`, `GET /schemas/ids/{id}/schema`, `GET /schemas/ids/{id}/versions`, `GET /schemas/guids/{guid}`, `GET /schemas/guids/{guid}/ids`
 - **Subjects**: `GET /subjects`, `GET /subjects/{subject}/versions`, `POST /subjects/{subject}/versions`
 - **Versions**: `GET /subjects/{subject}/versions/{version}`, `DELETE /subjects/{subject}/versions/{version}`
-- **Config**: `GET /config`, `PUT /config`, `GET /config/{subject}`, `PUT /config/{subject}`
+- **Config**: `GET /config`, `PUT /config`, `GET /config/{subject}`, `PUT /config/{subject}`, `DELETE /config`, `DELETE /config/{subject}`
 - **Compatibility**: `POST /compatibility/subjects/{subject}/versions/{version}`
 - **References**: `GET /subjects/{subject}/versions/{version}/referencedby`
 
@@ -179,6 +176,8 @@ reg.Reset()
 This mock implements only the basic Schema Registry functionality. Newer advanced features are not supported:
 
 - **Compatibility checking**: Always returns `true` (use interceptors for testing failures)
+- **Config**: Every field that `sr.SetCompatibility` can send is stored and returned, but none changes how the registry handles schemas, and rule sets are not validated
+- **Schema tags**: The `findTags` parameter is ignored, so no response has `schemaTags`
 - **Schema validation**: Basic validation only, no full schema evolution checking
 - **Schema equality**: Avro and JSON schemas are compared as JSON, ignoring key order and whitespace, and protobuf schemas as text; the `normalize` parameter is ignored
 - **Authentication**: Simplified bearer token only

@@ -730,6 +730,91 @@ func TestSubjectHandlers(t *testing.T) {
 			wantBody:   `{"compatibilityLevel": "BACKWARD"}`,
 		},
 		{
+			name:   "PUT /config/{s} - changes only the fields in the body",
+			method: "PUT",
+			path:   "/config/user-topic-value",
+			body:   `{"normalize": false, "alias": null, "validateRules": true}`,
+			setup: func(r *srfake.Registry) {
+				put(r, "/config/user-topic-value", `{"compatibility": "FULL", "normalize": true, "alias": "a", "compatibilityGroup": "g"}`)
+			},
+			wantStatus: http.StatusOK,
+			wantBody:   `{"compatibility": "FULL", "normalize": false, "validateRules": true, "compatibilityGroup": "g"}`,
+		},
+		{
+			name:       "PUT /config/{s} - field of the wrong type returns 400",
+			method:     "PUT",
+			path:       "/config/user-topic-value",
+			body:       `{"normalize": "yes"}`,
+			wantStatus: http.StatusBadRequest,
+			wantBody:   `{"error_code": 400, "message": "The config or one of its fields has the wrong type"}`,
+		},
+		{
+			name:       "PUT /config/{s} - null body returns 422",
+			method:     "PUT",
+			path:       "/config/user-topic-value",
+			body:       `null`,
+			wantStatus: http.StatusUnprocessableEntity,
+			wantBody:   `{"error_code": 422, "message": "The config must not be null"}`,
+		},
+		{
+			name:       "PUT /config/{s} - array body returns 400",
+			method:     "PUT",
+			path:       "/config/user-topic-value",
+			body:       `[]`,
+			wantStatus: http.StatusBadRequest,
+			wantBody:   `{"error_code": 400, "message": "The config or one of its fields has the wrong type"}`,
+		},
+		{
+			name:       "PUT /config/{s} - object level returns 400",
+			method:     "PUT",
+			path:       "/config/user-topic-value",
+			body:       `{"compatibility": {}}`,
+			wantStatus: http.StatusBadRequest,
+			wantBody:   `{"error_code": 400, "message": "The config or one of its fields has the wrong type"}`,
+		},
+		{
+			name:       "PUT /config/{s} - unknown field is not stored",
+			method:     "PUT",
+			path:       "/config/user-topic-value",
+			body:       `{"alias": "a", "-": 1}`,
+			wantStatus: http.StatusOK,
+			wantBody:   `{"alias": "a"}`,
+		},
+		{
+			name:       "PUT /config/{s} - body over 1KiB",
+			method:     "PUT",
+			path:       "/config/user-topic-value",
+			body:       `{"compatibilityGroup": "` + strings.Repeat("g", 2<<10) + `"}`,
+			wantStatus: http.StatusOK,
+			wantBody:   `{"compatibilityGroup": "` + strings.Repeat("g", 2<<10) + `"}`,
+		},
+		{
+			name:   "GET /config/{s}?defaultToGlobal=true - each field but the alias is inherited",
+			method: "GET",
+			path:   "/config/user-topic-value?defaultToGlobal=true",
+			setup: func(r *srfake.Registry) {
+				put(r, "/config/:.__GLOBAL:", `{"validateFields": true, "compatibilityGroup": "far"}`)
+				put(r, "/config", `{"compatibility": "FULL", "alias": "a", "compatibilityGroup": "near"}`)
+				put(r, "/config/user-topic-value", `{"normalize": true}`)
+			},
+			wantStatus: http.StatusOK,
+			wantBody:   `{"compatibilityLevel": "FULL", "normalize": true, "validateFields": true, "compatibilityGroup": "near"}`,
+		},
+		{
+			name:       "GET /config/:.__GLOBAL: - not set answers the default level",
+			method:     "GET",
+			path:       "/config/:.__GLOBAL:",
+			wantStatus: http.StatusOK,
+			wantBody:   `{"compatibilityLevel": "BACKWARD"}`,
+		},
+		{
+			name:       "DELETE /config/:.__GLOBAL: - not set answers the default level",
+			method:     "DELETE",
+			path:       "/config/:.__GLOBAL:",
+			wantStatus: http.StatusOK,
+			wantBody:   `{"compatibilityLevel": "BACKWARD"}`,
+		},
+		{
 			name:       "PUT /mode/{s} - null mode",
 			method:     "PUT",
 			path:       "/mode/user-topic-value",
@@ -1056,9 +1141,13 @@ func TestSubjectHandlers(t *testing.T) {
 					Schema:        productSchema.Schema,
 					SchemaRuleSet: &sr.SchemaRuleSet{DomainRules: []sr.SchemaRule{{Name: "r", Type: "CEL"}}},
 				})
+				r.SeedSchema("c", 1, 3, sr.Schema{
+					Schema:        productSchema.Schema,
+					SchemaRuleSet: &sr.SchemaRuleSet{EncodingRules: []sr.SchemaRule{{Name: "r", Type: "CEL"}}},
+				})
 			},
 			wantStatus: http.StatusOK,
-			wantBody:   `[{"subject":"b","version":1,"id":2,"guid":"3e3328fa-a65f-8325-b14d-93ec4ea81772","schema":"{\"type\":\"record\",\"name\":\"Product\",\"fields\":[{\"name\":\"sku\",\"type\":\"string\"}]}","ruleSet":{"domainRules":[{"name":"r","kind":"TRANSFORM","mode":"UPGRADE","type":"CEL","tags":null,"expr":""}]}}]`,
+			wantBody:   `[{"subject":"b","version":1,"id":2,"guid":"3e3328fa-a65f-8325-b14d-93ec4ea81772","schema":"{\"type\":\"record\",\"name\":\"Product\",\"fields\":[{\"name\":\"sku\",\"type\":\"string\"}]}","ruleSet":{"domainRules":[{"name":"r","kind":"TRANSFORM","mode":"UPGRADE","type":"CEL","tags":null,"expr":""}]}},{"subject":"c","version":1,"id":3,"guid":"3e3328fa-a65f-8325-b14d-93ec4ea81772","schema":"{\"type\":\"record\",\"name\":\"Product\",\"fields\":[{\"name\":\"sku\",\"type\":\"string\"}]}","ruleSet":{"encodingRules":[{"name":"r","kind":"TRANSFORM","mode":"UPGRADE","type":"CEL","tags":null,"expr":""}]}}]`,
 		},
 	}
 
@@ -2175,6 +2264,37 @@ func TestClientIntegration(t *testing.T) {
 				return finalResults[0].Level, nil
 			},
 			wantResult: sr.CompatBackward,
+		},
+		{
+			name: "SetCompatibility - a second call keeps the settings it leaves out",
+			act: func(_ *testing.T, cl *sr.Client) (any, error) {
+				ctx, no := context.Background(), false
+				for _, c := range []sr.SetCompatibility{
+					{Level: sr.CompatFull, Normalize: true, ValidateFields: &no, Group: "g"},
+					{Level: sr.CompatNone},
+				} {
+					if err := cl.SetCompatibility(ctx, c, subject)[0].Err; err != nil {
+						return nil, err
+					}
+				}
+				return cl.Compatibility(ctx, subject)[0], nil
+			},
+			wantResult: sr.CompatibilityResult{Subject: subject, Level: sr.CompatNone, Normalize: true, ValidateFields: new(bool), Group: "g"},
+		},
+		{
+			name: "SetCompatibility - SendEmpty removes settings",
+			act: func(_ *testing.T, cl *sr.Client) (any, error) {
+				for _, c := range []sr.SetCompatibility{
+					{Level: sr.CompatFull, Alias: "a", Normalize: true, Group: "g"},
+					{Level: sr.CompatFull, SendEmpty: sr.ConfigAlias | sr.ConfigNormalize},
+				} {
+					if err := cl.SetCompatibility(context.Background(), c, subject)[0].Err; err != nil {
+						return nil, err
+					}
+				}
+				return cl.Compatibility(context.Background(), subject)[0], nil
+			},
+			wantResult: sr.CompatibilityResult{Subject: subject, Level: sr.CompatFull, Group: "g"},
 		},
 		{
 			name: "CreateSchema - reference to its own subject before the subject exists",

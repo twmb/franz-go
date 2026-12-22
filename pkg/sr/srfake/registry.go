@@ -13,8 +13,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"hash/fnv"
+	"maps"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -100,11 +102,10 @@ type Registry struct {
 	// stays until DELETE /contexts removes it.
 	contexts map[string]bool
 
-	// compats and modes are the compatibility levels and modes that are set,
-	// by subject. As in Confluent's registry, the empty subject is the global
-	// setting, and ":.ctx:" is the setting of context .ctx. A zero level is a
-	// subject that is configured without a level.
-	compats       map[string]sr.CompatibilityLevel
+	// configs and modes are the configs and modes that are set, by subject.
+	// As in Confluent's registry, the empty subject is the global setting,
+	// and ":.ctx:" is the setting of context .ctx.
+	configs       map[string]config
 	modes         map[string]sr.Mode
 	defaultCompat sr.CompatibilityLevel // the global level when none is set
 
@@ -146,7 +147,7 @@ func NewRegistry(opts ...Option) *Registry {
 		highestID:     make(map[string]int),
 		idsByGUID:     make(map[contextGUID]int),
 		contexts:      make(map[string]bool),
-		compats:       make(map[string]sr.CompatibilityLevel),
+		configs:       make(map[string]config),
 		modes:         make(map[string]sr.Mode),
 		defaultCompat: sr.CompatBackward,
 	}
@@ -226,7 +227,7 @@ func NewRegistry(opts ...Option) *Registry {
 func (r *Registry) Handler() http.Handler { return r.handler }
 
 // Close shuts down the underlying server, if New started one. It is a no-op
-// for registries created via NewHandler.
+// for registries created via NewRegistry.
 func (r *Registry) Close() {
 	if r.srv != nil {
 		r.srv.Close()
@@ -234,7 +235,7 @@ func (r *Registry) Close() {
 }
 
 // URL returns the base URL of the running mock, or "" if the registry was
-// created via NewHandler (no server started).
+// created via NewRegistry (no server started).
 func (r *Registry) URL() string {
 	if r.srv != nil {
 		return r.srv.URL
@@ -431,7 +432,7 @@ func (r *Registry) SetCompat(subject string, c sr.CompatibilityLevel) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	r.compats[subject] = c
+	r.ensureConfigLocked(subject).setLevel(c)
 	return nil
 }
 
@@ -471,7 +472,7 @@ func (r *Registry) Reset() {
 	r.highestID = make(map[string]int)
 	r.idsByGUID = make(map[contextGUID]int)
 	r.contexts = make(map[string]bool)
-	r.compats = make(map[string]sr.CompatibilityLevel)
+	r.configs = make(map[string]config)
 	r.modes = make(map[string]sr.Mode)
 }
 
@@ -482,25 +483,47 @@ func scopeKeys(subject string) []string {
 	return []string{subject, qualifiedContext(subjectContext(subject)), ":.__GLOBAL:"}
 }
 
-// Returns the compatibility level that applies to subject. The caller must
-// hold the lock.
-func (r *Registry) compatInScopeLocked(subject string) sr.CompatibilityLevel {
-	for _, key := range scopeKeys(subject) {
-		if c, ok := r.compats[key]; ok {
-			return r.levelOf(c)
-		}
-	}
-	return r.defaultCompat
+// config is what is set for one subject: the JSON of each field, by its name in
+// a GET /config response.
+type config map[string]json.RawMessage
+
+const levelField = "compatibilityLevel"
+
+func (c config) setLevel(level sr.CompatibilityLevel) {
+	c[levelField], _ = json.Marshal(level)
 }
 
-// Returns the level that a set compatibility c answers with: as in
-// Confluent's registry, a subject configured without a level answers with the
-// default level.
-func (r *Registry) levelOf(c sr.CompatibilityLevel) sr.CompatibilityLevel {
-	if c == 0 {
-		return r.defaultCompat
+// Returns a copy of c that has level if c has no level.
+func (c config) orLevel(level sr.CompatibilityLevel) config {
+	dup := make(config)
+	dup.setLevel(level)
+	maps.Copy(dup, c)
+	return dup
+}
+
+// Returns the config of subject to change, which is empty if none is set. The
+// caller must hold the lock.
+func (r *Registry) ensureConfigLocked(subject string) config {
+	c, ok := r.configs[subject]
+	if !ok {
+		c = make(config)
+		r.configs[subject] = c
 	}
 	return c
+}
+
+// Returns the config that applies to subject: as in Confluent's registry, each
+// field comes from the nearest scope that sets the field, except that an alias
+// is not inherited by a scope that has a config. The caller must hold the lock.
+func (r *Registry) configInScopeLocked(subject string) config {
+	merged := make(config)
+	for _, key := range slices.Backward(scopeKeys(subject)) {
+		if c, ok := r.configs[key]; ok {
+			delete(merged, "alias")
+			maps.Copy(merged, c)
+		}
+	}
+	return merged.orLevel(r.defaultCompat)
 }
 
 // Returns the mode that applies to subject. The caller must hold the lock.
@@ -514,8 +537,7 @@ func (r *Registry) modeInScopeLocked(subject string) sr.Mode {
 }
 
 // Returns an error if subject is in read-only mode, which refuses deletes and
-// compatibility changes, as in Confluent's registry. The caller must hold the
-// lock.
+// config changes, as in Confluent's registry. The caller must hold the lock.
 func (r *Registry) errReadOnlyLocked(subject string) error {
 	if r.modeInScopeLocked(subject) == sr.ModeReadOnly {
 		return errModeRefuses(subject, "is in read-only mode")
@@ -547,7 +569,7 @@ func (r *Registry) sortedContextsLocked() []string {
 // version of subject is permanently deleted. The caller must hold the lock.
 func (r *Registry) removeSubjectLocked(subject string) {
 	delete(r.subjects, subject)
-	delete(r.compats, subject)
+	delete(r.configs, subject)
 	delete(r.modes, subject)
 }
 

@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"reflect"
 	"strconv"
 	"strings"
@@ -56,7 +58,10 @@ func TestSchemaRegistryAPI(t *testing.T) {
 					output = CompatibilityResult{Subject: dummySchema.Subject, Level: CompatFull}
 				}
 			case "/config/bar":
-				output = json.RawMessage(`{"compatibility":"NONE","defaultMetadata":{"properties":{"k":"dm"}},"overrideMetadata":{"properties":{"k":"om"}},"defaultRuleSet":{"domainRules":[{"name":"dr"}]},"overrideRuleSet":{"domainRules":[{"name":"or"}]}}`)
+				output = json.RawMessage(`{"compatibility":"NONE","validateFields":true,"validateRules":true,"defaultMetadata":{"properties":{"k":"dm"}},"overrideMetadata":{"properties":{"k":"om"}},"defaultRuleSet":{"domainRules":[{"name":"dr"}],"encodingRules":[{"name":"er"}],"enableAt":"CLIENT"},"overrideRuleSet":{"domainRules":[{"name":"or"}]}}`)
+			case "/config/echo":
+				body, _ := io.ReadAll(r.Body)
+				output = map[string]string{"compatibilityGroup": string(body)}
 			case "/config":
 				output = json.RawMessage(`{}`)
 			case "/mode":
@@ -102,6 +107,8 @@ func TestSchemaRegistryAPI(t *testing.T) {
 				output = dummySchema.Schema.Schema
 			case "/subjects/foo/versions/1/referencedby":
 				output = []int{2}
+			case "/subjects/tagged/versions/1":
+				output = json.RawMessage(`{"schemaTags":[{"schemaEntity":{"entityPath":"foo.str","entityType":"sr_field"},"tags":["` + r.URL.Query().Get("findTags") + `"]}]}`)
 			case "/subjects/bar/versions/1":
 				output = dummySchemaWithRef
 			case "/schemas":
@@ -293,6 +300,14 @@ func TestSchemaRegistryAPI(t *testing.T) {
 			expected: `null`,
 		},
 		{
+			name: "get schema tags",
+			fn: func() (any, error) {
+				ss, err := c.SchemaByVersion(WithParams(ctx, RawParams(url.Values{"findTags": {"PII"}})), "tagged", 1)
+				return ss.SchemaTags, err
+			},
+			expected: `[{"schemaEntity":{"entityPath":"foo.str","entityType":"sr_field"},"tags":["PII"]}]`,
+		},
+		{
 			name:     "get schema references",
 			fn:       func() (any, error) { return c.SchemaReferences(ctx, dummySchema.Subject, dummySchema.Version) },
 			expected: `[{"subject":"bar","version":1,"id":2,"guid":"aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee","schema":"{\"name\":\"bar\",  \"type\": \"record\", \"fields\":[{\"name\":\"data\", \"type\": \"foo\"}]}}","references":[{"name":"foo","subject":"foo","version":1}]}]`,
@@ -331,6 +346,8 @@ func TestSchemaRegistryAPI(t *testing.T) {
 				rules := func() *SchemaRuleSet { return &SchemaRuleSet{DomainRules: []SchemaRule{{Name: "sent"}}} }
 				in := SetCompatibility{
 					Level:            CompatFull,
+					ValidateFields:   new(bool),
+					ValidateRules:    new(bool),
 					DefaultMetadata:  meta(),
 					OverrideMetadata: meta(),
 					DefaultRuleSet:   rules(),
@@ -339,7 +356,64 @@ func TestSchemaRegistryAPI(t *testing.T) {
 				results := c.SetCompatibility(ctx, in, "bar", GlobalSubject)
 				return []any{results[0], results[1], in}, errors.Join(results[0].Err, results[1].Err)
 			},
-			expected: `[{"compatibilityLevel":"NONE","alias":"","normalize":false,"compatibilityGroup":"","defaultMetadata":{"properties":{"k":"dm"}},"overrideMetadata":{"properties":{"k":"om"}},"defaultRuleSet":{"domainRules":[{"name":"dr","kind":"TRANSFORM","mode":"UPGRADE","type":"","tags":null,"expr":""}]},"overrideRuleSet":{"domainRules":[{"name":"or","kind":"TRANSFORM","mode":"UPGRADE","type":"","tags":null,"expr":""}]}},{"compatibilityLevel":"FULL","alias":"","normalize":false,"compatibilityGroup":"","defaultMetadata":{"properties":{"k":"sent"}},"overrideMetadata":{"properties":{"k":"sent"}},"defaultRuleSet":{"domainRules":[{"name":"sent","kind":"TRANSFORM","mode":"UPGRADE","type":"","tags":null,"expr":""}]},"overrideRuleSet":{"domainRules":[{"name":"sent","kind":"TRANSFORM","mode":"UPGRADE","type":"","tags":null,"expr":""}]}},{"compatibility":"FULL","defaultMetadata":{"properties":{"k":"sent"}},"overrideMetadata":{"properties":{"k":"sent"}},"defaultRuleSet":{"domainRules":[{"name":"sent","kind":"TRANSFORM","mode":"UPGRADE","type":"","tags":null,"expr":""}]},"overrideRuleSet":{"domainRules":[{"name":"sent","kind":"TRANSFORM","mode":"UPGRADE","type":"","tags":null,"expr":""}]}}]`,
+			expected: `[{"compatibilityLevel":"NONE","alias":"","normalize":false,"validateFields":true,"validateRules":true,"compatibilityGroup":"","defaultMetadata":{"properties":{"k":"dm"}},"overrideMetadata":{"properties":{"k":"om"}},"defaultRuleSet":{"domainRules":[{"name":"dr","kind":"TRANSFORM","mode":"UPGRADE","type":"","tags":null,"expr":""}],"encodingRules":[{"name":"er","kind":"TRANSFORM","mode":"UPGRADE","type":"","tags":null,"expr":""}],"enableAt":"CLIENT"},"overrideRuleSet":{"domainRules":[{"name":"or","kind":"TRANSFORM","mode":"UPGRADE","type":"","tags":null,"expr":""}]}},{"compatibilityLevel":"FULL","alias":"","normalize":false,"validateFields":false,"validateRules":false,"compatibilityGroup":"","defaultMetadata":{"properties":{"k":"sent"}},"overrideMetadata":{"properties":{"k":"sent"}},"defaultRuleSet":{"domainRules":[{"name":"sent","kind":"TRANSFORM","mode":"UPGRADE","type":"","tags":null,"expr":""}]},"overrideRuleSet":{"domainRules":[{"name":"sent","kind":"TRANSFORM","mode":"UPGRADE","type":"","tags":null,"expr":""}]}},{"compatibility":"FULL","validateFields":false,"validateRules":false,"defaultMetadata":{"properties":{"k":"sent"}},"overrideMetadata":{"properties":{"k":"sent"}},"defaultRuleSet":{"domainRules":[{"name":"sent","kind":"TRANSFORM","mode":"UPGRADE","type":"","tags":null,"expr":""}]},"overrideRuleSet":{"domainRules":[{"name":"sent","kind":"TRANSFORM","mode":"UPGRADE","type":"","tags":null,"expr":""}]}}]`,
+		},
+		{
+			name: "set compatibility sends only what is set", // the group in each response is the request body
+			fn: func() (any, error) {
+				var sent []string
+				for _, in := range []SetCompatibility{
+					{Level: CompatFull, Group: "g"},
+					{Level: CompatFull, Normalize: true},
+					{Level: CompatFull, Group: "g", SendEmpty: ConfigGroup | ConfigNormalize},
+					{Level: CompatFull, SendEmpty: ConfigAlias},
+					{Level: CompatFull, SendEmpty: ConfigDefaultMetadata},
+					{Level: CompatFull, SendEmpty: ConfigOverrideMetadata},
+					{Level: CompatFull, SendEmpty: ConfigDefaultRuleSet},
+					{Level: CompatFull, SendEmpty: ConfigOverrideRuleSet},
+				} {
+					r := c.SetCompatibility(ctx, in, "echo")[0]
+					if r.Err != nil {
+						return nil, r.Err
+					}
+					sent = append(sent, r.Group)
+				}
+				return sent, nil
+			},
+			expected: `["{\"compatibility\":\"FULL\",\"compatibilityGroup\":\"g\"}","{\"compatibility\":\"FULL\",\"normalize\":true}","{\"compatibility\":\"FULL\",\"compatibilityGroup\":\"g\",\"normalize\":false}","{\"alias\":null,\"compatibility\":\"FULL\"}","{\"compatibility\":\"FULL\",\"defaultMetadata\":null}","{\"compatibility\":\"FULL\",\"overrideMetadata\":null}","{\"compatibility\":\"FULL\",\"defaultRuleSet\":null}","{\"compatibility\":\"FULL\",\"overrideRuleSet\":null}"]`,
+		},
+		{
+			name: "every field that can be sent empty has a ConfigField", // the fields in expected have no ConfigField on purpose
+			fn: func() (any, error) {
+				b, err := json.Marshal(setCompatibilityBody{Level: CompatFull, SendEmpty: ConfigOverrideRuleSet<<1 - 1})
+				var body map[string]any
+				if err := errors.Join(err, json.Unmarshal(b, &body)); err != nil {
+					return nil, err
+				}
+				var missing []string
+				for _, f := range reflect.VisibleFields(reflect.TypeFor[SetCompatibility]()) {
+					name, _, _ := strings.Cut(f.Tag.Get("json"), ",")
+					if _, ok := body[name]; !ok && name != "-" {
+						missing = append(missing, name)
+					}
+				}
+				return missing, nil
+			},
+			expected: `["validateFields","validateRules"]`,
+		},
+		{
+			name: "reject an unset compatibility level",
+			fn: func() (any, error) {
+				return nil, c.SetCompatibility(ctx, SetCompatibility{Normalize: true}, "echo")[0].Err
+			},
+			err: true,
+		},
+		{
+			name: "reject an unknown ConfigField",
+			fn: func() (any, error) {
+				return nil, c.SetCompatibility(ctx, SetCompatibility{Level: CompatFull, SendEmpty: ConfigOverrideRuleSet << 1}, "echo")[0].Err
+			},
+			err: true,
 		},
 		{
 			name:     "reset subject compatibility",

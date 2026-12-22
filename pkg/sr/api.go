@@ -3,6 +3,7 @@ package sr
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/url"
 	"sort"
@@ -17,7 +18,7 @@ import (
 //
 
 type (
-	// SchemaReference is a way for a one schema to reference another. The
+	// SchemaReference is a way for one schema to reference another. The
 	// details for how referencing is done are type specific; for example,
 	// JSON objects that use the key "$ref" can refer to another schema via
 	// URL. For more details on references, see the following link:
@@ -60,10 +61,13 @@ type (
 		Disabled  bool              `json:"disabled,omitempty"`  // Disabled specifies whether the rule is disabled.
 	}
 
-	// SchemaRuleSet groups migration rules and domain validation rules.
+	// SchemaRuleSet groups migration rules, domain validation rules, and
+	// encoding rules.
 	SchemaRuleSet struct {
 		MigrationRules []SchemaRule `json:"migrationRules,omitempty"`
 		DomainRules    []SchemaRule `json:"domainRules,omitempty"`
+		EncodingRules  []SchemaRule `json:"encodingRules,omitempty"` // EncodingRules apply to the encoded payload, such as to encrypt all of it. Introduced in Confluent Platform 8.0.1.
+		EnableAt       string       `json:"enableAt,omitempty"`      // EnableAt is where the rules run: ALL, CLIENT, GATEWAY, SERVER, or NONE. Requires Confluent Platform 8.0.6+, 8.1.4+, or 8.2.2+.
 	}
 
 	// Schema is the object form of a schema for the HTTP API.
@@ -105,7 +109,25 @@ type (
 		// prefix. Introduced in Confluent Platform 8.x.
 		GUID string `json:"guid,omitempty"`
 
+		// SchemaTags are the tags on the records and fields of this
+		// schema. The registry returns these from SchemaByVersion if you
+		// use [RawParams] to set "findTags" to the tags to find, or to
+		// "*" for all tags.
+		SchemaTags []SchemaTags `json:"schemaTags,omitempty"`
+
 		Schema
+	}
+
+	// SchemaTags are the tags on one record or field of a schema.
+	SchemaTags struct {
+		Entity SchemaEntity `json:"schemaEntity"`
+		Tags   []string     `json:"tags"`
+	}
+
+	// SchemaEntity is a record or field in a schema.
+	SchemaEntity struct {
+		Path string `json:"entityPath"` // Path is the path to the record or field in the schema.
+		Type string `json:"entityType"` // Type is "sr_record" or "sr_field".
 	}
 )
 
@@ -606,7 +628,7 @@ func (cl *Client) SchemaReferences(ctx context.Context, subject string, version 
 	return schemas, firstErr
 }
 
-// SchemaUsagesByID returns all usages of a given schema ID. A single schema's
+// SchemaUsagesByID returns all usages of a given schema ID. A single schema
 // can be reused in many subject-versions; this function can be used to map a
 // schema to all subject-versions that use it.
 //
@@ -685,14 +707,16 @@ const GlobalSubject = ""
 type CompatibilityResult struct {
 	Subject string `json:"-"` // The subject this compatibility result is for, or empty for the global compatibility.
 
-	Level            CompatibilityLevel `json:"compatibilityLevel"` // The subject (or global) compatibility level.
-	Alias            string             `json:"alias"`              // The subject alias, if any.
-	Normalize        bool               `json:"normalize"`          // Whether or not schemas are normalized by default.
-	Group            string             `json:"compatibilityGroup"` // The compatibility group, if any. Only schemas in the same group are checked for compatibility.
-	DefaultMetadata  *SchemaMetadata    `json:"defaultMetadata"`    // Default metadata used for schema registration.
-	OverrideMetadata *SchemaMetadata    `json:"overrideMetadata"`   // Override metadata used for schema registration.
-	DefaultRuleSet   *SchemaRuleSet     `json:"defaultRuleSet"`     // Default rule set used for schema registration.
-	OverrideRuleSet  *SchemaRuleSet     `json:"overrideRuleSet"`    // Override rule set used for schema registration.
+	Level            CompatibilityLevel `json:"compatibilityLevel"`       // The subject (or global) compatibility level.
+	Alias            string             `json:"alias"`                    // The subject alias, if any.
+	Normalize        bool               `json:"normalize"`                // Whether or not schemas are normalized by default.
+	ValidateFields   *bool              `json:"validateFields,omitempty"` // Whether the registry validates field names, or nil if unset.
+	ValidateRules    *bool              `json:"validateRules,omitempty"`  // Whether the registry validates rules, or nil if unset.
+	Group            string             `json:"compatibilityGroup"`       // The compatibility group, if any. Only schemas in the same group are checked for compatibility.
+	DefaultMetadata  *SchemaMetadata    `json:"defaultMetadata"`          // Default metadata used for schema registration.
+	OverrideMetadata *SchemaMetadata    `json:"overrideMetadata"`         // Override metadata used for schema registration.
+	DefaultRuleSet   *SchemaRuleSet     `json:"defaultRuleSet"`           // Default rule set used for schema registration.
+	OverrideRuleSet  *SchemaRuleSet     `json:"overrideRuleSet"`          // Override rule set used for schema registration.
 
 	Err error `json:"-"` // The error received for getting this compatibility.
 }
@@ -703,7 +727,7 @@ type CompatibilityResult struct {
 //
 // This supports params [DefaultToGlobal].
 //
-// This can return 200 or 500 per result.
+// This can return 200, 404, or 500 per result.
 func (cl *Client) Compatibility(ctx context.Context, subjects ...string) []CompatibilityResult {
 	// GET /config/{subject}
 	// GET /config
@@ -738,14 +762,71 @@ func (cl *Client) Compatibility(ctx context.Context, subjects ...string) []Compa
 // The main difference between this and the CompatibilityResult is that this
 // struct marshals the compatibility level as "compatibility".
 type SetCompatibility struct {
-	Level            CompatibilityLevel `json:"compatibility"`                // The subject (or global) compatibility level.
+	Level            CompatibilityLevel `json:"compatibility"`                // The subject (or global) compatibility level. This is required: if this is unset, SetCompatibility returns an error and sends nothing.
 	Alias            string             `json:"alias,omitempty"`              // The subject alias, if any.
-	Normalize        bool               `json:"normalize,omitempty"`          // Whether or not schemas are normalized by default.
+	Normalize        bool               `json:"normalize,omitempty"`          // Whether to normalize schemas by default. To turn this off, set ConfigNormalize in SendEmpty.
+	ValidateFields   *bool              `json:"validateFields,omitempty"`     // Whether the registry validates field names. The registry keeps the current setting if this is nil.
+	ValidateRules    *bool              `json:"validateRules,omitempty"`      // Whether the registry validates rules. The registry keeps the current setting if this is nil.
 	Group            string             `json:"compatibilityGroup,omitempty"` // The compatibility group, if any. Only schemas in the same group are checked for compatibility.
 	DefaultMetadata  *SchemaMetadata    `json:"defaultMetadata,omitempty"`    // Default metadata used for schema registration.
 	OverrideMetadata *SchemaMetadata    `json:"overrideMetadata,omitempty"`   // Override metadata used for schema registration.
 	DefaultRuleSet   *SchemaRuleSet     `json:"defaultRuleSet,omitempty"`     // Default rule set used for schema registration.
 	OverrideRuleSet  *SchemaRuleSet     `json:"overrideRuleSet,omitempty"`    // Override rule set used for schema registration.
+
+	// SendEmpty is the set of fields to send even if they are zero or nil. By
+	// default, such a field is left out of the request, and the registry keeps
+	// the current value of that field.
+	//
+	// A false Normalize is sent as false. Any other zero or nil field is sent
+	// as null, and the registry removes the value of that field. Confluent
+	// Platform honors null from 7.7.4, 7.8.3, 7.9.2, and 8.0.0; older releases
+	// ignore null.
+	SendEmpty ConfigField `json:"-"`
+}
+
+// ConfigField is a set of [SetCompatibility] fields. You can combine fields
+// with |.
+type ConfigField uint16
+
+const (
+	ConfigAlias            ConfigField = 1 << iota // ConfigAlias is the Alias field.
+	ConfigNormalize                                // ConfigNormalize is the Normalize field.
+	ConfigGroup                                    // ConfigGroup is the Group field.
+	ConfigDefaultMetadata                          // ConfigDefaultMetadata is the DefaultMetadata field.
+	ConfigOverrideMetadata                         // ConfigOverrideMetadata is the OverrideMetadata field.
+	ConfigDefaultRuleSet                           // ConfigDefaultRuleSet is the DefaultRuleSet field.
+	ConfigOverrideRuleSet                          // ConfigOverrideRuleSet is the OverrideRuleSet field.
+)
+
+// setCompatibilityBody encodes a SetCompatibility with its SendEmpty fields.
+type setCompatibilityBody SetCompatibility
+
+func (b setCompatibilityBody) MarshalJSON() ([]byte, error) {
+	set, err := json.Marshal(SetCompatibility(b))
+	if err != nil || b.SendEmpty == 0 {
+		return set, err
+	}
+	var body map[string]json.RawMessage
+	if err := json.Unmarshal(set, &body); err != nil {
+		return nil, err
+	}
+	names := []string{ // in the order of the ConfigField constants
+		"alias", "normalize", "compatibilityGroup",
+		"defaultMetadata", "overrideMetadata", "defaultRuleSet", "overrideRuleSet",
+	}
+	if b.SendEmpty>>len(names) != 0 {
+		return nil, fmt.Errorf("unknown fields in SendEmpty: %#b", b.SendEmpty)
+	}
+	for i, name := range names {
+		if _, ok := body[name]; ok || b.SendEmpty&(1<<i) == 0 {
+			continue
+		}
+		body[name] = json.RawMessage("null")
+		if name == "normalize" {
+			body[name] = json.RawMessage("false")
+		}
+	}
+	return json.Marshal(body)
 }
 
 // SetCompatibility sets the compatibility for each requested subject. The
@@ -772,14 +853,17 @@ func (cl *Client) SetCompatibility(ctx context.Context, compat SetCompatibility,
 			// pointers. The result has the sent value of any field
 			// that the response omits.
 			c := compat
+			c.ValidateFields, c.ValidateRules = nil, nil
 			c.DefaultMetadata, c.OverrideMetadata = nil, nil
 			c.DefaultRuleSet, c.OverrideRuleSet = nil, nil
-			err := cl.put(ctx, pathConfig(subject), compat, &c)
+			err := cl.put(ctx, pathConfig(subject), setCompatibilityBody(compat), &c)
 			results[slot] = CompatibilityResult{
 				Subject:          subject,
 				Level:            c.Level,
 				Alias:            c.Alias,
 				Normalize:        c.Normalize,
+				ValidateFields:   cmp.Or(c.ValidateFields, compat.ValidateFields),
+				ValidateRules:    cmp.Or(c.ValidateRules, compat.ValidateRules),
 				Group:            c.Group,
 				DefaultMetadata:  cmp.Or(c.DefaultMetadata, compat.DefaultMetadata),
 				OverrideMetadata: cmp.Or(c.OverrideMetadata, compat.OverrideMetadata),
@@ -798,7 +882,7 @@ func (cl *Client) SetCompatibility(ctx context.Context, compat SetCompatibility,
 // global default. The global compatibility can be reset by either using an
 // empty subject or by specifying no subjects.
 //
-// This can return 200 or 500.
+// This can return 200, 404, or 500.
 func (cl *Client) ResetCompatibility(ctx context.Context, subjects ...string) []CompatibilityResult {
 	// DELETE /config/{subject}
 	if len(subjects) == 0 {
