@@ -165,7 +165,8 @@ func (o Offset) AtEnd() Offset {
 // AtCommitted copies 'o' and returns an offset that is used *only if*
 // there is an existing commit. This is only useful for group consumers.
 // If a partition being consumed does not have a commit, the partition will
-// enter a fatal state and return an error from PollFetches.
+// enter a fatal state and return an error from PollFetches. You can use
+// SetOffsets to start consuming the partition.
 //
 // Using this function automatically opts into [NoResetOffset].
 func (o Offset) AtCommitted() Offset {
@@ -1334,15 +1335,30 @@ func (c *consumer) assignPartitions(assignments map[string]map[int32]Offset, how
 		}
 		c.usingCursors = keep
 
+		// A partition with no offset yet is not in usingCursors: the
+		// offset is still loading, or the group has no commit. We
+		// clear `assigned` for those here.
+		if how == assignInvalidateAll || how == assignInvalidateMatching {
+			for t, tp := range c.tps().load() {
+				lost := assignments[t]
+				for p, part := range tp.load().partitions {
+					if _, ok := lost[int32(p)]; ok || how == assignInvalidateAll {
+						part.cursor.assigned.Store(false)
+					}
+				}
+			}
+		}
+
 		// For any partition that was listing offsets or loading
 		// epochs, we want to ensure that if we are keeping those
 		// partitions, we re-start the list/load.
 		//
 		// Note that we do not need to unset cursors here; anything
 		// that actually resulted in a cursor is forever tracked in
-		// usedCursors. We only do not have used cursors if an
-		// assignment went straight to listing / epoch loading, and
-		// that list/epoch never finished.
+		// usingCursors. We only do not have used cursors if an
+		// assignment went straight to listing / epoch loading and
+		// that list/epoch never finished, or if the group has no
+		// commit under AtCommitted.
 		switch how {
 		case assignWithoutInvalidating:
 			// Nothing to do -- this is handled above.
@@ -1354,23 +1370,31 @@ func (c *consumer) assignPartitions(assignments map[string]map[int32]Offset, how
 			// no cursor in use, and the load would start the partition
 			// at the load's offset rather than the set offset: we drop
 			// the load and assign the set offset below like a new
-			// assignment. Any other partition has no cursor in use and
-			// no load: the partition is not being consumed, and we
-			// drop the partition.
-			loading := make(map[string]map[int32]Offset)
+			// assignment. A partition with no commit under AtCommitted
+			// has no cursor in use and no load, and starts at the set
+			// offset as well. Any other partition is not being
+			// consumed, and we drop the partition.
+			unstarted := make(map[string]map[int32]Offset)
 			for t, ps := range assignments {
-				var loadingTopic map[int32]Offset
+				var unstartedTopic map[int32]Offset
+				td := tps.load().loadTopic(t)
 				for p, o := range ps {
-					if loadOffsets.removeLoad(t, p) {
-						if loadingTopic == nil {
-							loadingTopic = make(map[int32]Offset)
-							loading[t] = loadingTopic
+					start := loadOffsets.removeLoad(t, p)
+					if !start && td != nil && p >= 0 && p < int32(len(td.partitions)) {
+						cursor := td.partitions[p].cursor
+						_, using := c.usingCursors[cursor]
+						start = cursor.assigned.Load() && !using
+					}
+					if start {
+						if unstartedTopic == nil {
+							unstartedTopic = make(map[int32]Offset)
+							unstarted[t] = unstartedTopic
 						}
-						loadingTopic[p] = o
+						unstartedTopic[p] = o
 					}
 				}
 			}
-			assignments = loading
+			assignments = unstarted
 		case assignInvalidateMatching:
 			loadOffsets.keepFilter(func(t string, p int32) bool {
 				if assignTopic, ok := assignments[t]; ok {
@@ -1412,9 +1436,9 @@ func (c *consumer) assignPartitions(assignments map[string]map[int32]Offset, how
 
 	// This assignment could contain nothing (for the purposes of
 	// invalidating active fetches), so we only do this if needed. With
-	// assignSetMatching, assignments now holds only the partitions on their
-	// first offset load: we dropped the loads above, and the loop below
-	// assigns the set offsets like a new assignment.
+	// assignSetMatching, assignments now holds only the partitions with no
+	// cursor in use: we dropped any loads above, and the loop below assigns
+	// the set offsets like a new assignment.
 	if len(assignments) == 0 || (how != assignWithoutInvalidating && how != assignSetMatching) {
 		return
 	}

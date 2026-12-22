@@ -245,12 +245,12 @@ func TestAuditPendingReloadSurvivesPartitionRevoke(t *testing.T) {
 
 	c := newCluster(t, NumBrokers(1), SeedTopics(1, kept, dropped))
 	produceN(t, c, kept, msgs)
+	produceN(t, c, dropped, msgs)
 
-	// Fail the kept topic's offset listing with a retryable error. It stays
-	// in a reload loop until we remove the fault.
-	failKept := c.Fault(Fault{
+	// Fail offset listing with a retryable error. Both topics stay in a
+	// reload loop until we remove the fault.
+	failLoads := c.Fault(Fault{
 		Keys:  []kmsg.Key{kmsg.ListOffsets},
-		Topic: kept,
 		Err:   kerr.NotLeaderForPartition,
 		Count: -1,
 	})
@@ -280,21 +280,28 @@ func TestAuditPendingReloadSurvivesPartitionRevoke(t *testing.T) {
 
 	// Wait for the kept partition to enter its retryable reload loop. Firing
 	// the revoke now lands while the reload is in flight or in its backoff.
-	waitHits(t, failKept, 1, "kept partition never entered the offset reload loop")
+	waitHits(t, failLoads, 1, "kept partition never entered the offset reload loop")
 
 	// Stop the session by revoking the OTHER partition. kept is retained, so
 	// its in-flight reload must be carried into the new session.
 	cl.RemoveConsumePartitions(map[string][]int32{dropped: {0}})
 
+	// We gave dropped up before it had an offset. It is not being consumed,
+	// so SetOffsets must skip it.
+	cl.SetOffsets(map[string]map[int32]kgo.EpochOffset{dropped: {0: {Epoch: -1, Offset: 0}}})
+
 	// Let kept's listing succeed. It only resumes if the reload survived the
 	// stop; if it was dropped, kept has no cursor and never lists again.
-	failKept.Remove()
+	failLoads.Remove()
 
 	got := 0
 	deadline := time.After(15 * time.Second)
 	for got < msgs {
 		select {
-		case <-recs:
+		case r := <-recs:
+			if r.Topic == dropped {
+				t.Fatal("BUG REPRODUCED: SetOffsets started a partition that was removed")
+			}
 			got++
 		case <-deadline:
 			t.Fatalf("BUG: kept consumed %d/%d records after another partition was revoked; its pending offset load was dropped by the session stop", got, msgs)
@@ -610,6 +617,16 @@ func TestAuditUncommitOrigins(t *testing.T) {
 		{"SetOffsets before the first poll", start, kmsg.ListOffsets, nil, nil, nil, func(t *testing.T, cl *kgo.Client) {
 			cl.SetOffsets(map[string]map[int32]kgo.EpochOffset{topic: {0: {Epoch: -1, Offset: 5}}})
 		}, 5, 5, none, 5, 5},
+
+		{"SetOffsets with no commit under AtCommitted", kgo.NewOffset().AtCommitted(), 0, nil, nil, nil, func(t *testing.T, cl *kgo.Client) {
+			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+			defer cancel()
+			if errs := cl.PollFetches(ctx).Errors(); len(errs) != 1 || errs[0].Partition != 0 {
+				t.Fatalf("got errors %v, want one for the partition with no commit", errs)
+			}
+			cl.SetOffsets(map[string]map[int32]kgo.EpochOffset{topic: {0: {Epoch: -1, Offset: 7}}})
+			consumeN(t, cl, msgs-7, 8*time.Second)
+		}, msgs, 7, none, 7, msgs},
 
 		{"SetOffsets in OnPartitionsAssigned", start, 0, nil, func(cl *kgo.Client) {
 			cl.SetOffsets(map[string]map[int32]kgo.EpochOffset{topic: {0: {Epoch: -1, Offset: 7}}})
