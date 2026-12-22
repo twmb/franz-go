@@ -74,8 +74,13 @@ func TestAttributesAfterSampling(t *testing.T) {
 			assert.Equal(t, tc.wantRecorded, formatCalls)
 			spans := recorder.Ended()
 			assert.Len(t, spans, tc.wantRecorded)
-			for _, s := range spans {
-				assert.Contains(t, s.Attributes(), semconv.MessagingKafkaMessageKeyKey.String("formatted"))
+			want := [][]attribute.KeyValue{
+				append(tr.publishAttrs(r), semconv.MessagingKafkaDestinationPartition(0), semconv.MessagingKafkaMessageOffsetKey.Int64(0)),
+				tr.consumerAttrs(r, semconv.MessagingOperationReceive),
+				tr.consumerAttrs(r, semconv.MessagingOperationProcess),
+			}
+			for i, s := range spans {
+				assert.Equal(t, want[i], s.Attributes())
 			}
 		})
 	}

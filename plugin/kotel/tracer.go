@@ -85,7 +85,8 @@ func LinkSpans() TracerOpt {
 // get their attributes.
 //
 // Keep the default if your sampler or a span processor's OnStart method
-// needs Kafka attributes.
+// reads or changes Kafka attributes: with this option, we set them after both
+// run, which overwrites any that OnStart changed.
 func AttributesAfterSampling() TracerOpt {
 	return tracerOptFunc(func(t *Tracer) { t.deferAttrs = true })
 }
@@ -217,13 +218,13 @@ func (t *Tracer) consumerAttrs(r *kgo.Record, operation attribute.KeyValue) []at
 // iteration of your processing for the record.
 func (t *Tracer) WithProcessSpan(r *kgo.Record) (context.Context, trace.Span) {
 	// Set up the span options.
-	kindOpt := trace.WithSpanKind(trace.SpanKindConsumer)
-	var opts []trace.SpanStartOption
-	if t.deferAttrs {
-		opts = []trace.SpanStartOption{kindOpt}
-	} else {
-		attrs := t.consumerAttrs(r, semconv.MessagingOperationProcess)
-		opts = []trace.SpanStartOption{trace.WithAttributes(attrs...), kindOpt}
+	var attrs []attribute.KeyValue
+	if !t.deferAttrs {
+		attrs = t.consumerAttrs(r, semconv.MessagingOperationProcess)
+	}
+	opts := []trace.SpanStartOption{
+		trace.WithAttributes(attrs...),
+		trace.WithSpanKind(trace.SpanKindConsumer),
 	}
 
 	if r.Context == nil {
@@ -255,13 +256,13 @@ func (t *Tracer) WithProcessSpan(r *kgo.Record) (context.Context, trace.Span) {
 // hook.
 func (t *Tracer) OnProduceRecordBuffered(r *kgo.Record) {
 	// Set up span options.
-	kindOpt := trace.WithSpanKind(trace.SpanKindProducer)
-	var opts []trace.SpanStartOption
-	if t.deferAttrs {
-		opts = []trace.SpanStartOption{kindOpt}
-	} else {
-		attrs := t.publishAttrs(r)
-		opts = []trace.SpanStartOption{trace.WithAttributes(attrs...), kindOpt}
+	var attrs []attribute.KeyValue
+	if !t.deferAttrs {
+		attrs = t.publishAttrs(r)
+	}
+	opts := []trace.SpanStartOption{
+		trace.WithAttributes(attrs...),
+		trace.WithSpanKind(trace.SpanKindProducer),
 	}
 	// Start the "publish" span.
 	ctx, span := t.tracer.Start(r.Context, r.Topic+" publish", opts...)
@@ -304,13 +305,13 @@ func (t *Tracer) OnProduceRecordUnbuffered(r *kgo.Record, err error) {
 // processing.
 func (t *Tracer) OnFetchRecordBuffered(r *kgo.Record) {
 	// Set up the span options.
-	kindOpt := trace.WithSpanKind(trace.SpanKindConsumer)
-	var opts []trace.SpanStartOption
-	if t.deferAttrs {
-		opts = []trace.SpanStartOption{kindOpt}
-	} else {
-		attrs := t.consumerAttrs(r, semconv.MessagingOperationReceive)
-		opts = []trace.SpanStartOption{trace.WithAttributes(attrs...), kindOpt}
+	var attrs []attribute.KeyValue
+	if !t.deferAttrs {
+		attrs = t.consumerAttrs(r, semconv.MessagingOperationReceive)
+	}
+	opts := []trace.SpanStartOption{
+		trace.WithAttributes(attrs...),
+		trace.WithSpanKind(trace.SpanKindConsumer),
 	}
 
 	if r.Context == nil {
