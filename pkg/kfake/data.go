@@ -16,9 +16,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/twmb/franz-go/pkg/internal/decompress"
 	"github.com/twmb/franz-go/pkg/kbin"
 	"github.com/twmb/franz-go/pkg/kerr"
-	"github.com/twmb/franz-go/pkg/kgo"
 	"github.com/twmb/franz-go/pkg/kmsg"
 )
 
@@ -1557,13 +1557,13 @@ func (d *data) retentionBytes(t string) int64 {
 	return -1
 }
 
+// batchDecompressor bounds a batch to 1GiB decompressed.
+var batchDecompressor = decompress.New(1 << 30)
+
 // forEachBatchRecord decodes the batch's records one at a time and calls
 // fn for each until fn returns false.
 func forEachBatchRecord(batch kmsg.RecordBatch, fn func(kmsg.Record) bool) error {
-	records, err := kgo.DefaultDecompressor().Decompress(
-		batch.Records,
-		kgo.CompressionCodecType(batch.Attributes&0x0007),
-	)
+	records, err := batchDecompressor.Decompress(nil, batch.Records, int8(batch.Attributes&0x0007))
 	if err != nil {
 		return err
 	}
@@ -1593,10 +1593,7 @@ func forEachBatchRecord(batch kmsg.RecordBatch, fn func(kmsg.Record) bool) error
 
 // batchRecordCount returns how many records a batch has, by their lengths.
 func batchRecordCount(batch kmsg.RecordBatch) (int, error) {
-	records, err := kgo.DefaultDecompressor().Decompress(
-		batch.Records,
-		kgo.CompressionCodecType(batch.Attributes&0x0007),
-	)
+	records, err := batchDecompressor.Decompress(nil, batch.Records, int8(batch.Attributes&0x0007))
 	if err != nil {
 		return 0, err
 	}
@@ -1640,7 +1637,7 @@ func recordBodyExact(body []byte) bool {
 }
 
 // BatchRecords returns the raw kmsg.Record's within a record batch, or an error
-// if they could not be processed.
+// if they could not be processed or if the batch would decompress past 1GiB.
 func BatchRecords(b kmsg.RecordBatch) ([]kmsg.Record, error) {
 	var rs []kmsg.Record
 	err := forEachBatchRecord(b, func(r kmsg.Record) bool {

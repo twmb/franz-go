@@ -2,6 +2,7 @@ package kfake
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -1657,6 +1658,24 @@ func TestTxnInitProducerIDMaxTimeout(t *testing.T) {
 	resp2 := initProducerID(t, cl, "txid-timeout-bad", -1, -1, 5001)
 	if resp2.ErrorCode != kerr.InvalidTransactionTimeout.Code {
 		t.Fatalf("expected INVALID_TRANSACTION_TIMEOUT for timeout > max, got: %v", kerr.ErrorForCode(resp2.ErrorCode))
+	}
+}
+
+// TestBatchDecompressLimit verifies that we refuse a batch that would
+// decompress past 1GiB. We check the error directly, because a produce response
+// has the same error for any batch we cannot decompress.
+func TestBatchDecompressLimit(t *testing.T) {
+	t.Parallel()
+	b := kmsg.RecordBatch{
+		Attributes: int16(kgo.CodecSnappy),
+		NumRecords: 1,
+		Records:    binary.AppendUvarint(nil, 1<<30+1), // snappy data starts with its decompressed length
+	}
+	if _, err := BatchRecords(b); !errors.Is(err, kgo.ErrMaxDecompress) {
+		t.Errorf("BatchRecords: got %v, want ErrMaxDecompress", err)
+	}
+	if _, err := batchRecordCount(b); !errors.Is(err, kgo.ErrMaxDecompress) {
+		t.Errorf("batchRecordCount: got %v, want ErrMaxDecompress", err)
 	}
 }
 
