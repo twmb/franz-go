@@ -94,7 +94,7 @@ func (cl *Client) PartitionLeader(topic string, partition int32) (leader, leader
 		return -1, -1, tv.loadErr
 	}
 	p := tv.partitions[partition]
-	return p.leader, p.leaderEpoch, p.loadErr
+	return max(p.leader, -1), p.leaderEpoch, p.loadErr // a leaderless partition uses a negative seed ID
 }
 
 var noid2t = make(map[[16]byte]string)
