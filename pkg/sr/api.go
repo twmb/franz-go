@@ -3,6 +3,7 @@ package sr
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/url"
 	"sort"
@@ -763,7 +764,7 @@ func (cl *Client) Compatibility(ctx context.Context, subjects ...string) []Compa
 type SetCompatibility struct {
 	Level            CompatibilityLevel `json:"compatibility"`                // The subject (or global) compatibility level. This is required: if this is unset, SetCompatibility returns an error and sends nothing.
 	Alias            string             `json:"alias,omitempty"`              // The subject alias, if any.
-	Normalize        bool               `json:"normalize,omitempty"`          // Whether to normalize schemas by default. The registry keeps the current setting if this is false.
+	Normalize        bool               `json:"normalize,omitempty"`          // Whether to normalize schemas by default. To turn this off, set ConfigNormalize in SendEmpty.
 	ValidateFields   *bool              `json:"validateFields,omitempty"`     // Whether the registry validates field names. The registry keeps the current setting if this is nil.
 	ValidateRules    *bool              `json:"validateRules,omitempty"`      // Whether the registry validates rules. The registry keeps the current setting if this is nil.
 	Group            string             `json:"compatibilityGroup,omitempty"` // The compatibility group, if any. Only schemas in the same group are checked for compatibility.
@@ -771,6 +772,61 @@ type SetCompatibility struct {
 	OverrideMetadata *SchemaMetadata    `json:"overrideMetadata,omitempty"`   // Override metadata used for schema registration.
 	DefaultRuleSet   *SchemaRuleSet     `json:"defaultRuleSet,omitempty"`     // Default rule set used for schema registration.
 	OverrideRuleSet  *SchemaRuleSet     `json:"overrideRuleSet,omitempty"`    // Override rule set used for schema registration.
+
+	// SendEmpty is the set of fields to send even if they are zero or nil. By
+	// default, such a field is left out of the request, and the registry keeps
+	// the current value of that field.
+	//
+	// A false Normalize is sent as false. Any other zero or nil field is sent
+	// as null, and the registry removes the value of that field. Confluent
+	// Platform honors null from 7.7.4, 7.8.3, 7.9.2, and 8.0.0; older releases
+	// ignore null.
+	SendEmpty ConfigField `json:"-"`
+}
+
+// ConfigField is a set of [SetCompatibility] fields. You can combine fields
+// with |.
+type ConfigField uint16
+
+const (
+	ConfigAlias            ConfigField = 1 << iota // ConfigAlias is the Alias field.
+	ConfigNormalize                                // ConfigNormalize is the Normalize field.
+	ConfigGroup                                    // ConfigGroup is the Group field.
+	ConfigDefaultMetadata                          // ConfigDefaultMetadata is the DefaultMetadata field.
+	ConfigOverrideMetadata                         // ConfigOverrideMetadata is the OverrideMetadata field.
+	ConfigDefaultRuleSet                           // ConfigDefaultRuleSet is the DefaultRuleSet field.
+	ConfigOverrideRuleSet                          // ConfigOverrideRuleSet is the OverrideRuleSet field.
+)
+
+// setCompatibilityBody encodes a SetCompatibility with its SendEmpty fields.
+type setCompatibilityBody SetCompatibility
+
+func (b setCompatibilityBody) MarshalJSON() ([]byte, error) {
+	set, err := json.Marshal(SetCompatibility(b))
+	if err != nil || b.SendEmpty == 0 {
+		return set, err
+	}
+	var body map[string]json.RawMessage
+	if err := json.Unmarshal(set, &body); err != nil {
+		return nil, err
+	}
+	names := []string{ // in the order of the ConfigField constants
+		"alias", "normalize", "compatibilityGroup",
+		"defaultMetadata", "overrideMetadata", "defaultRuleSet", "overrideRuleSet",
+	}
+	if b.SendEmpty>>len(names) != 0 {
+		return nil, fmt.Errorf("unknown fields in SendEmpty: %#b", b.SendEmpty)
+	}
+	for i, name := range names {
+		if _, ok := body[name]; ok || b.SendEmpty&(1<<i) == 0 {
+			continue
+		}
+		body[name] = json.RawMessage("null")
+		if name == "normalize" {
+			body[name] = json.RawMessage("false")
+		}
+	}
+	return json.Marshal(body)
 }
 
 // SetCompatibility sets the compatibility for each requested subject. The
@@ -800,7 +856,7 @@ func (cl *Client) SetCompatibility(ctx context.Context, compat SetCompatibility,
 			c.ValidateFields, c.ValidateRules = nil, nil
 			c.DefaultMetadata, c.OverrideMetadata = nil, nil
 			c.DefaultRuleSet, c.OverrideRuleSet = nil, nil
-			err := cl.put(ctx, pathConfig(subject), compat, &c)
+			err := cl.put(ctx, pathConfig(subject), setCompatibilityBody(compat), &c)
 			results[slot] = CompatibilityResult{
 				Subject:          subject,
 				Level:            c.Level,
