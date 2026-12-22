@@ -3,15 +3,10 @@ package kgo
 import (
 	"bytes"
 	"compress/gzip"
-	"encoding/base64"
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"io"
-	"math"
-	"math/bits"
 	"math/rand"
-	"reflect"
 	"slices"
 	"sync"
 	"testing"
@@ -19,6 +14,8 @@ import (
 	"github.com/klauspost/compress/s2"
 	"github.com/klauspost/compress/zstd"
 	"github.com/pierrec/lz4/v4"
+
+	"github.com/twmb/franz-go/pkg/internal/decompress"
 )
 
 // Regression test for #778.
@@ -247,7 +244,7 @@ func TestDecompressBombBounded(t *testing.T) {
 	// Xerial-framed snappy accumulates chunks; the cumulative output must
 	// respect the bound even when each chunk individually is under it.
 	chunk := s2.EncodeSnappy(nil, make([]byte, 768<<10))
-	xer := append([]byte{}, xerialPfx...)
+	xer := append([]byte{}, decompress.XerialPrefix...)
 	xer = append(xer, make([]byte, 8)...) // version + compat fields
 	for range 2 {
 		xer = binary.BigEndian.AppendUint32(xer, uint32(len(chunk)))
@@ -257,47 +254,12 @@ func TestDecompressBombBounded(t *testing.T) {
 		t.Errorf("xerial chunks summing past the bound: got err %v, want ErrMaxDecompress", err)
 	}
 
-	// The length that ends a gzip stream only sizes a reservation. A
-	// false length must not reserve more than 1032 times the compressed
-	// size, and the stream must still fail to decompress.
 	c, _ := DefaultCompressor(GzipCompression())
 	gz, _ := c.Compress(new(bytes.Buffer), small)
 	gz = slices.Clone(gz)
-	if got, exp := gzipReserve(gz, math.MaxInt32), len(small)+bytes.MinRead; got != exp {
-		t.Errorf("gzip reserve: got %d != exp %d", got, exp)
-	}
-	if got := gzipReserve(gz, 100); got != 100 {
-		t.Errorf("gzip reserve past the bound: got %d != exp 100", got)
-	}
-	for _, claim := range []uint32{0, uint32(len(small)) - 1, uint32(len(small)) + 1, 1 << 31, math.MaxUint32} {
-		lie := slices.Clone(gz)
-		binary.LittleEndian.PutUint32(lie[len(lie)-4:], claim)
-		if got := gzipReserve(lie, math.MaxInt32); got > 1032*len(lie) {
-			t.Errorf("gzip claim %d: reserved %d for %d compressed bytes", claim, got, len(lie))
-			continue
-		}
-		if _, err := DefaultDecompressor().Decompress(lie, CodecGzip); err == nil {
-			t.Errorf("gzip claim %d: unexpectedly decompressed", claim)
-		}
-	}
-	// On a 32 bit build, a buffer that cannot grow is ErrMaxDecompress.
-	// On every build, any other panic must propagate.
-	lim := &io.LimitedReader{R: bytes.NewReader(gz)}
-	if bits.UintSize == 32 {
-		if err := readBounded(bytes.NewBuffer(make([]byte, 0, 64)), lim, math.MaxInt, 1<<20); !errors.Is(err, ErrMaxDecompress) {
-			t.Errorf("buffer that cannot grow: got err %v, want ErrMaxDecompress", err)
-		}
-	}
-	func() {
-		defer func() {
-			if recover() == nil {
-				t.Error("readBounded stopped a panic that was not bytes.ErrTooLarge")
-			}
-		}()
-		readBounded(nil, lim, 0, 1<<20)
-	}()
 
-	// With two members, the length is the second member's alone.
+	// A gzip stream ends with the length of its last member alone. A
+	// stream with two members must still decompress whole.
 	got, err := DefaultDecompressor().Decompress(append(slices.Clone(gz), gz...), CodecGzip)
 	if err != nil || !bytes.Equal(got, append(slices.Clone(small), small...)) {
 		t.Errorf("gzip with two members: err %v, len %d", err, len(got))
@@ -324,16 +286,12 @@ func (p *decompressPool) PutDecompressBytes(b []byte) { p.puts = append(p.puts, 
 // of the pool's slice whatever its length, is decoded in place when the
 // capacity suffices and is the grown slice otherwise, and Put is never
 // called on success since only Recycle may. When decoding fails no record
-// will ever Recycle, so the pool's slice is put back at once, zeroed
-// through its capacity. With no pool, snappy and xerial return a fresh
-// allocation and gzip and lz4 a clone; only zstd returns the decoder's own
-// allocation, so that decoder is held and decoded on twice to pin that it
-// does not write into an earlier result.
+// will ever Recycle, so the pool's slice is put back immediately, zeroed
+// through its capacity. With no pool, snappy, xerial, and zstd return a fresh
+// allocation and gzip and lz4 a clone.
 func TestDecompressPools(t *testing.T) {
 	t.Parallel()
 	inA := bytes.Repeat([]byte("batch A 0123456789 "), 4000)
-	inB := bytes.Repeat([]byte("batch B abcdefghij "), 5000)
-	inputsA, inputsB := codecInputs(t, inA), codecInputs(t, inB)
 	garbage := bytes.Repeat([]byte{0xff, 0x00, 0x13, 0x37}, 8)
 	for _, pt := range []struct {
 		name     string
@@ -346,7 +304,7 @@ func TestDecompressPools(t *testing.T) {
 		{name: "too-small", cap: 16},
 		{name: "corrupt", cap: 2 * len(inA), corrupt: true},
 	} {
-		for i, tc := range inputsA {
+		for _, tc := range codecInputs(t, inA) {
 			name := pt.name + "/" + tc.name
 			pool := &decompressPool{len: pt.len, cap: pt.cap}
 			var pools []Pool
@@ -358,7 +316,7 @@ func TestDecompressPools(t *testing.T) {
 			if pt.corrupt {
 				src := garbage
 				if tc.name == "snappy-xerial" {
-					src = append(append([]byte{}, xerialPfx...), garbage...)
+					src = append(append([]byte{}, decompress.XerialPrefix...), garbage...)
 				}
 				if _, err := d.Decompress(src, tc.codec); err == nil {
 					t.Errorf("%s: corrupt input unexpectedly decompressed", name)
@@ -390,17 +348,6 @@ func TestDecompressPools(t *testing.T) {
 				// once, to the length that ends the stream.
 				if tc.codec == CodecGzip && pt.cap < len(inA) && cap(got) > len(inA)+len(inA)/8+bytes.MinRead {
 					t.Errorf("%s: grew to %d for %d bytes", name, cap(got), len(inA))
-				}
-			} else if tc.codec == CodecZstd {
-				zd := d.(*decompressor).unzstdPool.Get().(*zstdDecoder)
-				gotA, err := zd.inner.DecodeAll(tc.src, nil)
-				if err != nil || !bytes.Equal(gotA, inA) {
-					t.Fatalf("%s: first batch: err %v", name, err)
-				}
-				if gotB, err := zd.inner.DecodeAll(inputsB[i].src, nil); err != nil || !bytes.Equal(gotB, inB) {
-					t.Errorf("%s: second batch: err %v", name, err)
-				} else if !bytes.Equal(gotA, inA) {
-					t.Errorf("%s: first batch modified by a later decode", name)
 				}
 			}
 		}
@@ -531,57 +478,6 @@ func BenchmarkDecompress(b *testing.B) {
 				if _, err := d.Decompress(tc.src, tc.codec); err != nil {
 					b.Fatal(err)
 				}
-			}
-		})
-	}
-}
-
-func Test_xerialDecode(t *testing.T) {
-	tests := []struct {
-		name            string
-		compressedInput string
-		want            []byte
-		wantErr         bool
-	}{
-		{
-			"Compressed data ok",
-			"glNOQVBQWQAAAAABAAAAAQAAAA8NMEhlbGxvLCBXb3JsZCE=",
-			[]byte("Hello, World!"),
-			false,
-		},
-		{
-			"Compressed data without header",
-			"/wYAAHNOYVBwWQERAACChVPDSGVsbG8sIFdvcmxkIQ==",
-			nil,
-			true,
-		},
-		{
-			"Compressed data less than minimum length, malformed",
-			"glNOQVBQWQAAAAABAAAAAQAAAA==",
-			nil,
-			true,
-		},
-		{
-			"Compressed data not the advertised length",
-			"glNOQVBQWQAAAAABAAAAAQAAAA8NMEhlbGxvLCBXb3Js",
-			nil,
-			true,
-		},
-	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			data, err := base64.StdEncoding.DecodeString(test.compressedInput)
-			if err != nil {
-				t.Errorf("base64 decode error = %v", err)
-				return
-			}
-			got, err := xerialDecode(nil, data, math.MaxInt32)
-			if (err != nil) != test.wantErr {
-				t.Errorf("xerialDecode() error = %v, wantErr %v", err, test.wantErr)
-				return
-			}
-			if !reflect.DeepEqual(got, test.want) {
-				t.Errorf("got decompress %s != exp compress in %s", got, test.want)
 			}
 		})
 	}

@@ -4,10 +4,8 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
-	"fmt"
 	"io"
 	"math"
-	"math/bits"
 	"runtime"
 	"slices"
 	"sync"
@@ -16,6 +14,8 @@ import (
 	"github.com/klauspost/compress/s2"
 	"github.com/klauspost/compress/zstd"
 	"github.com/pierrec/lz4/v4"
+
+	"github.com/twmb/franz-go/pkg/internal/decompress"
 )
 
 var byteBuffers = sync.Pool{New: func() any { return bytes.NewBuffer(make([]byte, 8<<10)) }}
@@ -25,7 +25,7 @@ var byteBuffers = sync.Pool{New: func() any { return bytes.NewBuffer(make([]byte
 // fatal for the partition and it can only be recovered via SetOffsets or by
 // you restarting your client with a higher limit. A custom decompressor that
 // returns this error fatally stops the partition the same way.
-var ErrMaxDecompress = errors.New("decompressed data would exceed MaxDecompressBatchBytes")
+var ErrMaxDecompress = decompress.ErrMax
 
 // CompressionCodecType is a bitfield specifying a Kafka-defined compression
 // codec. Per spec, only four compression codecs are supported. However, if
@@ -433,11 +433,8 @@ func (sc *streamCompressor) finish() error {
 }
 
 type decompressor struct {
-	ungzPool   sync.Pool
-	unlz4Pool  sync.Pool
-	unzstdPool sync.Pool
-	pools      pools
-	max        int // how large a batch may decompress to
+	inner *decompress.Decompressor
+	pools pools
 }
 
 // DefaultDecompressor returns the default decompressor used by clients.
@@ -451,68 +448,15 @@ func DefaultDecompressor(pools ...Pool) Decompressor {
 }
 
 func newDecompressor(max int, pools ...Pool) *decompressor {
-	d := &decompressor{
-		max: max,
-		ungzPool: sync.Pool{
-			New: func() any {
-				r := new(gzipDecoder)
-				r.lim.R = &r.inner
-				return r
-			},
-		},
-		unlz4Pool: sync.Pool{
-			New: func() any {
-				r := &lz4Decoder{inner: lz4.NewReader(nil)}
-				r.lim.R = r.inner
-				return r
-			},
-		},
-		unzstdPool: sync.Pool{
-			New: func() any {
-				zstdDec, _ := zstd.NewReader(nil,
-					zstd.WithDecoderLowmem(true),
-					zstd.WithDecoderConcurrency(1),
-					zstd.WithDecoderMaxMemory(uint64(max)),
-				)
-				r := &zstdDecoder{zstdDec}
-				runtime.SetFinalizer(r, func(r *zstdDecoder) {
-					r.inner.Close()
-				})
-				return r
-			},
-		},
-		pools: pools,
-	}
-	return d
-}
-
-type zstdDecoder struct {
-	inner *zstd.Decoder
-}
-
-// The gzip and lz4 decoders are pooled together with the bytes.Reader they
-// read from and the LimitedReader that bounds their output, so that a
-// decompress allocates none of them.
-type gzipDecoder struct {
-	inner gzip.Reader
-	src   bytes.Reader
-	lim   io.LimitedReader
-}
-
-type lz4Decoder struct {
-	inner *lz4.Reader
-	src   bytes.Reader
-	lim   io.LimitedReader
+	return &decompressor{decompress.New(max), pools}
 }
 
 func (d *decompressor) Decompress(src []byte, codecType CompressionCodecType) (_ []byte, err error) {
-	max := d.max
 	if codecType == CodecNone {
 		return src, nil
 	}
 
 	var (
-		dst      []byte
 		userPool PoolDecompressBytes
 		pooled   []byte
 	)
@@ -520,18 +464,11 @@ func (d *decompressor) Decompress(src []byte, codecType CompressionCodecType) (_
 		if pdecompressBytes, ok := p.(PoolDecompressBytes); ok {
 			userPool = pdecompressBytes
 			pooled = pdecompressBytes.GetDecompressBytes(src, codecType)
-			// Only the slice's capacity is used: decompressed data
-			// must start at index 0, while a buffer initialized with
-			// len > 0 (a pool returning make([]byte, sizeGuess))
-			// would have the copy/append based codecs write after the
-			// existing length, prefixing the output with stale bytes.
-			dst = pooled[:0]
 			return true
 		}
 		return false
 	})
-	userPooled := userPool != nil
-	if userPooled {
+	if userPool != nil {
 		// A batch that fails to decode yields no records, so nothing
 		// will Recycle the slice: put it back now. We do not know how
 		// far the codec wrote before failing, so we clear the whole
@@ -543,141 +480,15 @@ func (d *decompressor) Decompress(src []byte, codecType CompressionCodecType) (_
 			}
 		}()
 	}
-
 	// For user provided slices, we put back into the pool only after the
 	// user calls Recycle on every record that has a reference to the
 	// slice, so we can return the pool's slice directly.
-	//
-	// Snappy and zstd decode into dst when it has the capacity and
-	// otherwise allocate their own output. With no user pool, dst is nil
-	// and the fresh allocation is what we return: it is not shared with
-	// anything, so there is nothing to clone.
-	var lim *io.LimitedReader
-	var reserve int
-	switch codecType {
-	case CodecSnappy:
-		return decompressSnappy(dst, src, max)
-	case CodecZstd:
-		return d.decompressZstd(dst, src)
-	case CodecGzip:
-		ungz := d.ungzPool.Get().(*gzipDecoder)
-		defer d.ungzPool.Put(ungz)
-		ungz.src.Reset(src)
-		if err := ungz.inner.Reset(&ungz.src); err != nil {
-			return nil, err
-		}
-		lim = &ungz.lim
-		reserve = gzipReserve(src, max)
-	case CodecLz4:
-		unlz4 := d.unlz4Pool.Get().(*lz4Decoder)
-		defer d.unlz4Pool.Put(unlz4)
-		unlz4.src.Reset(src)
-		unlz4.inner.Reset(&unlz4.src)
-		lim = &unlz4.lim
-	default:
-		return nil, errors.New("unknown compression codec")
-	}
-
-	// Gzip and lz4 stream into a bytes.Buffer. With no user pool we use
-	// our own pooled buffer so it grows once and is reused; we must clone
-	// before the deferred Put.
-	if userPooled {
-		out := bytes.NewBuffer(dst)
-		if err := readBounded(out, lim, reserve, max); err != nil {
-			return nil, err
-		}
-		return out.Bytes(), nil
-	}
-	out := byteBuffers.Get().(*bytes.Buffer)
-	out.Reset()
-	defer byteBuffers.Put(out)
-	if err := readBounded(out, lim, reserve, max); err != nil {
-		return nil, err
-	}
-	return slices.Clone(out.Bytes()), nil
+	return d.inner.Decompress(pooled, src, int8(codecType))
 }
-
-// A gzip stream ends with the decompressed length of its last member, mod
-// 2^32. We reserve that much, but the length is only a hint, so we cap it
-// at `max` and at the most that src can decompress to. We add
-// bytes.MinRead because ReadFrom grows the buffer again when fewer bytes
-// than that are free.
-func gzipReserve(src []byte, max int) int {
-	// Deflate can say "repeat up to 258 earlier bytes" in two bits, and
-	// nothing in deflate is denser, so one compressed byte decompresses
-	// to at most 4*258 = 1032 bytes.
-	const maxDeflateRatio = 1032
-	if len(src) < 4 {
-		return 0
-	}
-	n := int64(binary.LittleEndian.Uint32(src[len(src)-4:])) + bytes.MinRead
-	// n is under 2^33, so capping the length at n keeps the product from
-	// overflowing and changes no result.
-	most := maxDeflateRatio * min(int64(len(src)), n)
-	return int(min(n, most, int64(max)))
-}
-
-// readBounded streams lim into out, rejecting more than max bytes. We call
-// ReadFrom directly rather than io.Copy so that a stack allocated out does
-// not escape through the io.Writer interface.
-//
-// A bytes.Buffer panics with ErrTooLarge when it cannot grow. With max at
-// most math.MaxInt32, only a 32 bit build can hit the panic, for a batch
-// near a 1GiB max, before we can check max. We return ErrMaxDecompress
-// rather than panic.
-func readBounded(out *bytes.Buffer, lim *io.LimitedReader, reserve, max int) (err error) {
-	if bits.UintSize == 32 {
-		defer func() {
-			if r := recover(); r == bytes.ErrTooLarge {
-				err = ErrMaxDecompress
-			} else if r != nil {
-				panic(r)
-			}
-		}()
-	}
-	out.Grow(reserve)
-	lim.N = int64(max) + 1
-	if n, err := out.ReadFrom(lim); err != nil {
-		return err
-	} else if n > int64(max) {
-		return ErrMaxDecompress
-	}
-	return nil
-}
-
-func decompressSnappy(dst, src []byte, max int) ([]byte, error) {
-	if len(src) > 16 && bytes.HasPrefix(src, xerialPfx) {
-		return xerialDecode(dst, src, max)
-	}
-	// The decoded length is read from the header and allocated up
-	// front; check the claim before decoding.
-	if l, err := s2.DecodedLen(src); err != nil {
-		return nil, err
-	} else if l > max {
-		return nil, ErrMaxDecompress
-	}
-	return s2.Decode(dst, src)
-}
-
-// decompressZstd relies on the decoder's WithDecoderMaxMemory bound: the
-// decoder rejects a frame declaring a content size over the bound before
-// allocating, errors when a frame outgrows its declared size or the bound
-// while decoding, and counts every frame of src against the bound.
-func (d *decompressor) decompressZstd(dst, src []byte) ([]byte, error) {
-	unzstd := d.unzstdPool.Get().(*zstdDecoder)
-	defer d.unzstdPool.Put(unzstd)
-	out, err := unzstd.inner.DecodeAll(src, dst)
-	if errors.Is(err, zstd.ErrDecoderSizeExceeded) {
-		return nil, fmt.Errorf("%w: %w", ErrMaxDecompress, err)
-	}
-	return out, err
-}
-
-var xerialPfx = []byte{130, 83, 78, 65, 80, 80, 89, 0}
 
 // xerialHeader is the prefix followed by the version and the minimum
 // compatible version, both 1: the Java reader rejects a lower version.
-var xerialHeader = append(append([]byte{}, xerialPfx...), 0, 0, 0, 1, 0, 0, 0, 1)
+var xerialHeader = append(append([]byte{}, decompress.XerialPrefix...), 0, 0, 0, 1, 0, 0, 0, 1)
 
 // xerialBlockSize is the block size the Java stream writes.
 const xerialBlockSize = 32 << 10
@@ -719,56 +530,4 @@ func appendXerialBlocks(dst, in []byte, chunkSize int) []byte {
 		in = in[n:]
 	}
 	return dst
-}
-
-var errMalformedXerial = errors.New("malformed xerial framing")
-
-// xerialDecode appends the decoded chunks to dst (commonly a len-0 pooled
-// slice, or nil) and returns the result.
-func xerialDecode(dst, src []byte, max int) ([]byte, error) {
-	// bytes 0-8: xerial header
-	// bytes 8-16: xerial version
-	// everything after: uint32 chunk size, snappy chunk
-	// we come into this function knowing src is at least 16
-	src = src[16:]
-	// Walk the chunk headers first, summing the claimed decoded lengths
-	// and bounding the total, so that dst grows once. This touches a few
-	// bytes per chunk and skips the rest.
-	var total int64
-	for rem := src; len(rem) > 0; {
-		if len(rem) < 4 {
-			return nil, errMalformedXerial
-		}
-		size := int32(binary.BigEndian.Uint32(rem))
-		rem = rem[4:]
-		if size < 0 || len(rem) < int(size) {
-			return nil, errMalformedXerial
-		}
-		l, err := s2.DecodedLen(rem[:size])
-		if err != nil {
-			return nil, err
-		}
-		total += int64(l)
-		if total > int64(max-len(dst)) {
-			return nil, ErrMaxDecompress
-		}
-		rem = rem[size:]
-	}
-	dst = slices.Grow(dst, int(total))
-	// s2 decodes in place when the destination has room for the decoded
-	// length, so each chunk decodes straight into dst's spare capacity.
-	for len(src) > 0 {
-		size := int(binary.BigEndian.Uint32(src))
-		src = src[4:]
-		l, err := s2.DecodedLen(src[:size])
-		if err != nil {
-			return nil, err
-		}
-		if _, err := s2.Decode(dst[len(dst):len(dst)+l], src[:size]); err != nil {
-			return nil, err
-		}
-		dst = dst[:len(dst)+l]
-		src = src[size:]
-	}
-	return dst, nil
 }
