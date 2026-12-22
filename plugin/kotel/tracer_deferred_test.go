@@ -1,10 +1,12 @@
 package kotel
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/propagation"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
@@ -61,7 +63,7 @@ func TestAttributesAfterSampling(t *testing.T) {
 			r := &kgo.Record{Topic: "orders", Key: []byte("key"), Context: t.Context()}
 			tr.OnProduceRecordBuffered(r)
 			id := trace.SpanContextFromContext(r.Context).TraceID()
-			tr.OnProduceRecordUnbuffered(r, nil)
+			tr.OnProduceRecordUnbuffered(r, errors.New("produce failed"))
 			r.Context = nil // Recover the trace from the record headers.
 			tr.OnFetchRecordBuffered(r)
 			tr.OnFetchRecordUnbuffered(r, true)
@@ -81,6 +83,10 @@ func TestAttributesAfterSampling(t *testing.T) {
 			}
 			for i, s := range spans {
 				assert.Equal(t, want[i], s.Attributes())
+			}
+			if len(spans) > 0 {
+				assert.Equal(t, codes.Error, spans[0].Status().Code)
+				assert.Len(t, spans[0].Events(), 1)
 			}
 		})
 	}
