@@ -253,8 +253,7 @@ func (t *Tracer) OnProduceRecordBuffered(r *kgo.Record) {
 // unbuffered record.
 //
 // It sets attributes with values unset when producing and records any error
-// that occurred during the publish operation. If the span is not recording,
-// such as when it was not sampled, it only ends the span.
+// that occurred during the publish operation.
 func (t *Tracer) OnProduceRecordUnbuffered(r *kgo.Record, err error) {
 	span := trace.SpanFromContext(r.Context)
 	defer span.End()
