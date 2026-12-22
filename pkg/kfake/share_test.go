@@ -143,6 +143,10 @@ func TestShareGroupReject(t *testing.T) {
 			break
 		}
 	}
+	want := c.PartitionInfo("share-reject", 0)
+	if leader, epoch, err := cl1.PartitionLeader("share-reject", 0); leader != want.Leader || epoch != want.Epoch || err != nil {
+		t.Errorf("PartitionLeader: got %d, %d, %v; want %d, %d", leader, epoch, err, want.Leader, want.Epoch)
+	}
 	cl1.Close()
 	t.Logf("consumer 1: rejected %d records", rejected)
 

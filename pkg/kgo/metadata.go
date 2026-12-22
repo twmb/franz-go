@@ -84,14 +84,8 @@ func (cl *Client) PartitionLeader(topic string, partition int32) (leader, leader
 		t = m[topic]
 	}
 	if t == nil {
-		if cl.consumer.g != nil {
-			if m = cl.consumer.g.tps.load(); len(m) > 0 {
-				t = m[topic]
-			}
-		} else if cl.consumer.d != nil {
-			if m = cl.consumer.d.tps.load(); len(m) > 0 {
-				t = m[topic]
-			}
+		if tps := cl.consumer.tps(); tps != nil {
+			t = tps.load()[topic]
 		}
 		if t == nil {
 			return -1, -1, nil
