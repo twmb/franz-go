@@ -77,19 +77,16 @@ func (cl *Client) PartitionLeader(topic string, partition int32) (leader, leader
 		return -1, -1, errors.New("invalid negative partition")
 	}
 
-	var t *topicPartitions
-
-	m := cl.producer.topics.load()
-	if len(m) > 0 {
-		t = m[topic]
+	t := cl.producer.topics.load()[topic]
+	if t == nil || len(t.load().partitions) == 0 {
+		// Producing to a topic for the first time stores the topic
+		// before metadata loads it, and we may already consume it.
+		if consuming := cl.consumer.tps().load()[topic]; consuming != nil {
+			t = consuming
+		}
 	}
 	if t == nil {
-		if tps := cl.consumer.tps(); tps != nil {
-			t = tps.load()[topic]
-		}
-		if t == nil {
-			return -1, -1, nil
-		}
+		return -1, -1, nil
 	}
 
 	tv := t.load()
