@@ -55,6 +55,10 @@ func TestSchemaRegistryAPI(t *testing.T) {
 				default:
 					output = CompatibilityResult{Subject: dummySchema.Subject, Level: CompatFull}
 				}
+			case "/config/bar":
+				output = json.RawMessage(`{"compatibility":"NONE","defaultMetadata":{"properties":{"k":"dm"}},"overrideMetadata":{"properties":{"k":"om"}},"defaultRuleSet":{"domainRules":[{"name":"dr"}]},"overrideRuleSet":{"domainRules":[{"name":"or"}]}}`)
+			case "/config":
+				output = json.RawMessage(`{}`)
 			case "/mode":
 				output = map[string]string{"mode": "READWRITE"}
 			case "/mode/foo":
@@ -319,6 +323,23 @@ func TestSchemaRegistryAPI(t *testing.T) {
 				return c.SetCompatibility(ctx, SetCompatibility{Level: CompatForward}, dummySchema.Subject), nil
 			},
 			expected: `[{"compatibilityLevel":"FORWARD","alias":"","normalize":false,"compatibilityGroup":"","defaultMetadata":null,"overrideMetadata":null,"defaultRuleSet":null,"overrideRuleSet":null}]`,
+		},
+		{
+			name: "set compatibility leaves the caller's config alone", // the global response omits every field
+			fn: func() (any, error) {
+				meta := func() *SchemaMetadata { return &SchemaMetadata{Properties: map[string]string{"k": "sent"}} }
+				rules := func() *SchemaRuleSet { return &SchemaRuleSet{DomainRules: []SchemaRule{{Name: "sent"}}} }
+				in := SetCompatibility{
+					Level:            CompatFull,
+					DefaultMetadata:  meta(),
+					OverrideMetadata: meta(),
+					DefaultRuleSet:   rules(),
+					OverrideRuleSet:  rules(),
+				}
+				results := c.SetCompatibility(ctx, in, "bar", GlobalSubject)
+				return []any{results[0], results[1], in}, errors.Join(results[0].Err, results[1].Err)
+			},
+			expected: `[{"compatibilityLevel":"NONE","alias":"","normalize":false,"compatibilityGroup":"","defaultMetadata":{"properties":{"k":"dm"}},"overrideMetadata":{"properties":{"k":"om"}},"defaultRuleSet":{"domainRules":[{"name":"dr","kind":"TRANSFORM","mode":"UPGRADE","type":"","tags":null,"expr":""}]},"overrideRuleSet":{"domainRules":[{"name":"or","kind":"TRANSFORM","mode":"UPGRADE","type":"","tags":null,"expr":""}]}},{"compatibilityLevel":"FULL","alias":"","normalize":false,"compatibilityGroup":"","defaultMetadata":{"properties":{"k":"sent"}},"overrideMetadata":{"properties":{"k":"sent"}},"defaultRuleSet":{"domainRules":[{"name":"sent","kind":"TRANSFORM","mode":"UPGRADE","type":"","tags":null,"expr":""}]},"overrideRuleSet":{"domainRules":[{"name":"sent","kind":"TRANSFORM","mode":"UPGRADE","type":"","tags":null,"expr":""}]}},{"compatibility":"FULL","defaultMetadata":{"properties":{"k":"sent"}},"overrideMetadata":{"properties":{"k":"sent"}},"defaultRuleSet":{"domainRules":[{"name":"sent","kind":"TRANSFORM","mode":"UPGRADE","type":"","tags":null,"expr":""}]},"overrideRuleSet":{"domainRules":[{"name":"sent","kind":"TRANSFORM","mode":"UPGRADE","type":"","tags":null,"expr":""}]}}]`,
 		},
 		{
 			name:     "reset subject compatibility",
@@ -689,79 +710,6 @@ func TestCreateSchemaWithContext(t *testing.T) {
 				t.Errorf("expected ID 1, got %d", ss.ID)
 			}
 		})
-	}
-}
-
-func TestSetCompatibilitySharedConfig(t *testing.T) {
-	config := func(owner string) SetCompatibility {
-		meta := func() *SchemaMetadata {
-			return &SchemaMetadata{Properties: map[string]string{"owner": owner}}
-		}
-		rules := func() *SchemaRuleSet {
-			return &SchemaRuleSet{DomainRules: []SchemaRule{{Name: owner, Mode: SchemaRuleModeWrite}}}
-		}
-		return SetCompatibility{
-			Level:            CompatFull,
-			DefaultMetadata:  meta(),
-			OverrideMetadata: meta(),
-			DefaultRuleSet:   rules(),
-			OverrideRuleSet:  rules(),
-		}
-	}
-
-	toJSON := func(c SetCompatibility) string {
-		b, err := json.Marshal(c)
-		if err != nil {
-			t.Errorf("unable to marshal config: %v", err)
-		}
-		return string(b)
-	}
-
-	// The registry replies with a config that differs per subject, or, for
-	// "omits", with only the level.
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		subject := strings.TrimPrefix(r.URL.Path, "/config/")
-		var sent SetCompatibility
-		if err := json.NewDecoder(r.Body).Decode(&sent); err != nil {
-			t.Errorf("%s: unable to decode request: %v", subject, err)
-		}
-		if got, want := toJSON(sent), toJSON(config("caller")); got != want {
-			t.Errorf("%s: sent %s, want %s", subject, got, want)
-		}
-		if subject == "omits" {
-			w.Write([]byte(`{"compatibility":"FULL"}`))
-			return
-		}
-		json.NewEncoder(w).Encode(config(subject))
-	}))
-	defer ts.Close()
-
-	c, err := NewClient(URLs(ts.URL))
-	if err != nil {
-		t.Fatalf("unable to create client: %v", err)
-	}
-
-	in := config("caller")
-	results := c.SetCompatibility(context.Background(), in, "foo", "bar", "omits")
-	if got, want := toJSON(in), toJSON(config("caller")); got != want {
-		t.Errorf("the caller's config changed: got %s, want %s", got, want)
-	}
-	for i, owner := range []string{"foo", "bar", "caller"} {
-		r := results[i]
-		if r.Err != nil {
-			t.Errorf("%s: unexpected error: %v", r.Subject, r.Err)
-			continue
-		}
-		got := toJSON(SetCompatibility{
-			Level:            r.Level,
-			DefaultMetadata:  r.DefaultMetadata,
-			OverrideMetadata: r.OverrideMetadata,
-			DefaultRuleSet:   r.DefaultRuleSet,
-			OverrideRuleSet:  r.OverrideRuleSet,
-		})
-		if want := toJSON(config(owner)); got != want {
-			t.Errorf("%s: got %s, want %s", r.Subject, got, want)
-		}
 	}
 }
 

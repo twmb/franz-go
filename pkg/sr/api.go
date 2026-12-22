@@ -683,7 +683,7 @@ const GlobalSubject = ""
 
 // CompatibilityResult is the compatibility level for a subject.
 type CompatibilityResult struct {
-	Subject string `json:"-"` // The subject this compatibility result is for, or empty for the global compatibility..
+	Subject string `json:"-"` // The subject this compatibility result is for, or empty for the global compatibility.
 
 	Level            CompatibilityLevel `json:"compatibilityLevel"` // The subject (or global) compatibility level.
 	Alias            string             `json:"alias"`              // The subject alias, if any.
@@ -768,9 +768,9 @@ func (cl *Client) SetCompatibility(ctx context.Context, compat SetCompatibility,
 		go func() {
 			defer wg.Done()
 			// The pointers in compat are shared with the caller and
-			// with the other subjects. We clear them in our copy so
-			// that decoding the response does not write through them.
-			// If the response omits one, the result has the one sent.
+			// with every request, so we decode the response into nil
+			// pointers. The result has the sent value of any field
+			// that the response omits.
 			c := compat
 			c.DefaultMetadata, c.OverrideMetadata = nil, nil
 			c.DefaultRuleSet, c.OverrideRuleSet = nil, nil
