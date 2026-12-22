@@ -1374,27 +1374,28 @@ func (c *consumer) assignPartitions(assignments map[string]map[int32]Offset, how
 			// has no cursor in use and no load, and starts at the set
 			// offset as well. Any other partition is not being
 			// consumed, and we drop the partition.
-			unstarted := make(map[string]map[int32]Offset)
+			loading := make(map[string]map[int32]Offset)
 			for t, ps := range assignments {
-				var unstartedTopic map[int32]Offset
+				var loadingTopic map[int32]Offset
 				td := tps.load().loadTopic(t)
 				for p, o := range ps {
-					start := loadOffsets.removeLoad(t, p)
-					if !start && td != nil && p >= 0 && p < int32(len(td.partitions)) {
+					wasLoading := loadOffsets.removeLoad(t, p)
+					var noCommit bool
+					if !wasLoading && td != nil && p >= 0 && p < int32(len(td.partitions)) {
 						cursor := td.partitions[p].cursor
 						_, using := c.usingCursors[cursor]
-						start = cursor.assigned.Load() && !using
+						noCommit = cursor.assigned.Load() && !using
 					}
-					if start {
-						if unstartedTopic == nil {
-							unstartedTopic = make(map[int32]Offset)
-							unstarted[t] = unstartedTopic
+					if wasLoading || noCommit {
+						if loadingTopic == nil {
+							loadingTopic = make(map[int32]Offset)
+							loading[t] = loadingTopic
 						}
-						unstartedTopic[p] = o
+						loadingTopic[p] = o
 					}
 				}
 			}
-			assignments = unstarted
+			assignments = loading
 		case assignInvalidateMatching:
 			loadOffsets.keepFilter(func(t string, p int32) bool {
 				if assignTopic, ok := assignments[t]; ok {
