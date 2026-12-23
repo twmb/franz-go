@@ -9,6 +9,7 @@ import (
 	"math"
 	"math/bits"
 	"reflect"
+	"runtime"
 	"slices"
 	"testing"
 
@@ -95,6 +96,7 @@ func TestZstdDecoderReuse(t *testing.T) {
 		} else if !bytes.Equal(gotA, inA) {
 			t.Errorf("sized %v: first batch modified by a later decode", sized)
 		}
+		runtime.KeepAlive(zd) // zd's finalizer closes the decoder
 	}
 }
 
