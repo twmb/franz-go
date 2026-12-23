@@ -6937,3 +6937,68 @@ func TestRecordDeliveryTimeoutFromBuffering(t *testing.T) {
 		}
 	})
 }
+
+// pollDelay delays a poll that took records from the buffer, before the poll
+// returns: unbuffered hooks run there.
+type pollDelay struct{}
+
+func (pollDelay) OnFetchRecordUnbuffered(_ *kgo.Record, polled bool) {
+	if polled {
+		time.Sleep(time.Second)
+	}
+}
+
+// With strict pull (MaxConcurrentFetches(0), or ShareMaxRecordsStrict for a
+// share group), nothing is fetched once a poll has records to return, and two
+// concurrent polls both get records. Each fetch returns one record.
+func TestStrictPullFetchesOnlyWhilePolling(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		share      bool
+		concurrent bool
+	}{
+		{name: "classic"},
+		{name: "classic concurrent polls", concurrent: true},
+		{name: "share", share: true},
+		{name: "share concurrent polls", share: true, concurrent: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var stack VirtualNetwork
+				c := newCluster(t, NumBrokers(1), Ports(19676), ListenFn(stack.Listen), SeedTopics(1, "foo"))
+				c.SetGroupConfigs("g", map[string]string{"share.auto.offset.reset": "earliest"})
+				opts := []kgo.Opt{kgo.Dialer(stack.DialContext), kgo.DefaultProduceTopic("foo"), kgo.ConsumeTopics("foo")}
+				if test.share {
+					opts = append(opts, kgo.ShareGroup("g"), kgo.ShareMaxRecords(1), kgo.ShareMaxRecordsStrict())
+				} else {
+					opts = append(opts, kgo.MaxConcurrentFetches(0), kgo.FetchMaxPartitionBytes(1))
+				}
+				if !test.concurrent { // a delay would hide a stall of the other poll
+					opts = append(opts, kgo.WithHooks(pollDelay{}))
+				}
+				cl := newPlainClient(t, c, opts...)
+				for range 5 {
+					produceSync(t, cl, kgo.StringRecord("v"))
+				}
+
+				ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+				defer cancel()
+				got := make(chan int, 2)
+				poll := func() { got <- cl.PollFetches(ctx).NumRecords() }
+				if test.concurrent {
+					go poll()
+					go poll()
+				} else {
+					poll()
+					if n := cl.BufferedFetchRecords(); n != 0 {
+						t.Errorf("%d records are buffered after the poll returned, want 0", n)
+					}
+					poll()
+				}
+				if a, b := <-got, <-got; a != 1 || b != 1 {
+					t.Errorf("two polls got %d and %d records, want 1 in each", a, b)
+				}
+			})
+		})
+	}
+}

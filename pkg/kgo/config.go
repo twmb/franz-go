@@ -1666,7 +1666,8 @@ func FetchMaxPartitionBytes(b int32) ConsumerOpt {
 //
 // Negative values imply unlimited concurrent fetches (bounded by the number of
 // brokers in the cluster). A value of 0 means that a single fetch is allowed
-// only when you poll - there is no fetch buffering.
+// only while you poll. A fetch still in flight when your poll returns is
+// buffered for your next poll.
 func MaxConcurrentFetches(n int) ConsumerOpt {
 	return consumerOpt{func(cfg *cfg) { cfg.maxConcurrentFetches = n }}
 }
@@ -2046,10 +2047,10 @@ func ShareMaxRecords(n int32) GroupOpt {
 // splitting batches if necessary.
 //
 // As a secondary effect, this option also flips the [MaxConcurrentFetches]
-// default from unbounded to 0 (one fetch per poll). Setting
-// [MaxConcurrentFetches] to a positive value re-enables pre-fetching;
-// note that the per-fetch limit still holds but in-flight concurrent
-// fetches can cumulatively return more.
+// default from unbounded to 0 (a single fetch, only while you poll).
+// Setting [MaxConcurrentFetches] to a positive value re-enables
+// pre-fetching; note that the per-fetch limit still holds but in-flight
+// concurrent fetches can cumulatively return more.
 //
 // This option only applies when using [ShareGroup].
 func ShareMaxRecordsStrict() GroupOpt {

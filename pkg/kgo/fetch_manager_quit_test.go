@@ -40,12 +40,11 @@ func TestFetchManagerQuitDrainsPendingFetches(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	var pollActive atomic.Bool // false: no poll in progress
-	pollWake := make(chan struct{}, 1)
+	var pollActive atomic.Int32 // 0: no poll is waiting
 
 	// 0 == poll-gated mode: explicit MaxConcurrentFetches(0), or forced by
 	// ShareMaxRecordsStrict; not the default, which is -1 (unbounded).
-	fm := newFetchManager(ctx, cancel, &pollActive, pollWake, 0)
+	fm := newFetchManager(ctx, cancel, &pollActive, 0)
 
 	var registered sync.WaitGroup
 	var finished sync.WaitGroup

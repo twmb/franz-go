@@ -268,11 +268,10 @@ type consumer struct {
 	// loop as little as necessary.
 	outstandingMetadataUpdates workLoop
 
-	// pollActive / pollWake implement strict-pull gating when
-	// MaxConcurrentFetches == 0. See manageFetchConcurrency for the full
-	// description of the protocol; this pair is the input side.
-	pollActive atomic.Bool
-	pollWake   chan struct{} // buffered(1); nil when maxConcurrentFetches != 0
+	// pollActive counts the polls that allow a fetch: each poll that is
+	// waiting, and each poll with a nil context until it returns. In strict
+	// pull (MaxConcurrentFetches == 0), we fetch only while this is over 0.
+	pollActive atomic.Int32
 
 	// sessionChangeMu is grabbed when a session is stopped and held through
 	// when a session can be started again. The sole purpose is to block an
@@ -435,9 +434,6 @@ func (c *consumer) init(cl *Client) {
 	c.paused.Store(make(pausedTopics))
 	c.sourcesReadyCond = sync.NewCond(&c.sourcesReadyMu)
 	c.pollWaitC = sync.NewCond(&c.pollWaitMu)
-	if cl.cfg.maxConcurrentFetches == 0 {
-		c.pollWake = make(chan struct{}, 1)
-	}
 
 	if len(cl.cfg.topics) > 0 || len(cl.cfg.partitions) > 0 {
 		defer cl.triggerUpdateMetadataNow("querying metadata for consumer initialization") // we definitely want to trigger a metadata update
@@ -454,6 +450,55 @@ func (c *consumer) init(cl *Client) {
 
 func (c *consumer) consuming() bool {
 	return c.g != nil || c.d != nil || c.s != nil
+}
+
+// waitReady waits until there is something to poll, or returns why the poll
+// must stop. We stop counting the poll in pollActive before the poll takes the
+// buffered fetch, because taking that fetch lets the next fetch start.
+func (c *consumer) waitReady(ctx context.Context, closed <-chan struct{}) error {
+	c.allowFetch()
+	defer c.pollActive.Add(-1)
+
+	done := make(chan struct{})
+	quit := false
+	go func() {
+		c.sourcesReadyMu.Lock()
+		defer c.sourcesReadyMu.Unlock()
+		defer close(done)
+
+		for !quit && len(c.sourcesReadyForDraining) == 0 && len(c.fakeReadyForDraining) == 0 {
+			c.sourcesReadyCond.Wait()
+		}
+	}()
+
+	var err error
+	select {
+	case <-done:
+		return nil
+	case <-closed:
+		err = ErrClientClosed
+	case <-ctx.Done():
+		err = ctx.Err()
+	}
+	c.sourcesReadyMu.Lock()
+	quit = true
+	c.sourcesReadyMu.Unlock()
+	c.sourcesReadyCond.Broadcast()
+	return err
+}
+
+// allowFetch adds a poll to pollActive and wakes the current session's fetch
+// manager. We add first, so that a new session's manager counts this poll.
+func (c *consumer) allowFetch() {
+	c.pollActive.Add(1)
+	fm := &c.loadSession().fetchManager
+	if c.s != nil {
+		fm = &c.s.fm
+	}
+	select {
+	case fm.pollWake <- struct{}{}:
+	default:
+	}
 }
 
 // runDeferredFetchHooks dispatches unbuffered fetch-record hooks that were
@@ -607,24 +652,9 @@ func (cl *Client) PollRecords(ctx context.Context, maxPollRecords int) Fetches {
 	}
 	c := &cl.consumer
 
-	if c.pollWake != nil {
-		// Store before sending on pollWake: a successful send
-		// synchronizes-before the receive, so the reader's subsequent
-		// pollActive.Load observes this Store. If the send hits the
-		// default (buffer already full), ordering is irrelevant --
-		// manageFetchConcurrency reloads pollActive on its next event.
-		c.pollActive.Store(true)
-		select {
-		case c.pollWake <- struct{}{}:
-		default:
-		}
-		defer func() {
-			c.pollActive.Store(false)
-			select {
-			case c.pollWake <- struct{}{}:
-			default:
-			}
-		}()
+	if ctx == nil { // this poll never waits, so we allow a fetch while it runs
+		c.allowFetch()
+		defer c.pollActive.Add(-1)
 	}
 
 	if c.s != nil {
@@ -742,36 +772,9 @@ func (cl *Client) PollRecords(ctx context.Context, maxPollRecords int) Fetches {
 		if len(fetches) > 0 || ctx == nil {
 			return fetches
 		}
-
-		done := make(chan struct{})
-		quit := false
-		go func() {
-			c.sourcesReadyMu.Lock()
-			defer c.sourcesReadyMu.Unlock()
-			defer close(done)
-
-			for !quit && len(c.sourcesReadyForDraining) == 0 && len(c.fakeReadyForDraining) == 0 {
-				c.sourcesReadyCond.Wait()
-			}
-		}()
-
-		exit := func() {
-			c.sourcesReadyMu.Lock()
-			quit = true
-			c.sourcesReadyMu.Unlock()
-			c.sourcesReadyCond.Broadcast()
-		}
-
-		select {
-		case <-cl.ctx.Done():
-			exit()
+		if err := c.waitReady(ctx, cl.ctx.Done()); err != nil {
 			c.waitAndAddPoller()
-			return NewErrFetch(ErrClientClosed)
-		case <-ctx.Done():
-			exit()
-			c.waitAndAddPoller()
-			return NewErrFetch(ctx.Err())
-		case <-done:
+			return NewErrFetch(err)
 		}
 	}
 }
@@ -1855,11 +1858,11 @@ type fetchManager struct {
 	ctx    context.Context
 	cancel func()
 
-	// pollActive + pollWake are the consumer's strict-pull-mode state
-	// (MaxConcurrentFetches == 0). Both are nil otherwise. The atomic
-	// is the ground truth ("a poll is in progress"); the channel kicks
-	// the select loop to re-read it. See consumer.pollActive comment.
-	pollActive *atomic.Bool
+	// pollWake wakes the select loop to load the consumer's pollActive
+	// again, and is nil outside strict pull. Each manager has its own: a
+	// stopped session's manager can still be running when the next session
+	// starts, and must not take the next session's wakes.
+	pollActive *atomic.Int32
 	pollWake   chan struct{}
 
 	// We receive desires from sources, we reply when they can fetch, and
@@ -1870,7 +1873,11 @@ type fetchManager struct {
 	fetchManagerStarted atomic.Bool // atomic, once true, we start the fetch manager
 }
 
-func newFetchManager(ctx context.Context, cancel func(), pollActive *atomic.Bool, pollWake chan struct{}, maxConcurrentFetches int) fetchManager {
+func newFetchManager(ctx context.Context, cancel func(), pollActive *atomic.Int32, maxConcurrentFetches int) fetchManager {
+	var pollWake chan struct{}
+	if maxConcurrentFetches == 0 {
+		pollWake = make(chan struct{}, 1)
+	}
 	return fetchManager{
 		ctx:    ctx,
 		cancel: cancel,
@@ -1948,24 +1955,17 @@ func (fm *fetchManager) manageFetchConcurrency() {
 			// the current pollActive value.
 		}
 
-		// pollActive is the ground truth; re-read after every event,
-		// not only on the pollWake case. Two reasons the Load cannot
-		// move into the kick case:
-		//   1. newFetchManager may be constructed after PollRecords has
-		//      already run (pollActive==true, wake already consumed or
-		//      silently dropped into a full buffer). The first
-		//      iteration needs to observe pollActive=true without a
-		//      wake to unblock first.
-		//   2. pollActive can flip true => false between the wake's
-		//      buffer send and our Load. Re-reading on every event
-		//      (desireFetch, cancel, doneFetch, ctx) ensures we never
-		//      treat a stale "true" as authoritative for gating the
-		//      next fetch.
-		// Missed wakes (buffer-full default) are harmless because the
-		// next event triggers another Load.
-		if fm.pollActive != nil {
-			pollAllowed = fm.pollActive.Load()
-		}
+		// We load pollActive after every event, not only in the
+		// pollWake case, for two reasons:
+		//   1. A session can start while a poll is already waiting.
+		//      The poll's wake went to the prior session's manager,
+		//      or to none, so our first event must load pollActive.
+		//   2. A poll sends no wake when it stops waiting, so a count
+		//      loaded only on a wake could allow a fetch after the
+		//      last waiting poll stopped.
+		// A wake dropped because the buffer is full is harmless: the
+		// wake in the buffer is an event as well.
+		pollAllowed = fm.pollActive.Load() > 0
 
 		if len(wantFetch) > 0 && (activeFetches < fm.allowedFetches || pollAllowed && activeFetches == 0 || fm.allowedFetches < 0) { // negative means unbounded
 			wantFetch[0] <- doneFetch
@@ -2024,7 +2024,7 @@ func (c *consumer) newConsumerSession(tps *topicsPartitions) *consumerSession {
 	session := &consumerSession{
 		c:            c,
 		tps:          tps,
-		fetchManager: newFetchManager(ctx, cancel, &c.pollActive, c.pollWake, c.cl.cfg.maxConcurrentFetches),
+		fetchManager: newFetchManager(ctx, cancel, &c.pollActive, c.cl.cfg.maxConcurrentFetches),
 	}
 	session.workersCond = sync.NewCond(&session.workersMu)
 	return session

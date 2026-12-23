@@ -384,7 +384,7 @@ func (c *consumer) initShare() {
 		cl:  c.cl,
 		cfg: &c.cl.cfg,
 
-		fm: newFetchManager(ctx, cancel, &c.pollActive, c.pollWake, c.cl.cfg.maxConcurrentFetches),
+		fm: newFetchManager(ctx, cancel, &c.pollActive, c.cl.cfg.maxConcurrentFetches),
 
 		reSeen: make(map[string]bool),
 		tps:    newTopicsPartitions(),
@@ -469,35 +469,10 @@ func (sc *shareConsumer) poll(ctx context.Context, maxPollRecords int) Fetches {
 		if len(fetches) > 0 || ctx == nil {
 			return fetches
 		}
-
-		done := make(chan struct{})
-		quit := false
-		go func() {
-			sc.c.sourcesReadyMu.Lock()
-			defer sc.c.sourcesReadyMu.Unlock()
-			defer close(done)
-			for !quit && len(sc.c.sourcesReadyForDraining) == 0 && len(sc.c.fakeReadyForDraining) == 0 {
-				sc.c.sourcesReadyCond.Wait()
-			}
-		}()
-
-		exit := func() {
-			sc.c.sourcesReadyMu.Lock()
-			quit = true
-			sc.c.sourcesReadyMu.Unlock()
-			sc.c.sourcesReadyCond.Broadcast()
+		if err := sc.c.waitReady(ctx, sc.fm.ctx.Done()); err != nil {
+			return NewErrFetch(err)
 		}
-
-		select {
-		case <-sc.fm.ctx.Done():
-			exit()
-			return NewErrFetch(ErrClientClosed)
-		case <-ctx.Done():
-			exit()
-			return NewErrFetch(ctx.Err())
-		case <-done:
-			sc.c.mu.Lock()
-		}
+		sc.c.mu.Lock()
 	}
 }
 
