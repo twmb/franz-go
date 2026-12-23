@@ -2,6 +2,7 @@ package kfake
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -1660,6 +1661,24 @@ func TestTxnInitProducerIDMaxTimeout(t *testing.T) {
 	}
 }
 
+// TestBatchDecompressLimit verifies that we refuse a batch that would
+// decompress past 1GiB. We check the error directly, because a produce response
+// has the same error for any batch we cannot decompress.
+func TestBatchDecompressLimit(t *testing.T) {
+	t.Parallel()
+	b := kmsg.RecordBatch{
+		Attributes: int16(kgo.CodecSnappy),
+		NumRecords: 1,
+		Records:    binary.AppendUvarint(nil, 1<<30+1), // snappy data starts with its decompressed length
+	}
+	if _, err := BatchRecords(b); !errors.Is(err, kgo.ErrMaxDecompress) {
+		t.Errorf("BatchRecords: got %v, want ErrMaxDecompress", err)
+	}
+	if _, err := batchRecordCount(b); !errors.Is(err, kgo.ErrMaxDecompress) {
+		t.Errorf("batchRecordCount: got %v, want ErrMaxDecompress", err)
+	}
+}
+
 // TestProduceBatch verifies how the broker validates and
 // stamps a batch: client-sent control batches and records without a key on a
 // compacted topic are INVALID_RECORD, and the topic's timestamp type, not the
@@ -1688,7 +1707,12 @@ func TestProduceBatch(t *testing.T) {
 		// the message shows three.
 		{name: "keyless-compacted", configs: map[string]string{"cleanup.policy": "compact"}, rec: kmsg.Record{Value: []byte("v")}, mod: func(b []byte) []byte {
 			b[26], b[60] = 3, 4
-			return sealBatch(append(b, slices.Repeat(b[61:], 3)...))
+			rec := b[61:]
+			for i := range 3 {
+				b = append(b, rec...)
+				b[len(b)-len(rec)+3] = byte(2 * (i + 1)) // the offset delta, zigzag encoded
+			}
+			return sealBatch(b)
 		}, want: kerr.InvalidRecord, wantRecErrs: 4, wantMsg: "One or more records have been rejected due to 4 record errors in total, and only showing the first three errors at most: [RecordError(batchIndex=0, message='Compacted topic cannot accept message without key in topic partition t-produce-validate-keyless-compacted-0'), RecordError(batchIndex=1, message='Compacted topic cannot accept message without key in topic partition t-produce-validate-keyless-compacted-0'), RecordError(batchIndex=2, message='Compacted topic cannot accept message without key in topic partition t-produce-validate-keyless-compacted-0')]"},
 		{name: "keyed-compacted", configs: map[string]string{"cleanup.policy": "compact,delete"}, rec: kvRecord()},
 		{name: "log-append-time", configs: map[string]string{"message.timestamp.type": "LogAppendTime"}, rec: kmsg.Record{Key: []byte("k"), Value: []byte("v"), TimestampDelta: 5}, wantAppendTime: true},
@@ -1724,6 +1748,16 @@ func TestProduceBatch(t *testing.T) {
 		// the batch, and one byte more than its fields take pads it.
 		{name: "record-length", configs: map[string]string{"cleanup.policy": "compact"}, rec: kvRecord(), mod: func(b []byte) []byte { b[61] = 0x7e; return sealBatch(b) }, want: kerr.InvalidRecord},
 		{name: "record-padding", configs: map[string]string{"cleanup.policy": "compact"}, rec: kvRecord(), mod: func(b []byte) []byte { b[61] += 2; return sealBatch(append(b, 0)) }, want: kerr.InvalidRecord},
+		// Byte 65 is the key's length, written in two bytes.
+		{name: "record-long-varint", rec: kvRecord(), mod: func(b []byte) []byte {
+			b[61] += 2
+			b[65] |= 0x80
+			return sealBatch(slices.Insert(b, 66, 0))
+		}},
+		{name: "record-padding-uncompacted", rec: kvRecord(), mod: func(b []byte) []byte { b[61] += 2; return sealBatch(append(b, 0)) }, want: kerr.InvalidRecord},
+		// The batch's one record must have an offset delta of 0.
+		{name: "record-offset-delta", rec: kmsg.Record{OffsetDelta: 1, Key: []byte("k")}, want: kerr.InvalidRecord},
+		{name: "record-offset-delta-compacted", configs: map[string]string{"cleanup.policy": "compact"}, rec: kmsg.Record{OffsetDelta: 1, Key: []byte("k")}, want: kerr.InvalidRecord},
 		{name: "empty", rec: kvRecord(), mod: func([]byte) []byte { return []byte{} }, want: kerr.InvalidRecord},
 		{name: "null", rec: kvRecord(), mod: func([]byte) []byte { return nil }, want: kerr.InvalidRecord},
 	} {
@@ -1813,6 +1847,14 @@ func TestProduceBatch(t *testing.T) {
 			}
 			if got := rebuildBatch(stored, []kmsg.Record{{TimestampDelta64: delta}}).MaxTimestamp; got != wantMax {
 				t.Errorf("compacted batch's max timestamp: got %d, want %d", got, wantMax)
+			}
+			// Compaction must write records that can be read back.
+			rs, err := BatchRecords(stored.RecordBatch)
+			if err != nil {
+				t.Fatalf("reading the stored records: %v", err)
+			}
+			if _, err := BatchRecords(rebuildBatch(stored, rs).RecordBatch); err != nil {
+				t.Errorf("reading the compacted records: %v", err)
 			}
 			// Every record of a LogAppendTime batch lists at the
 			// batch's time.

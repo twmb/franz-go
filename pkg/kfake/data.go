@@ -16,9 +16,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/twmb/franz-go/pkg/internal/decompress"
 	"github.com/twmb/franz-go/pkg/kbin"
 	"github.com/twmb/franz-go/pkg/kerr"
-	"github.com/twmb/franz-go/pkg/kgo"
 	"github.com/twmb/franz-go/pkg/kmsg"
 )
 
@@ -1557,13 +1557,13 @@ func (d *data) retentionBytes(t string) int64 {
 	return -1
 }
 
+// batchDecompressor bounds a batch to 1GiB decompressed.
+var batchDecompressor = decompress.New(1 << 30)
+
 // forEachBatchRecord decodes the batch's records one at a time and calls
 // fn for each until fn returns false.
 func forEachBatchRecord(batch kmsg.RecordBatch, fn func(kmsg.Record) bool) error {
-	records, err := kgo.DefaultDecompressor().Decompress(
-		batch.Records,
-		kgo.CompressionCodecType(batch.Attributes&0x0007),
-	)
+	records, err := batchDecompressor.Decompress(nil, batch.Records, int8(batch.Attributes&0x0007))
 	if err != nil {
 		return err
 	}
@@ -1573,7 +1573,7 @@ func forEachBatchRecord(batch kmsg.RecordBatch, fn func(kmsg.Record) bool) error
 			return fmt.Errorf("%w: record length %d with %d bytes left", errCorruptRecord, length, len(records)-amt)
 		}
 		end := amt + int(length)
-		if !recordBodyExact(records[amt:end]) {
+		if _, ok := recordBodyExact(records[amt:end]); !ok {
 			return fmt.Errorf("%w: record fields do not take its length of %d bytes", errCorruptRecord, length)
 		}
 		rec := kmsg.NewRecord()
@@ -1591,12 +1591,11 @@ func forEachBatchRecord(batch kmsg.RecordBatch, fn func(kmsg.Record) bool) error
 	return nil
 }
 
-// batchRecordCount returns how many records a batch has, by their lengths.
+// batchRecordCount returns how many records a produced batch has, or an error
+// if a record's fields do not take exactly its length or its offset delta is
+// not its index. A compacted batch can have gaps in its offset deltas.
 func batchRecordCount(batch kmsg.RecordBatch) (int, error) {
-	records, err := kgo.DefaultDecompressor().Decompress(
-		batch.Records,
-		kgo.CompressionCodecType(batch.Attributes&0x0007),
-	)
+	records, err := batchDecompressor.Decompress(nil, batch.Records, int8(batch.Attributes&0x0007))
 	if err != nil {
 		return 0, err
 	}
@@ -1606,7 +1605,15 @@ func batchRecordCount(batch kmsg.RecordBatch) (int, error) {
 		if amt <= 0 || length < 0 || length > int64(len(records)-amt) {
 			return 0, fmt.Errorf("%w: record length %d with %d bytes left", errCorruptRecord, length, len(records)-amt)
 		}
-		records = records[amt+int(length):]
+		end := amt + int(length)
+		delta, ok := recordBodyExact(records[amt:end])
+		if !ok {
+			return 0, fmt.Errorf("%w: record fields do not take its length of %d bytes", errCorruptRecord, length)
+		}
+		if int(delta) != n {
+			return 0, fmt.Errorf("%w: record %d has offset delta %d", errCorruptRecord, n, delta)
+		}
+		records = records[end:]
 		n++
 	}
 	return n, nil
@@ -1616,31 +1623,31 @@ func batchRecordCount(batch kmsg.RecordBatch) (int, error) {
 // length say, which Kafka answers INVALID_RECORD.
 var errCorruptRecord = errors.New("corrupt record")
 
-// recordBodyExact reports whether a record body's fields take exactly its
-// bytes. Like Kafka, we refuse a record with a negative header count or a
-// null header key.
-func recordBodyExact(body []byte) bool {
+// recordBodyExact returns a record body's offset delta, and whether the body's
+// fields take exactly its bytes. Like Kafka, we refuse a record with a negative
+// header count or a null header key.
+func recordBodyExact(body []byte) (offsetDelta int32, ok bool) {
 	b := kbin.Reader{Src: body}
-	b.Int8()        // attributes
-	b.Varlong()     // timestamp delta
-	b.Varint()      // offset delta
+	b.Int8()    // attributes
+	b.Varlong() // timestamp delta
+	offsetDelta = b.Varint()
 	b.VarintBytes() // key
 	b.VarintBytes() // value
 	n := b.Varint()
 	if n < 0 {
-		return false
+		return 0, false
 	}
 	for ; n > 0 && b.Ok(); n-- {
 		if b.VarintBytes() == nil && b.Ok() {
-			return false // a null header key
+			return 0, false // a null header key
 		}
 		b.VarintBytes()
 	}
-	return b.Ok() && len(b.Src) == 0
+	return offsetDelta, b.Ok() && len(b.Src) == 0
 }
 
 // BatchRecords returns the raw kmsg.Record's within a record batch, or an error
-// if they could not be processed.
+// if they could not be processed or if the batch would decompress past 1GiB.
 func BatchRecords(b kmsg.RecordBatch) ([]kmsg.Record, error) {
 	var rs []kmsg.Record
 	err := forEachBatchRecord(b, func(r kmsg.Record) bool {
@@ -1985,8 +1992,13 @@ func (c *Cluster) applyRetention(pd *partData, topic string) {
 // re-encoding them uncompressed with updated batch metadata.
 func rebuildBatch(orig *partBatch, kept []kmsg.Record) *partBatch {
 	// Re-encode records uncompressed.
-	var rawRecords []byte
+	var rawRecords, buf []byte
 	for _, rec := range kept {
+		// A client can write a varint in more bytes than we do, so the
+		// length it sent can be wrong for what we write.
+		rec.Length = 0
+		buf = rec.AppendTo(buf[:0])
+		rec.Length = int32(len(buf) - 1) // a length of 0 takes one byte
 		rawRecords = rec.AppendTo(rawRecords)
 	}
 

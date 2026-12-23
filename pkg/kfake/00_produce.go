@@ -282,7 +282,12 @@ func (c *Cluster) handleProduce(creq *clientReq) (kmsg.Response, error) {
 				msg := fmt.Sprintf("Compacted topic cannot accept message without key in topic partition %s-%d", rt.Topic, rp.Partition)
 				var recErrs []kmsg.ProduceResponseTopicPartitionErrorRecord
 				var i int32
+				var badDelta bool
 				if err := forEachBatchRecord(b, func(rec kmsg.Record) bool {
+					if rec.OffsetDelta != i {
+						badDelta = true
+						return false
+					}
 					if rec.Key == nil {
 						re := kmsg.NewProduceResponseTopicPartitionErrorRecord()
 						re.RelativeOffset = i
@@ -291,7 +296,7 @@ func (c *Cluster) handleProduce(creq *clientReq) (kmsg.Response, error) {
 					}
 					i++
 					return true
-				}); errors.Is(err, errCorruptRecord) {
+				}); badDelta || errors.Is(err, errCorruptRecord) {
 					fail(rt, rp, pd, kerr.InvalidRecord.Code, "") // as Kafka answers a record it cannot read
 					continue
 				} else if err != nil {
@@ -313,12 +318,14 @@ func (c *Cluster) handleProduce(creq *clientReq) (kmsg.Response, error) {
 			}
 
 			// Kafka reads every record of a produced batch and
-			// refuses a batch whose count is not the number of
-			// records it has. We advance the high watermark by the
-			// count, so a false count would leave offsets with no
-			// record. The compacted check above read every record
-			// already. A blackholed cluster stores no record, and
-			// trusts the count.
+			// refuses a batch with a record it cannot read, or
+			// whose count is not the number of records it has.
+			// Kafka's trunk also refuses a record whose offset
+			// delta is not its index. We advance the high watermark
+			// by the count, so a false count would leave offsets
+			// with no record. The compacted check above read every
+			// record already. A blackholed cluster stores no
+			// record, and trusts the count.
 			if !compacted && !c.cfg.blackholeProduce {
 				if n, err := batchRecordCount(b); err != nil && !errors.Is(err, errCorruptRecord) {
 					fail(rt, rp, pd, kerr.CorruptMessage.Code, "")
