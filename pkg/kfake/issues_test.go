@@ -733,6 +733,12 @@ func TestIssueTimestampInclusivity(t *testing.T) {
 			ExpectedOffset:    15,
 			ExpectedTimestamp: -1,
 		},
+		// Before 1970: -1 must list the log start, not the log end.
+		{
+			SearchTimestamp:   -1,
+			ExpectedOffset:    0,
+			ExpectedTimestamp: -1,
+		},
 	}
 	for _, test := range tests {
 		offsets, err := adm.ListOffsetsAfterMilli(ctx, test.SearchTimestamp)

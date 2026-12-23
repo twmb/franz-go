@@ -423,7 +423,8 @@ func TestOutOfRangeInRangeNeverSkipsForward(t *testing.T) {
 // before it, record 4. Set only as the reset offset, the lookback becomes the
 // start offset too. Below ListOffsets v7 the client looks back from the
 // current time instead, which a moment after producing falls between records
-// 4 and 5.
+// 4 and 5. The last row consumes records from before 1970 with a negative
+// AfterMilli instead, which must start at the log start.
 func TestLookbackStartOffset(t *testing.T) {
 	t.Parallel()
 
@@ -439,17 +440,24 @@ func TestLookbackStartOffset(t *testing.T) {
 		name string
 		opts []kgo.Opt
 		want int
+
+		before1970 bool
 	}{
 		{name: "start offset", opts: []kgo.Opt{kgo.ConsumeStartOffset(kgo.LookbackOffset(5 * time.Minute))}, want: 4},
 		{name: "reset offset alone", opts: []kgo.Opt{kgo.ConsumeResetOffset(kgo.LookbackOffset(5 * time.Minute))}, want: 4},
 		{name: "relative and epoch ignored", opts: []kgo.Opt{kgo.ConsumeStartOffset(kgo.LookbackOffset(5 * time.Minute).Relative(-2).WithEpoch(3))}, want: 4},
 		{name: "below ListOffsets v7", opts: []kgo.Opt{kgo.ConsumeStartOffset(kgo.LookbackOffset(5 * time.Minute)), kgo.MaxVersions(v6)}, want: 5},
+		{name: "after milli -1", opts: []kgo.Opt{kgo.ConsumeStartOffset(kgo.NewOffset().AfterMilli(-1))}, want: 0, before1970: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 
 			c := newCluster(t, NumBrokers(1), SeedTopics(1, topic))
-			produceSpaced(t, c, topic, nrecs, time.Now().Add(-10*time.Minute+30*time.Second), time.Minute)
+			first := time.Now().Add(-10*time.Minute + 30*time.Second)
+			if test.before1970 {
+				first = time.UnixMilli(0).Add(-time.Hour)
+			}
+			produceSpaced(t, c, topic, nrecs, first, time.Minute)
 
 			cl := newPlainClient(t, c, append([]kgo.Opt{kgo.ConsumeTopics(topic), kgo.FetchMaxWait(100 * time.Millisecond)}, test.opts...)...)
 			got := consumeN(t, cl, nrecs-test.want, 8*time.Second)

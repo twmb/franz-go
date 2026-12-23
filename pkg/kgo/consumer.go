@@ -109,15 +109,19 @@ func NoResetOffset() Offset {
 //
 //	AfterMilli(time.Now().UnixMilli())
 //
-// By default when using this offset, if consuming encounters an
-// OffsetOutOfRange error, consuming will reset to the first offset after this
-// timestamp. You can use NoResetOffset().AfterMilli(...) to instead switch the
-// client to a fatal state (for the affected partition).
+// As a reset offset, this resumes at the first offset after this timestamp. You
+// can use NoResetOffset().AfterMilli(...) to instead switch the client to a
+// fatal state on an OffsetOutOfRange error (for the affected partition).
+//
+// A negative millisecond, a time before 1970, is the start of the partition.
 func (o Offset) AfterMilli(millisec int64) Offset {
 	o.at = millisec
 	o.relative = 0
 	o.epoch = -1
 	o.afterMilli = true
+	if millisec < 0 { // ListOffsets reserves negative timestamps, such as -1 for the end
+		return o.AtStart()
+	}
 	return o
 }
 
