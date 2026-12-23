@@ -1,3 +1,43 @@
+v1.22.5
+===
+
+This patch release contains one behavior change (changing to expected behavior)
+and a handful of fixes, mostly around retrying when a broker is down and
+returning config errors.
+
+* **BEHAVIOR CHANGE** `Produce`, `TryProduce`, and `ProduceSync` immediately
+  fail a record if the context is already canceled or expired. Previously, the
+  record could be buffered and sent _really quickly_. This is more noticeable
+  if you used ProduceSync with a bunch of records _and_ the client had
+  MaxBufferedRecords worth of records buffered.
+
+* Requests are retried in more cases when a broker is down or restarting, rather
+  than failing with a raw dial error or `ErrFirstReadEOF`. This should lessen the
+  need for `AlwaysRetryEOF`.
+
+* A bad TLS or SASL config is returned from polls, and from producing to a new
+  topic, after `MetadataMinAge`, rather than only being logged.
+
+* `RecordDeliveryTimeout` counts from when a batch's first record is buffered,
+  not from that record's `Timestamp`.
+
+* Producing a record again uses a new context, unless you set `Record.Context`
+  yourself. To support this, `Record` has a new unexported field.
+
+* Producing and consuming allocate less.
+
+* Other misc, minor changes, largely from AI auditing / AI things saying "I found
+  another thing while looking at the code" (certainly this is always my favorite).
+  If you're curious, I recommend looking at the merged PRs.
+
+## Relevant PRs
+
+* [#1636](https://github.com/twmb/franz-go/pull/1636) - canceled contexts and `RecordDeliveryTimeout` (thanks [@yonesko](https://github.com/yonesko) for the report)
+* [#1634](https://github.com/twmb/franz-go/pull/1634) - return TLS and SASL config errors, and retry EOFs during broker restarts
+* [#1590](https://github.com/twmb/franz-go/pull/1590) - large produce requests allocate less (thanks [@acorn1010](https://github.com/acorn1010))
+* [#1639](https://github.com/twmb/franz-go/pull/1639) - retry dial errors while finding a coordinator (thanks [@dynasmon](https://github.com/dynasmon) for the report and [@kayden-vs](https://github.com/kayden-vs) for the change)
+* [#1637](https://github.com/twmb/franz-go/pull/1637) - decoding a batch reuses header key strings (thanks [@g4lb](https://github.com/g4lb))
+
 v1.22.4
 ===
 
