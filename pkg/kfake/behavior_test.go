@@ -1743,6 +1743,12 @@ func TestProduceBatch(t *testing.T) {
 		// the batch, and one byte more than its fields take pads it.
 		{name: "record-length", configs: map[string]string{"cleanup.policy": "compact"}, rec: kvRecord(), mod: func(b []byte) []byte { b[61] = 0x7e; return sealBatch(b) }, want: kerr.InvalidRecord},
 		{name: "record-padding", configs: map[string]string{"cleanup.policy": "compact"}, rec: kvRecord(), mod: func(b []byte) []byte { b[61] += 2; return sealBatch(append(b, 0)) }, want: kerr.InvalidRecord},
+		// Byte 65 is the key's length, written in two bytes.
+		{name: "record-long-varint", rec: kvRecord(), mod: func(b []byte) []byte {
+			b[61] += 2
+			b[65] |= 0x80
+			return sealBatch(slices.Insert(b, 66, 0))
+		}},
 		{name: "record-padding-uncompacted", rec: kvRecord(), mod: func(b []byte) []byte { b[61] += 2; return sealBatch(append(b, 0)) }, want: kerr.InvalidRecord},
 		{name: "empty", rec: kvRecord(), mod: func([]byte) []byte { return []byte{} }, want: kerr.InvalidRecord},
 		{name: "null", rec: kvRecord(), mod: func([]byte) []byte { return nil }, want: kerr.InvalidRecord},
@@ -1833,6 +1839,14 @@ func TestProduceBatch(t *testing.T) {
 			}
 			if got := rebuildBatch(stored, []kmsg.Record{{TimestampDelta64: delta}}).MaxTimestamp; got != wantMax {
 				t.Errorf("compacted batch's max timestamp: got %d, want %d", got, wantMax)
+			}
+			// Compaction must write records that can be read back.
+			rs, err := BatchRecords(stored.RecordBatch)
+			if err != nil {
+				t.Fatalf("reading the stored records: %v", err)
+			}
+			if _, err := BatchRecords(rebuildBatch(stored, rs).RecordBatch); err != nil {
+				t.Errorf("reading the compacted records: %v", err)
 			}
 			// Every record of a LogAppendTime batch lists at the
 			// batch's time.

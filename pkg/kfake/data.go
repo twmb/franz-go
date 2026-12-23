@@ -1987,8 +1987,13 @@ func (c *Cluster) applyRetention(pd *partData, topic string) {
 // re-encoding them uncompressed with updated batch metadata.
 func rebuildBatch(orig *partBatch, kept []kmsg.Record) *partBatch {
 	// Re-encode records uncompressed.
-	var rawRecords []byte
+	var rawRecords, buf []byte
 	for _, rec := range kept {
+		// A client can write a varint in more bytes than we do, so the
+		// length it sent can be wrong for what we write.
+		rec.Length = 0
+		buf = rec.AppendTo(buf[:0])
+		rec.Length = int32(len(buf) - 1) // a length of 0 takes one byte
 		rawRecords = rec.AppendTo(rawRecords)
 	}
 
