@@ -1678,9 +1678,9 @@ func MaxConcurrentFetches(n int) ConsumerOpt {
 // offset.
 //
 // If you use an exact or relative offsets and the offset ends up out of range,
-// the client chooses the nearest of either the log start offset or the log end
-// offset. For example, using At(3) when the partition starts at 8 results in
-// the partition being consumed from offset 8.
+// by default, the client chooses the nearest of either the log start offset or
+// the log end offset. For example, using At(3) when the partition starts at 8
+// results in the partition being consumed from offset 8.
 //
 // For group consuming, you can use [Offset.AtCommitted] to prevent starting
 // consuming a partition in a group if the partition has no prior commits.
@@ -1736,10 +1736,12 @@ func ConsumeStartOffset(offset Offset) ConsumerOpt {
 // exists is one it never consumed.
 //
 // This option also decides how an OffsetOutOfRange error is handled for a
-// partition that has not consumed anything yet. This happens when a committed
-// or requested offset is no longer in the log, most often a consumer resuming
-// a commit that fell below the log start. In this case, a RewindOffset resumes
-// from the log start.
+// partition that has consumed nothing since it was assigned, or since a
+// SetOffsets. This happens when a committed or requested offset is not in the
+// log, most often a consumer resuming a commit that fell below the log start.
+// In this case, a RewindOffset resumes from the log start. If the client has
+// never consumed from the partition and the offset is past the log end with no
+// leader epoch, a RewindOffset resumes from the log end.
 //
 // The default resumes at the first record stamped one minute before the last
 // consumed record. The client cannot know exactly where to resume to avoid

@@ -2394,8 +2394,8 @@ func (s *consumerSession) handleListOrEpochResults(loaded loadedOffsets) (reload
 				tusing[load.partition] = EpochOffset{load.leaderEpoch, load.offset}
 			}
 
-			// Preserve lastConsumedMilli (for AfterMilli fallback on
-			// subsequent OffsetOutOfRange) and hwm (for lag metrics)
+			// Preserve lastConsumedMilli (for where a later
+			// OffsetOutOfRange resumes) and hwm (for lag metrics)
 			// across validation loads. The cursor is currently
 			// unusable (we're about to allowUsable it), so reading
 			// the prior cursorOffset here is safe: no concurrent
@@ -2914,7 +2914,7 @@ func (cl *Client) loadEpochsForBrokerLoad(ctx context.Context, broker *broker, l
 			// Epoch loading never uses noReset nor afterMilli;
 			// this at is the offset we wanted to consume and are
 			// validating.
-			offset := loadPart.at
+			offset, epoch := loadPart.at, rPartition.LeaderEpoch
 			var err error
 			switch {
 			case rPartition.EndOffset < 0:
@@ -2928,7 +2928,8 @@ func (cl *Client) loadEpochsForBrokerLoad(ctx context.Context, broker *broker, l
 				// lastConsumedMilli is non-zero only if we consumed something. With nothing consumed there is
 				// no loss to reset from, and with NoResetOffset we never move, so in both cases we keep the
 				// offset we were validating rather than strand the cursor. If that offset is no longer in
-				// the log, the next fetch returns OFFSET_OUT_OF_RANGE and the fetch path handles it.
+				// the log, the next fetch returns OFFSET_OUT_OF_RANGE and the fetch path handles it. We keep
+				// the epoch as well, so that the fetch path knows the offset once existed.
 				if loadPart.lastConsumedMilli != 0 && !cl.cfg.resetOffset.noReset {
 					loaded.add(loadedOffset{
 						topic:     topic,
@@ -2941,6 +2942,7 @@ func (cl *Client) loadEpochsForBrokerLoad(ctx context.Context, broker *broker, l
 					})
 					continue
 				}
+				epoch = loadPart.epoch
 			case rPartition.EndOffset < offset:
 				err = &ErrDataLoss{topic, partition, offset, loadPart.epoch, rPartition.EndOffset, rPartition.LeaderEpoch}
 				offset = rPartition.EndOffset
@@ -2951,7 +2953,7 @@ func (cl *Client) loadEpochsForBrokerLoad(ctx context.Context, broker *broker, l
 				partition:   partition,
 				cursor:      topicPartition.cursor,
 				offset:      offset,
-				leaderEpoch: rPartition.LeaderEpoch,
+				leaderEpoch: epoch,
 				err:         err,
 				request:     loadPart,
 			})
