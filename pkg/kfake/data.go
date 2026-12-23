@@ -1573,7 +1573,7 @@ func forEachBatchRecord(batch kmsg.RecordBatch, fn func(kmsg.Record) bool) error
 			return fmt.Errorf("%w: record length %d with %d bytes left", errCorruptRecord, length, len(records)-amt)
 		}
 		end := amt + int(length)
-		if !recordBodyExact(records[amt:end]) {
+		if _, ok := recordBodyExact(records[amt:end]); !ok {
 			return fmt.Errorf("%w: record fields do not take its length of %d bytes", errCorruptRecord, length)
 		}
 		rec := kmsg.NewRecord()
@@ -1591,8 +1591,9 @@ func forEachBatchRecord(batch kmsg.RecordBatch, fn func(kmsg.Record) bool) error
 	return nil
 }
 
-// batchRecordCount returns how many records a batch has, or an error if a
-// record's fields do not take exactly its length.
+// batchRecordCount returns how many records a produced batch has, or an error
+// if a record's fields do not take exactly its length or its offset delta is
+// not its index. A compacted batch can have gaps in its offset deltas.
 func batchRecordCount(batch kmsg.RecordBatch) (int, error) {
 	records, err := batchDecompressor.Decompress(nil, batch.Records, int8(batch.Attributes&0x0007))
 	if err != nil {
@@ -1605,8 +1606,12 @@ func batchRecordCount(batch kmsg.RecordBatch) (int, error) {
 			return 0, fmt.Errorf("%w: record length %d with %d bytes left", errCorruptRecord, length, len(records)-amt)
 		}
 		end := amt + int(length)
-		if !recordBodyExact(records[amt:end]) {
+		delta, ok := recordBodyExact(records[amt:end])
+		if !ok {
 			return 0, fmt.Errorf("%w: record fields do not take its length of %d bytes", errCorruptRecord, length)
+		}
+		if int(delta) != n {
+			return 0, fmt.Errorf("%w: record %d has offset delta %d", errCorruptRecord, n, delta)
 		}
 		records = records[end:]
 		n++
@@ -1618,27 +1623,27 @@ func batchRecordCount(batch kmsg.RecordBatch) (int, error) {
 // length say, which Kafka answers INVALID_RECORD.
 var errCorruptRecord = errors.New("corrupt record")
 
-// recordBodyExact reports whether a record body's fields take exactly its
-// bytes. Like Kafka, we refuse a record with a negative header count or a
-// null header key.
-func recordBodyExact(body []byte) bool {
+// recordBodyExact returns a record body's offset delta, and whether the body's
+// fields take exactly its bytes. Like Kafka, we refuse a record with a negative
+// header count or a null header key.
+func recordBodyExact(body []byte) (offsetDelta int32, ok bool) {
 	b := kbin.Reader{Src: body}
-	b.Int8()        // attributes
-	b.Varlong()     // timestamp delta
-	b.Varint()      // offset delta
+	b.Int8()    // attributes
+	b.Varlong() // timestamp delta
+	offsetDelta = b.Varint()
 	b.VarintBytes() // key
 	b.VarintBytes() // value
 	n := b.Varint()
 	if n < 0 {
-		return false
+		return 0, false
 	}
 	for ; n > 0 && b.Ok(); n-- {
 		if b.VarintBytes() == nil && b.Ok() {
-			return false // a null header key
+			return 0, false // a null header key
 		}
 		b.VarintBytes()
 	}
-	return b.Ok() && len(b.Src) == 0
+	return offsetDelta, b.Ok() && len(b.Src) == 0
 }
 
 // BatchRecords returns the raw kmsg.Record's within a record batch, or an error

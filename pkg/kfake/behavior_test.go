@@ -1707,7 +1707,12 @@ func TestProduceBatch(t *testing.T) {
 		// the message shows three.
 		{name: "keyless-compacted", configs: map[string]string{"cleanup.policy": "compact"}, rec: kmsg.Record{Value: []byte("v")}, mod: func(b []byte) []byte {
 			b[26], b[60] = 3, 4
-			return sealBatch(append(b, slices.Repeat(b[61:], 3)...))
+			rec := b[61:]
+			for i := range 3 {
+				b = append(b, rec...)
+				b[len(b)-len(rec)+3] = byte(2 * (i + 1)) // the offset delta, zigzag encoded
+			}
+			return sealBatch(b)
 		}, want: kerr.InvalidRecord, wantRecErrs: 4, wantMsg: "One or more records have been rejected due to 4 record errors in total, and only showing the first three errors at most: [RecordError(batchIndex=0, message='Compacted topic cannot accept message without key in topic partition t-produce-validate-keyless-compacted-0'), RecordError(batchIndex=1, message='Compacted topic cannot accept message without key in topic partition t-produce-validate-keyless-compacted-0'), RecordError(batchIndex=2, message='Compacted topic cannot accept message without key in topic partition t-produce-validate-keyless-compacted-0')]"},
 		{name: "keyed-compacted", configs: map[string]string{"cleanup.policy": "compact,delete"}, rec: kvRecord()},
 		{name: "log-append-time", configs: map[string]string{"message.timestamp.type": "LogAppendTime"}, rec: kmsg.Record{Key: []byte("k"), Value: []byte("v"), TimestampDelta: 5}, wantAppendTime: true},
@@ -1750,6 +1755,9 @@ func TestProduceBatch(t *testing.T) {
 			return sealBatch(slices.Insert(b, 66, 0))
 		}},
 		{name: "record-padding-uncompacted", rec: kvRecord(), mod: func(b []byte) []byte { b[61] += 2; return sealBatch(append(b, 0)) }, want: kerr.InvalidRecord},
+		// The batch's one record must have an offset delta of 0.
+		{name: "record-offset-delta", rec: kmsg.Record{OffsetDelta: 1, Key: []byte("k")}, want: kerr.InvalidRecord},
+		{name: "record-offset-delta-compacted", configs: map[string]string{"cleanup.policy": "compact"}, rec: kmsg.Record{OffsetDelta: 1, Key: []byte("k")}, want: kerr.InvalidRecord},
 		{name: "empty", rec: kvRecord(), mod: func([]byte) []byte { return []byte{} }, want: kerr.InvalidRecord},
 		{name: "null", rec: kvRecord(), mod: func([]byte) []byte { return nil }, want: kerr.InvalidRecord},
 	} {

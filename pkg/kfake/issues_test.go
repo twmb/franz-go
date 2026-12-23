@@ -3226,6 +3226,7 @@ func TestIssue1281(t *testing.T) {
 				Key:            []byte("k"),
 				Value:          []byte("v"),
 				TimestampDelta: i,
+				OffsetDelta:    i,
 			}
 			rec.Length = int32(len(rec.AppendTo(nil)) - 1)
 			recs = append(recs, rec.AppendTo(nil)...)
