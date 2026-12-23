@@ -658,6 +658,7 @@ func (old *topicPartition) migrateProductionTo(new *topicPartition) { //nolint:r
 	// records. Again, just more wasted drain triggers.
 
 	old.records.sink.addRecBuf(old.records) // add our record source to the new sink
+	old.records.clearFailing()
 
 	// At this point, the new sink will be draining our records. We lastly
 	// need to copy the records pointer to our new topicPartition.

@@ -6938,6 +6938,93 @@ func TestRecordDeliveryTimeoutFromBuffering(t *testing.T) {
 	})
 }
 
+// With ManualFlushing, records are sent only while a Flush is running. In both
+// cases, a drain loop is still running when Flush returns. In "flush context
+// ends", the loop waits for the response to "a". In "flush finishes", the
+// request for "a" times out, aborting finishes every record, and the loop
+// waits for a backoff to end.
+//
+// The first Flush starts before the topic loads. Both "a" records wait for the
+// load, and must be sent in one request.
+func TestIssue1676(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		cancel   bool // end the Flush early, rather than aborting what it waits for
+		buffered int  // records buffered before the last Flush
+	}{
+		{name: "flush finishes", buffered: 1},
+		{name: "flush context ends", cancel: true, buffered: 2},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var stack VirtualNetwork
+				c := newCluster(t, NumBrokers(1), Ports(19676), ListenFn(stack.Listen), SeedTopics(1, "foo"))
+				c.ControlKey(int16(kmsg.Metadata), func(kmsg.Request) (kmsg.Response, error, bool) {
+					c.SleepControl(func() { time.Sleep(time.Second) }) // fake time: Flush is waiting once this returns
+					return nil, nil, false
+				})
+				respond := make(chan struct{})
+				c.ControlKey(int16(kmsg.Produce), func(kmsg.Request) (kmsg.Response, error, bool) {
+					c.SleepControl(func() { <-respond })
+					return nil, nil, false
+				})
+				produces := c.Fault(Fault{Keys: []kmsg.Key{kmsg.Produce}, Observe: true, Count: -1})
+				cl := newPlainClient(t, c,
+					kgo.Dialer(stack.DialContext),
+					kgo.DefaultProduceTopic("foo"),
+					kgo.ManualFlushing(),
+					kgo.DisableIdempotentWrite(),
+					kgo.MaxProduceRequestsInflightPerBroker(1),
+					kgo.RetryBackoffFn(func(int) time.Duration { return 5 * time.Second }), // "c" is buffered before a backoff ends
+					kgo.RecordPartitioner(kgo.BasicConsistentPartitioner(func(string) func(*kgo.Record, int) int {
+						return func(*kgo.Record, int) int {
+							time.Sleep(time.Second) // let a drain loop run between two records
+							return 0
+						}
+					})),
+				)
+
+				// We produce "b" while a drain loop waits for the request
+				// for "a" to end. The loop looks for more records to send
+				// after that.
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				flushed := make(chan error, 1)
+				cl.Produce(context.Background(), kgo.StringRecord("a"), nil)
+				cl.Produce(context.Background(), kgo.StringRecord("a"), nil)
+				go func() { flushed <- cl.Flush(ctx) }()
+				time.Sleep(5 * time.Second) // the topic loads, and "a" is sent
+				cl.Produce(context.Background(), kgo.StringRecord("b"), nil)
+				var want error
+				if test.cancel {
+					cancel()
+					want = context.Canceled
+				} else if err := cl.AbortBufferedRecords(context.Background()); err != nil {
+					t.Fatal(err)
+				}
+				if err := <-flushed; !errors.Is(err, want) {
+					t.Fatalf("first Flush: got err %v, want %v", err, want)
+				}
+				cl.Produce(context.Background(), kgo.StringRecord("c"), nil)
+				close(respond)
+				time.Sleep(time.Minute) // fake time
+				if n := cl.BufferedProduceRecords(); n != int64(test.buffered) {
+					t.Errorf("%d records are buffered before the last Flush, want %d", n, test.buffered)
+				}
+				if n := produces.Hits(); n != 1 {
+					t.Errorf("got %d produce requests before the last Flush, want 1", n)
+				}
+				if err := cl.Flush(context.Background()); err != nil {
+					t.Fatal(err)
+				}
+				if n := produces.Hits(); n != 2 {
+					t.Errorf("got %d produce requests, want 2", n)
+				}
+			})
+		})
+	}
+}
+
 // pollDelay delays a poll that took records from the buffer, before the poll
 // returns: unbuffered hooks run there.
 type pollDelay struct{}

@@ -698,7 +698,7 @@ func (mp metadataPartition) newPartition(cl *Client, kind partitionKind) *topicP
 			partition:           mp.partition,
 			maxRecordBatchBytes: cl.maxRecordBatchBytesForTopic(mp.topic),
 			recBufsIdx:          -1,
-			failing:             mp.loadErr != 0,
+			failing:             true,
 			sink:                mp.sns.sink,
 			topicPartitionData:  td,
 			lastAckedOffset:     -1,
@@ -888,9 +888,20 @@ func (cl *Client) mergeTopicPartitions(
 	// Producers must store the update through a special function that
 	// manages unknown topic waiting, whereas consumers can just simply
 	// store the update.
+	//
+	// We clear `failing` on new partitions only after the store buffers the
+	// records that waited for the topic. The store buffers them one at a
+	// time, and a sink's drain loop can run at the same time: with
+	// `failing` clear, the loop could send the first of them before we
+	// buffer the rest.
 	if isProduce {
-		hadPartitions := len(lv.partitions) != 0
-		defer func() { cl.storePartitionsUpdate(topic, l, &lv, hadPartitions) }()
+		had := len(lv.partitions)
+		defer func() {
+			cl.storePartitionsUpdate(topic, l, &lv, had != 0)
+			for _, tp := range lv.partitions[had:] {
+				tp.records.clearFailing()
+			}
+		}()
 	} else {
 		defer l.v.Store(&lv)
 	}

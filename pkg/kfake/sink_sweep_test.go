@@ -890,11 +890,27 @@ func TestLeaderHintMovesWithoutBackoff(t *testing.T) {
 // records of another partition whose first record's context hit its deadline
 // fail with context.DeadlineExceeded, not with the other partition's
 // context.Canceled, and that a partition whose context did not end succeeds.
+//
+// The load starts while the topic itself is loading, and must still use the
+// context of the record that waited for the topic.
 func TestProduceProducerIDCancelKeepsEachContextsError(t *testing.T) {
 	t.Parallel()
 	const topic = "foo"
 	c := newCluster(t, NumBrokers(1), SeedTopics(3, topic))
-	cl := newPlainClient(t, c, kgo.DefaultProduceTopic(topic), kgo.ManualFlushing(), kgo.RecordPartitioner(kgo.ManualPartitioner()))
+	loading := make(chan struct{}, 1) // the broker got a producer ID request
+	cl := newPlainClient(t, c,
+		kgo.DefaultProduceTopic(topic),
+		kgo.ProducerLinger(0),
+		kgo.RecordPartitioner(kgo.ManualPartitioner()),
+		kgo.WithHooks(partitionedHook(func(r *kgo.Record, _ int32) {
+			if r.Partition == 0 { // give a request with no record's context time to reach the broker
+				select {
+				case <-loading:
+				case <-time.After(100 * time.Millisecond):
+				}
+			}
+		})),
+	)
 
 	canceled, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -917,6 +933,10 @@ func TestProduceProducerIDCancelKeepsEachContextsError(t *testing.T) {
 	// deadline and one for partition 2 with a live context, then cancel
 	// partition 0's context.
 	c.ControlKey(int16(kmsg.InitProducerID), func(kmsg.Request) (kmsg.Response, error, bool) {
+		select {
+		case loading <- struct{}{}:
+		default:
+		}
 		c.SleepControl(func() {
 			expired, expire := context.WithDeadline(context.Background(), time.Now())
 			defer expire()

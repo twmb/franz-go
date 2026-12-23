@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"testing"
+
+	"github.com/twmb/franz-go/pkg/kmsg"
 )
 
 // Drives createReq / undoStagedBatches / finishBatch directly to guard the
@@ -64,9 +66,16 @@ func bufferOne(t *testing.T, r *recBuf) *recBatch {
 	return r.batches[len(r.batches)-1]
 }
 
+// With ManualFlushing, createReq stages nothing without a Flush.
+func createReqInFlush(s *sink, br *broker) (*produceRequest, *kmsg.AddPartitionsToTxnRequest, bool) {
+	s.cl.producer.flushing.Add(1)
+	defer s.cl.producer.flushing.Add(-1)
+	return s.createReq(5, 0, br)
+}
+
 func stageOne(t *testing.T, s *sink) *produceRequest {
 	t.Helper()
-	req, _, _ := s.createReq(5, 0, nil)
+	req, _, _ := createReqInFlush(s, nil)
 	if n := len(req.batches.bs); n != 1 {
 		t.Fatalf("createReq staged %d topics, expected 1", n)
 	}
@@ -166,7 +175,7 @@ func TestCreateReqSkipsWhileInflight(t *testing.T) {
 
 	// b0 went to the nil broker; a replaced broker must wait b0 out, or
 	// Kafka could read b1 on the new connection first, out of sequence.
-	if req, _, _ := s.createReq(5, 0, new(broker)); len(req.batches.bs) != 0 {
+	if req, _, _ := createReqInFlush(s, new(broker)); len(req.batches.bs) != 0 {
 		t.Fatal("createReq staged a batch for another broker while a batch was inflight")
 	}
 
@@ -176,7 +185,7 @@ func TestCreateReqSkipsWhileInflight(t *testing.T) {
 	r.mu.Lock()
 	r.needSeqReset = true
 	r.mu.Unlock()
-	req, _, _ := s.createReq(5, 0, nil)
+	req, _, _ := createReqInFlush(s, nil)
 	if len(req.batches.bs) != 0 {
 		t.Fatal("createReq staged a batch while a seq reset was pending with inflight batches")
 	}
