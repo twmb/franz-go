@@ -313,12 +313,13 @@ func (c *Cluster) handleProduce(creq *clientReq) (kmsg.Response, error) {
 			}
 
 			// Kafka reads every record of a produced batch and
-			// refuses a batch whose count is not the number of
-			// records it has. We advance the high watermark by the
-			// count, so a false count would leave offsets with no
-			// record. The compacted check above read every record
-			// already. A blackholed cluster stores no record, and
-			// trusts the count.
+			// refuses a batch with a record it cannot read, or
+			// whose count is not the number of records it has. We
+			// advance the high watermark by the count, so a false
+			// count would leave offsets with no record. The
+			// compacted check above read every record already. A
+			// blackholed cluster stores no record, and trusts the
+			// count.
 			if !compacted && !c.cfg.blackholeProduce {
 				if n, err := batchRecordCount(b); err != nil && !errors.Is(err, errCorruptRecord) {
 					fail(rt, rp, pd, kerr.CorruptMessage.Code, "")

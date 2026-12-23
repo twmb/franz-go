@@ -1591,7 +1591,8 @@ func forEachBatchRecord(batch kmsg.RecordBatch, fn func(kmsg.Record) bool) error
 	return nil
 }
 
-// batchRecordCount returns how many records a batch has, by their lengths.
+// batchRecordCount returns how many records a batch has, or an error if a
+// record's fields do not take exactly its length.
 func batchRecordCount(batch kmsg.RecordBatch) (int, error) {
 	records, err := batchDecompressor.Decompress(nil, batch.Records, int8(batch.Attributes&0x0007))
 	if err != nil {
@@ -1603,7 +1604,11 @@ func batchRecordCount(batch kmsg.RecordBatch) (int, error) {
 		if amt <= 0 || length < 0 || length > int64(len(records)-amt) {
 			return 0, fmt.Errorf("%w: record length %d with %d bytes left", errCorruptRecord, length, len(records)-amt)
 		}
-		records = records[amt+int(length):]
+		end := amt + int(length)
+		if !recordBodyExact(records[amt:end]) {
+			return 0, fmt.Errorf("%w: record fields do not take its length of %d bytes", errCorruptRecord, length)
+		}
+		records = records[end:]
 		n++
 	}
 	return n, nil

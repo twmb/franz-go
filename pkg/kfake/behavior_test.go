@@ -1743,6 +1743,7 @@ func TestProduceBatch(t *testing.T) {
 		// the batch, and one byte more than its fields take pads it.
 		{name: "record-length", configs: map[string]string{"cleanup.policy": "compact"}, rec: kvRecord(), mod: func(b []byte) []byte { b[61] = 0x7e; return sealBatch(b) }, want: kerr.InvalidRecord},
 		{name: "record-padding", configs: map[string]string{"cleanup.policy": "compact"}, rec: kvRecord(), mod: func(b []byte) []byte { b[61] += 2; return sealBatch(append(b, 0)) }, want: kerr.InvalidRecord},
+		{name: "record-padding-uncompacted", rec: kvRecord(), mod: func(b []byte) []byte { b[61] += 2; return sealBatch(append(b, 0)) }, want: kerr.InvalidRecord},
 		{name: "empty", rec: kvRecord(), mod: func([]byte) []byte { return []byte{} }, want: kerr.InvalidRecord},
 		{name: "null", rec: kvRecord(), mod: func([]byte) []byte { return nil }, want: kerr.InvalidRecord},
 	} {
