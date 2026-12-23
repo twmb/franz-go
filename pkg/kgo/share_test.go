@@ -75,11 +75,17 @@ func TestShareGroupETL(t *testing.T) {
 	// and shorten the broker's acquisition-lock timeout from the 30s
 	// default so stuck acquisitions roll over in seconds (important for
 	// the release strategies exercised by this test).
+	//
+	// The broker archives a record once its last allowed delivery ends
+	// without an accept, and the wait below would never see the key. If no
+	// acquisition lock expires, a level ends at most 9 deliveries of a
+	// record that way. We raise the limit of 5 to 10, the default maximum.
 	for _, g := range []string{group1, group2} {
 		setShareGroupConfigs(t, adm(), g,
 			"share.auto.offset.reset", "earliest",
 			"share.record.lock.duration.ms", "15000",
 		)
+		setShareGroupConfigs(t, adm(), g, "share.delivery.count.limit", "10")
 	}
 
 	//////////////
@@ -1014,6 +1020,9 @@ func setShareGroupConfigs(t *testing.T, cl *Client, group string, kvs ...string)
 	}
 	for _, r := range resp.Resources {
 		if err := kerr.ErrorForCode(r.ErrorCode); err != nil {
+			if err == kerr.InvalidConfig && kvs[0] == "share.delivery.count.limit" {
+				return // Kafka 4.2 does not have this group config
+			}
 			t.Fatalf("IncrementalAlterConfigs resource error: %v", err)
 		}
 	}

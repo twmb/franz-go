@@ -2,7 +2,7 @@ package kgo
 
 import (
 	"context"
-	"crypto/sha256"
+	crand "crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/hex"
@@ -451,24 +451,11 @@ func (chaosDialer) DialContext(ctx context.Context, network, host string) (net.C
 	}, nil
 }
 
-var randsha = func() func() string {
-	var mu sync.Mutex
-	last := time.Now().UnixNano()
-	return func() string {
-		mu.Lock()
-		defer mu.Unlock()
-
-		now := time.Now().UnixNano()
-		if now <= last {
-			now = last + 1
-		}
-
-		last = now
-
-		sum := sha256.Sum256([]byte(strconv.FormatInt(now, 10)))
-		return hex.EncodeToString(sum[:])
-	}
-}()
+func randsha() string {
+	var b [32]byte
+	crand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
 
 func tmpTopic(tb testing.TB, configs ...kmsg.CreateTopicsRequestTopicConfig) (string, func()) {
 	partitions := npartitions[int(atomic.AddInt64(&npartitionsAt, 1))%len(npartitions)]

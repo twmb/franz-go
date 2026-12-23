@@ -694,7 +694,9 @@ func TestPauseIssueOct2023(t *testing.T) {
 			}
 			cl.PauseFetchTopics(t1)
 			sawt1, sawt2, sawt3 = false, false, false
-			for i := 0; i < 10 && !closed(ctx.Done()); i++ {
+			// t2 and t3 can have different leaders, and ten polls can
+			// all return t2 before the fetch for t3 returns.
+			for i := 0; (i < 10 || !sawt2 || !sawt3) && !closed(ctx.Done()); i++ {
 				fs := pollfn.fn(ctx)
 				fs.EachRecord(func(r *Record) {
 					sawt1 = sawt1 || r.Topic == t1
