@@ -62,7 +62,7 @@ type sourceShare struct {
 	cursors      []*shareCursor
 	cursorsStart int
 	sessionEpoch int32              // 0=new, incremented on success, -1=close
-	sessionGen   uint32             // incremented on every session reset; stamps acks so we drop those from an earlier session
+	sessionGen   uint32             // incremented when a session reset released our records; stamps acks so we drop those for released records
 	sessionParts map[tidp]struct{}  // broker-confirmed session partitions; createShareReq diffs WANT against this to compute add/forget
 	ackCh        chan struct{}      // acks pending, batch on timer
 	ackFlushCh   chan struct{}      // flush acks immediately
@@ -3192,11 +3192,19 @@ func (s *source) signalShareAckFlush() {
 	s.maybeShareConsume()
 }
 
-func (s *source) resetShareSession() {
+// resetShareSession has our next ShareFetch open a new session.
+//
+// Kafka tracks acquired records by member, not by session. released is
+// whether the broker released our records along with the session: if so, we
+// bump sessionGen so that acks for those records are dropped. If not, the
+// acks are still good and are sent in the new session.
+func (s *source) resetShareSession(released bool) {
 	s.share.mu.Lock()
 	prev := s.share.sessionEpoch
 	s.share.sessionEpoch = 0
-	s.share.sessionGen++
+	if released {
+		s.share.sessionGen++
+	}
 	clear(s.share.sessionParts) // must also be cleared, else we'll have a corrupted session
 	s.share.mu.Unlock()
 	s.cl.cfg.logger.Log(LogLevelDebug, "resetting share session",
