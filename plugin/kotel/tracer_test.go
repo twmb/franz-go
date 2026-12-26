@@ -250,3 +250,33 @@ func TestTracerUnknownOffset(t *testing.T) {
 	assert.Contains(t, spans[1].Attributes(), partition)
 	assert.NotContains(t, spans[1].Attributes(), offset.Int64(-1))
 }
+
+func TestTracerSharedHeaders(t *testing.T) {
+	const parent = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
+	spare := make([]kgo.RecordHeader, 0, 8)
+	for _, tc := range []struct {
+		name    string
+		headers []kgo.RecordHeader
+	}{
+		{"spare capacity", append(spare, kgo.RecordHeader{Key: "k", Value: []byte("v")})},
+		{"forwarded traceparent", []kgo.RecordHeader{{Key: "traceparent", Value: []byte(parent)}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tp := sdktrace.NewTracerProvider()
+			defer tp.Shutdown(t.Context())
+			tr := NewTracer(TracerProvider(tp), TracerPropagator(propagation.TraceContext{}))
+
+			want := string(tc.headers[0].Value)
+			r1 := &kgo.Record{Topic: "a", Headers: tc.headers, Context: t.Context()}
+			r2 := &kgo.Record{Topic: "b", Headers: tc.headers, Context: t.Context()}
+			tr.OnProduceRecordBuffered(r1)
+			tr.OnProduceRecordBuffered(r2)
+
+			for _, r := range []*kgo.Record{r1, r2} {
+				got := trace.SpanContextFromContext(propagation.TraceContext{}.Extract(t.Context(), NewRecordCarrier(r)))
+				assert.Equal(t, trace.SpanContextFromContext(r.Context).SpanID(), got.SpanID(), r.Topic)
+			}
+			assert.Equal(t, want, string(tc.headers[0].Value), "the caller's headers changed")
+		})
+	}
+}
