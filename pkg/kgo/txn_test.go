@@ -8,10 +8,109 @@ import (
 	"os"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 )
+
+func checkSessionCallbackLock(t *testing.T, s *GroupTransactSession) {
+	t.Helper()
+	if s.failMu.TryLock() {
+		s.failMu.Unlock()
+		t.Error("callback ran without failMu held")
+	}
+}
+
+func TestGroupTransactSessionRevoked(t *testing.T) {
+	t.Parallel()
+	for _, b := range []GroupBalancer{CooperativeStickyBalancer(), RangeBalancer()} {
+		t.Run(b.ProtocolName(), func(t *testing.T) {
+			logs := newRingLogger(new(nopLogger), 32)
+			var s *GroupTransactSession
+			var got []int
+			s, err := NewGroupTransactSession(
+				ConsumerGroup("g"), TransactionalID("txn"), WithLogger(logs),
+				OnPartitionsRevoked(func(_ context.Context, _ *Client, rev map[string][]int32) {
+					checkSessionCallbackLock(t, s)
+					got = append(got, len(rev["t"]))
+				}),
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			cl := s.Client()
+			cl.consumer.g.cooperative.Store(b.IsCooperative())
+			ch := s.revokedCh
+			for i, rev := range []map[string][]int32{nil, {"t": {0}}, nil, {"t": {1, 2}}} {
+				cl.cfg.onRevoked(t.Context(), cl, rev)
+				want := !b.IsCooperative() || i > 0
+				if s.revoked != want || closed(ch) != want || s.revokedCh != ch {
+					t.Fatalf("revoke %d: revoked = %v, channel closed = %v, want both %v on the original channel", i, s.revoked, closed(ch), want)
+				}
+			}
+			if !slices.Equal(got, []int{0, 1, 0, 2}) {
+				t.Errorf("revoked partition counts = %v, want [0 1 0 2]", got)
+			}
+
+			// Only the first empty cooperative revoke can allow a commit.
+			logs.mu.Lock()
+			defer logs.mu.Unlock()
+			var allowed int
+			for _, entry := range logs.buf {
+				if strings.Contains(entry.msg, "allowing next commit") {
+					allowed++
+				}
+			}
+			want := 0
+			if b.IsCooperative() {
+				want = 1
+			}
+			if allowed != want {
+				t.Errorf("logged allowing next commit %d times, want %d", allowed, want)
+			}
+		})
+	}
+}
+
+func TestGroupTransactSessionLost(t *testing.T) {
+	t.Parallel()
+	for _, name := range []string{"OnPartitionsLost", "OnPartitionsRevoked"} {
+		t.Run(name, func(t *testing.T) {
+			var s *GroupTransactSession
+			var got []int32
+			record := func(_ context.Context, _ *Client, lost map[string][]int32) {
+				checkSessionCallbackLock(t, s)
+				got = append(got, lost["t"]...)
+			}
+			opts := []Opt{ConsumerGroup("g"), TransactionalID("txn")}
+			if name == "OnPartitionsLost" {
+				opts = append(opts, OnPartitionsLost(record), OnPartitionsRevoked(func(context.Context, *Client, map[string][]int32) {
+					t.Error("called OnPartitionsRevoked despite an explicit OnPartitionsLost")
+				}))
+			} else {
+				opts = append(opts, OnPartitionsRevoked(record))
+			}
+			s, err := NewGroupTransactSession(opts...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			cl := s.Client()
+			ch := s.lostCh
+			for _, p := range []int32{0, 1} {
+				cl.cfg.onLost(t.Context(), cl, map[string][]int32{"t": {p}})
+				if !s.lost || !closed(ch) || s.lostCh != ch || s.revoked {
+					t.Fatalf("loss %d: lost = %v, channel closed = %v, revoked = %v", p, s.lost, closed(ch), s.revoked)
+				}
+			}
+			if !slices.Equal(got, []int32{0, 1}) {
+				t.Errorf("lost partitions = %v, want [0 1]", got)
+			}
+		})
+	}
+}
 
 // This test is identical to TestGroupETL but based around transactions.
 func TestTxnEtl(t *testing.T) {

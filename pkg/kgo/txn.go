@@ -95,20 +95,20 @@ func NewGroupTransactSession(opts ...Opt) (*GroupTransactSession, error) {
 			return
 		}
 
+		// A poll on a quiet topic can span many rebalances. Signal End
+		// once per channel, but forward every revoke and loss to the user.
 		userRevoked := cfg.onRevoked
 		cfg.onRevoked = func(ctx context.Context, cl *Client, rev map[string][]int32) {
 			s.failMu.Lock()
 			defer s.failMu.Unlock()
-			if s.revoked {
-				return
-			}
-
-			if cl.consumer.g.cooperative.Load() && len(rev) == 0 && !s.revoked {
-				cl.cfg.logger.Log(LogLevelInfo, "transact session in on_revoke with nothing to revoke; allowing next commit")
-			} else {
-				cl.cfg.logger.Log(LogLevelInfo, "transact session in on_revoke; aborting next commit if we are currently in a transaction")
-				s.revoked = true
-				close(s.revokedCh)
+			if !s.revoked {
+				if cl.consumer.g.cooperative.Load() && len(rev) == 0 {
+					cl.cfg.logger.Log(LogLevelInfo, "transact session in on_revoke with nothing to revoke; allowing next commit")
+				} else {
+					cl.cfg.logger.Log(LogLevelInfo, "transact session in on_revoke; aborting next commit if we are currently in a transaction")
+					s.revoked = true
+					close(s.revokedCh)
+				}
 			}
 
 			if userRevoked != nil {
@@ -120,13 +120,11 @@ func NewGroupTransactSession(opts ...Opt) (*GroupTransactSession, error) {
 		cfg.onLost = func(ctx context.Context, cl *Client, lost map[string][]int32) {
 			s.failMu.Lock()
 			defer s.failMu.Unlock()
-			if s.lost {
-				return
+			if !s.lost {
+				cl.cfg.logger.Log(LogLevelInfo, "transact session in on_lost; aborting next commit if we are currently in a transaction")
+				s.lost = true
+				close(s.lostCh)
 			}
-
-			cl.cfg.logger.Log(LogLevelInfo, "transact session in on_lost; aborting next commit if we are currently in a transaction")
-			s.lost = true
-			close(s.lostCh)
 
 			if userLost != nil {
 				userLost(ctx, cl, lost)

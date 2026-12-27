@@ -1054,6 +1054,141 @@ func TestPreferredReplicaFallsBackToLeader(t *testing.T) {
 	}
 }
 
+// On a quiet topic, PollFetches can span several rebalances without
+// an intervening End to reset the session's failure state (#1682).
+func TestIssue1682Revoked(t *testing.T) {
+	t.Parallel()
+	for _, b := range []kgo.GroupBalancer{kgo.CooperativeStickyBalancer(), kgo.RangeBalancer()} {
+		for _, finish := range []string{"Close", "End"} {
+			t.Run(b.ProtocolName()+"/"+finish, func(t *testing.T) {
+				t.Parallel()
+				const topic = "in"
+				c := newCluster(t, NumBrokers(1), SeedTopics(2, topic), SeedTopics(1, "out"))
+				assigned := make(chan struct{}, 2)
+				opts := []kgo.Opt{
+					kgo.ConsumeTopics(topic),
+					kgo.ConsumerGroup("g"),
+					kgo.Balancers(b),
+					kgo.HeartbeatInterval(10 * time.Millisecond),
+					kgo.FetchMaxWait(250 * time.Millisecond),
+					kgo.OnPartitionsAssigned(func(_ context.Context, _ *kgo.Client, added map[string][]int32) {
+						if len(added[topic]) > 0 {
+							assigned <- struct{}{}
+						}
+					}),
+				}
+				var revoked []int
+				s, err := kgo.NewGroupTransactSession(append(opts,
+					kgo.SeedBrokers(c.ListenAddrs()...),
+					kgo.TransactionalID("txn"),
+					kgo.OnPartitionsRevoked(func(_ context.Context, _ *kgo.Client, rev map[string][]int32) {
+						if n := len(rev[topic]); n > 0 {
+							revoked = append(revoked, n)
+						}
+					}),
+				)...)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(s.Close)
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				polled := make(chan error, 1)
+				go func() { polled <- s.PollFetches(ctx).Err0() }()
+
+				waitCh(t, assigned, "session did not join")
+				for range 2 {
+					peer := newPlainClient(t, c, opts...)
+					// Only the peer gains a partition in a cooperative
+					// join. An eager join reassigns both members.
+					waitCh(t, assigned, "no assignment on join")
+					if !b.IsCooperative() {
+						waitCh(t, assigned, "missing second eager assignment")
+					}
+					peer.Close()
+					waitCh(t, assigned, "session did not regain partitions")
+				}
+				cancel()
+				if err := <-polled; !errors.Is(err, context.Canceled) {
+					t.Fatalf("poll returned before cancellation: %v", err)
+				}
+				if finish == "End" {
+					checkSessionAbort(t, s)
+				}
+				s.Close()
+
+				want := []int{1, 1, 2} // one per join, both at Close
+				if !b.IsCooperative() {
+					want = []int{2, 1, 2, 1, 2} // all on each join, leave, and Close
+				}
+				if !slices.Equal(revoked, want) {
+					t.Errorf("nonempty revoke sizes = %v, want %v", revoked, want)
+				}
+			})
+		}
+	}
+}
+
+func TestIssue1682Lost(t *testing.T) {
+	t.Parallel()
+	for _, name := range []string{"OnPartitionsLost", "OnPartitionsRevoked"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			c := newCluster(t, NumBrokers(1), SeedTopics(1, "in", "out"))
+			c.Fault(Fault{Keys: []kmsg.Key{kmsg.Heartbeat}, Group: "g", Err: kerr.IllegalGeneration, Count: 2})
+
+			onLoss := kgo.OnPartitionsLost
+			if name == "OnPartitionsRevoked" {
+				onLoss = kgo.OnPartitionsRevoked
+			}
+			assigned := make(chan struct{}, 3)
+			var lost atomic.Int32
+			s, err := kgo.NewGroupTransactSession(
+				kgo.SeedBrokers(c.ListenAddrs()...),
+				kgo.ConsumeTopics("in"),
+				kgo.ConsumerGroup("g"),
+				kgo.TransactionalID("txn"),
+				kgo.HeartbeatInterval(10*time.Millisecond),
+				kgo.RetryBackoffFn(func(int) time.Duration { return 10 * time.Millisecond }),
+				kgo.FetchMaxWait(250*time.Millisecond),
+				kgo.OnPartitionsAssigned(func(context.Context, *kgo.Client, map[string][]int32) {
+					assigned <- struct{}{}
+				}),
+				onLoss(func(_ context.Context, _ *kgo.Client, parts map[string][]int32) {
+					if len(parts["in"]) == 1 {
+						lost.Add(1)
+					}
+				}),
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+
+			// Each rejoin completes after the corresponding loss callback.
+			waitCh(t, assigned, "session did not join")
+			for range 2 {
+				waitCh(t, assigned, "session did not rejoin after heartbeat failure")
+			}
+			if n := lost.Load(); n != 2 {
+				t.Errorf("got %d loss callbacks, want 2", n)
+			}
+			checkSessionAbort(t, s)
+		})
+	}
+}
+
+func checkSessionAbort(t *testing.T, s *kgo.GroupTransactSession) {
+	t.Helper()
+	if err := s.Begin(); err != nil {
+		t.Fatal(err)
+	}
+	produceSync(t, s.Client(), &kgo.Record{Topic: "out", Value: []byte("v")})
+	if committed, err := s.End(t.Context(), kgo.TryCommit); err != nil || committed {
+		t.Fatalf("End(TryCommit) = %v, %v, want false, nil", committed, err)
+	}
+}
+
 // Ensure GroupTransactSession.End returns, before AllowRebalance, while a
 // rebalance blocked by BlockRebalanceOnPoll waits.
 func TestTransactSessionEndWhileRebalanceBlocked(t *testing.T) {
