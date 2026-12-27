@@ -2,6 +2,7 @@ package kbin
 
 import (
 	"bytes"
+	"reflect"
 	"testing"
 )
 
@@ -74,7 +75,7 @@ func TestReaderBytesNullAndEmpty(t *testing.T) {
 				return
 			}
 			if got == nil {
-				t.Fatalf("got nil, want %q (this reader must never return nil)", tc.want)
+				t.Fatalf("got nil, want %q", tc.want)
 			}
 			if !bytes.Equal(got, tc.want) {
 				t.Fatalf("got %q, want %q", got, tc.want)
@@ -83,27 +84,42 @@ func TestReaderBytesNullAndEmpty(t *testing.T) {
 	}
 }
 
-// TestReaderBytesShortRead ensures a length that exceeds the remaining source
-// marks the reader bad (Complete returns ErrNotEnoughData) instead of reading
-// past the buffer.
-func TestReaderBytesShortRead(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		read func(*Reader) []byte
-	}{
-		{"Bytes overruns src", (*Reader).Bytes},
-		{"NullableBytes overruns src", (*Reader).NullableBytes},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			// A length of 5 with no payload following must not be readable.
-			r := &Reader{Src: AppendInt32(nil, 5)}
-			_ = tc.read(r)
-			if r.Ok() {
-				t.Fatal("Ok() = true, want false after reading past the buffer")
+// A read that fails returns the zero value, as does every later read. We find
+// the read functions by reflection, so that a new one is tested as well.
+func TestReaderFailedRead(t *testing.T) {
+	typ := reflect.TypeFor[*Reader]()
+	for i := range typ.NumMethod() {
+		m := typ.Method(i)
+		args := make([]reflect.Value, 1, 2)
+		switch m.Name {
+		case "Ok", "Complete":
+			continue
+		case "Span":
+			args = append(args, reflect.ValueOf(5))
+		}
+		for _, src := range [][]byte{
+			nil,
+			{0x80},       // a varint that does not end
+			{0, 5},       // a string length with no string
+			{0, 0, 0, 5}, // a bytes or array length with nothing after
+			{6},          // the same, compact
+			{10},         // the same, varint
+		} {
+			r := &Reader{Src: src}
+			args[0] = reflect.ValueOf(r)
+			var got reflect.Value
+			for r.Ok() { // each read that succeeds uses at least a byte
+				got = m.Func.Call(args)[0]
+			}
+			if !got.IsZero() {
+				t.Errorf("%s of %v: the failed read returned %#v, want the zero value", m.Name, src, got)
+			}
+			if got := m.Func.Call(args)[0]; !got.IsZero() {
+				t.Errorf("%s of %v: a read after the failed read returned %#v, want the zero value", m.Name, src, got)
 			}
 			if err := r.Complete(); err != ErrNotEnoughData {
-				t.Fatalf("Complete() = %v, want ErrNotEnoughData", err)
+				t.Errorf("%s of %v: got err %v, want %v", m.Name, src, err, ErrNotEnoughData)
 			}
-		})
+		}
 	}
 }

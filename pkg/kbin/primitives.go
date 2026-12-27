@@ -505,17 +505,18 @@ func AppendVarintBytes(dst, b []byte) []byte {
 	return append(dst, b...)
 }
 
-// AppendArrayLen appends the length of an array as an int32 to dst. As with
-// AppendString, we append nothing for a length over math.MaxInt32.
+// AppendArrayLen appends the length of an array as an int32 to dst. We append
+// any negative length as -1, which is null. As with AppendString, we append
+// nothing for a length over math.MaxInt32.
 func AppendArrayLen(dst []byte, l int) []byte {
 	if l > math.MaxInt32 {
 		return dst
 	}
-	return AppendInt32(dst, int32(l))
+	return AppendInt32(dst, int32(max(l, -1)))
 }
 
 // AppendCompactArrayLen appends the length of an array as a uvarint to dst
-// as the length + 1.
+// as the length + 1. We append any negative length as 0, which is null.
 //
 // For KIP-482.
 //
@@ -524,7 +525,7 @@ func AppendCompactArrayLen(dst []byte, l int) []byte {
 	if l > math.MaxInt32 {
 		return dst
 	}
-	return AppendUvarint(dst, 1+uint32(l))
+	return AppendUvarint(dst, 1+uint32(max(l, -1)))
 }
 
 // AppendNullableArrayLen appends the length of an array as an int32 to dst,
@@ -552,9 +553,8 @@ func AppendCompactNullableArrayLen(dst []byte, l int, isNil bool) []byte {
 
 // Reader is used to decode Kafka messages.
 //
-// For all functions on Reader, if the reader has been invalidated, functions
-// return defaults (false, 0, nil, ""). Use Complete to detect if the reader
-// was invalidated or if the reader has remaining data.
+// Once a read fails, that read and all later reads return the zero value. You
+// can check Ok after any read, or check Complete at the end for the error.
 type Reader struct {
 	Src []byte
 	bad bool
@@ -754,6 +754,9 @@ func (b *Reader) UnsafeNullableString() *string {
 		return nil
 	}
 	s := UnsafeString(b.Span(int(l)))
+	if b.bad {
+		return nil
+	}
 	return &s
 }
 
@@ -764,6 +767,9 @@ func (b *Reader) NullableString() *string {
 		return nil
 	}
 	s := string(b.Span(int(l)))
+	if b.bad {
+		return nil
+	}
 	return &s
 }
 
@@ -776,6 +782,9 @@ func (b *Reader) UnsafeCompactNullableString() *string {
 		return nil
 	}
 	s := UnsafeString(b.Span(l))
+	if b.bad {
+		return nil
+	}
 	return &s
 }
 
@@ -787,12 +796,15 @@ func (b *Reader) CompactNullableString() *string {
 		return nil
 	}
 	s := string(b.Span(l))
+	if b.bad {
+		return nil
+	}
 	return &s
 }
 
 // Bytes returns a Kafka byte array from the reader.
 //
-// This never returns nil.
+// This returns an empty slice, not nil, for null.
 func (b *Reader) Bytes() []byte {
 	l := b.Int32()
 	// This is not to spec, but it is not clearly documented and Microsoft
@@ -809,10 +821,10 @@ func (b *Reader) Bytes() []byte {
 
 // CompactBytes returns a Kafka compact byte array from the reader.
 //
-// This never returns nil.
+// This returns an empty slice, not nil, for null.
 func (b *Reader) CompactBytes() []byte {
 	l := int(b.Uvarint()) - 1
-	if l == -1 { // same as above: -1 should not be allowed here
+	if l == -1 && !b.bad { // same as above: -1 should not be allowed here
 		return []byte{}
 	}
 	return b.Span(l)
@@ -871,7 +883,7 @@ func (b *Reader) CompactArrayLen() int32 {
 	r := int32(b.Uvarint()) - 1
 	// The min size of a Kafka type is a byte, so if we do not have
 	// at least the array length of bytes left, it is bad.
-	if len(b.Src) < int(r) {
+	if b.bad || len(b.Src) < int(r) {
 		b.bad = true
 		b.Src = nil
 		return 0

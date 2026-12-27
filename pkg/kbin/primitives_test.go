@@ -110,8 +110,8 @@ func BenchmarkUvarint(b *testing.B) {
 }
 
 // We append nothing for a string or an array length over the limit, and we
-// append both at the limit.
-func TestAppendTooLong(t *testing.T) {
+// append both at the limit. We append any negative array length as null.
+func TestAppendLengthLimits(t *testing.T) {
 	over := strings.Repeat("a", math.MaxInt16+1)
 	atMax := over[1:]
 	for name, fn := range map[string]func([]byte, string) []byte{
@@ -144,6 +144,9 @@ func TestAppendTooLong(t *testing.T) {
 		}
 		if got := fn([]byte{1}, math.MaxInt32); len(got) == 1 {
 			t.Errorf("%s appended nothing for a length at the max", name)
+		}
+		if got, want := fn(nil, -2), fn(nil, -1); !bytes.Equal(got, want) {
+			t.Errorf("%s appended %v for a length of -2, want %v", name, got, want)
 		}
 	}
 }
