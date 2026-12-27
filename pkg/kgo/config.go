@@ -1472,7 +1472,8 @@ func ProducerOnDataLossDetected(fn func(string, int32)) ProducerOpt {
 }
 
 // ProducerLinger sets how long individual topic partitions will linger waiting
-// for more records before triggering a request to be built.
+// for more records before triggering a request to be built, overriding the
+// default of 10ms.
 //
 // If a produce request is triggered by any topic partition, all partitions
 // with a possible batch to be sent are used and all lingers are reset.
@@ -1677,7 +1678,7 @@ func MaxConcurrentFetches(n int) ConsumerOpt {
 // NewOffset().AtStart(), i.e., start processing a partition from the earliest
 // offset.
 //
-// If you use an exact or relative offsets and the offset ends up out of range,
+// If you use an exact or relative offset and the offset ends up out of range,
 // by default, the client chooses the nearest of either the log start offset or
 // the log end offset. For example, using At(3) when the partition starts at 8
 // results in the partition being consumed from offset 8.

@@ -1713,9 +1713,9 @@ type recBuf struct {
 	// This is read while buffering and modified in a few places.
 	batchDrainIdx int
 
-	// If we fail with UNKNOWN_TOPIC_OR_PARTITION, we bump this and fail
-	// all records once this exceeds the config's unknown topic fail limit.
-	// If we ever see a different error (or no error), this is reset.
+	// If we fail with an unknown topic error, we bump this and fail all
+	// records once this exceeds the config's unknown topic fail limit.
+	// Only a successful produce resets this.
 	unknownFailures int64
 
 	// lingering is a timer that avoids starting maybeDrain until expiry,

@@ -270,9 +270,9 @@ func (p *leastBackupTopicPartitioner) PartitionByBackup(_ *Record, n int, backup
 // they should be chosen the least.
 //
 // NOTE: This implementation may create sub-optimal batches if lingering is
-// enabled. This client's default is to disable lingering. The patch used to
-// address this in Kafka is KAFKA-14156 (which itself is not perfect in the
-// context of disabling lingering). For more details, read KAFKA-14156.
+// enabled, which is the default. The patch used to address this in Kafka is
+// KAFKA-14156 (which itself is not perfect in the context of disabling
+// lingering). For more details, read KAFKA-14156.
 func UniformBytesPartitioner(bytes int, adaptive, keys bool, hasher PartitionerHasher) Partitioner {
 	if hasher == nil {
 		hasher = KafkaHasher(murmur2)
