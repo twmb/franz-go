@@ -1233,6 +1233,77 @@ func TestPollWaitStateNoUnderflow(t *testing.T) {
 	}
 }
 
+func TestBuildListReqOrder(t *testing.T) {
+	t.Parallel()
+	after := NewOffset().AfterMilli(1234)
+	lookback := LookbackOffset(time.Second)
+	rewind := RewindOffset(time.Second)
+	type part struct {
+		offset            Offset
+		lastConsumedMilli int64
+		want              []int64
+	}
+	for _, test := range []struct {
+		name  string
+		reset Offset
+		parts []part
+	}{
+		{"single listing", rewind, []part{
+			{NewOffset().AtStart(), 0, []int64{-2}},
+			{NewOffset().AtEnd(), 0, []int64{-1}},
+			{rewind, 0, []int64{-2}},
+		}},
+		{"mixed starts", rewind, []part{
+			{after, 0, []int64{-1, 1234}},
+			{lookback, 0, []int64{-1, 2345}},
+			{NewOffset().At(5), 0, []int64{-2, -1}},
+			{NewOffset().AtStart().Relative(2), 0, []int64{-2, -1}},
+			{NewOffset().AtEnd().Relative(-2), 0, []int64{-2, -1}},
+			{rewind, 0, []int64{-2, -1}},
+			{NewOffset().AtStart(), 0, []int64{-2, -1}},
+			{NewOffset().AtEnd(), 0, []int64{-1, -1}},
+		}},
+		{"mixed start and reset", rewind, []part{
+			{after, 0, []int64{-1, 1234, -1}},
+			{NewOffset().At(5), 5000, []int64{-2, -1, 4000}},
+		}},
+		{"lookback reset", lookback, []part{
+			{after, 5000, []int64{-2, -1, 2345}},
+		}},
+		{"end reset", NewOffset().AtEnd(), []part{
+			{lookback, 5000, []int64{-2, -1}},
+		}},
+		{"AfterMilli reset", after, []part{
+			{NewOffset().At(5), 5000, []int64{-2, -1, 1234}},
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			load := offsetLoadMap{"t": {}}
+			lookbacks := map[string]map[int32]int64{"t": {}}
+			for i, p := range test.parts {
+				load["t"][int32(i)] = offsetLoad{Offset: p.offset, lastConsumedMilli: p.lastConsumedMilli}
+				lookbacks["t"][int32(i)] = 2345
+			}
+			r1, r2, r3 := load.buildListReq(0, test.reset, lookbacks)
+			got := make([][]int64, len(test.parts))
+			for _, req := range []*kmsg.ListOffsetsRequest{r1, r2, r3} {
+				if req == nil {
+					continue
+				}
+				for _, p := range req.Topics[0].Partitions {
+					got[p.Partition] = append(got[p.Partition], p.Timestamp)
+				}
+			}
+			for i, p := range test.parts {
+				if !slices.Equal(got[i], p.want) {
+					t.Errorf("partition %d: got timestamps %v, want %v", i, got[i], p.want)
+				}
+			}
+		})
+	}
+}
+
 func TestLookbackMilli(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {

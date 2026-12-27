@@ -1694,6 +1694,12 @@ type offsetLoad struct {
 	Offset
 }
 
+func (l offsetLoad) startsByTime() bool {
+	// RewindOffset also sets afterMilli, but with nothing consumed it
+	// starts at the log start. Resets after consuming list bounds first.
+	return l.lastConsumedMilli == 0 && l.at != atRewind && (l.afterMilli || l.at == atLookback)
+}
+
 func (o offsetLoadMap) errToLoaded(err error) []loadedOffset {
 	var loaded []loadedOffset
 	for t, ps := range o {
@@ -2645,14 +2651,10 @@ func (cl *Client) listOffsetsForBrokerLoad(ctx context.Context, broker *broker, 
 	topics := tps.load()
 	resp := kresp.(*kmsg.ListOffsetsResponse)
 
-	// If we issued a second req to check that an exact offset is in
-	// bounds, then regrettably for safety, we have to ensure that the
-	// shapes of both responses match, and the topic & partition at each
-	// index matches. Anything that does not match is skipped (and would be
-	// a bug from Kafka), and we at the end return UnknownTopicOrPartition.
-	// With a by-time req as well, three pairwise passes leave all three
-	// responses the same shape: the last pass prunes the first response
-	// down to whatever the by-time pass removed from the second.
+	// We look up the second and third answers by index, so every
+	// response must have the same topics and partitions in the same
+	// order. The last pass propagates any errors or missing partitions
+	// from the third response back to the first.
 	var resp2, resp3 *kmsg.ListOffsetsResponse
 	if req2 != nil {
 		resp2 = kresp2.(*kmsg.ListOffsetsResponse)
@@ -2714,7 +2716,7 @@ func (cl *Client) listOffsetsForBrokerLoad(ctx context.Context, broker *broker, 
 			offset := poffset(&rPartition)
 			epoch := rPartition.LeaderEpoch
 			var err error
-			end := func() (int64, int32) {
+			second := func() (int64, int32) {
 				p := &resp2.Topics[i].Partitions[j]
 				return poffset(p), p.LeaderEpoch
 			}
@@ -2723,12 +2725,12 @@ func (cl *Client) listOffsetsForBrokerLoad(ctx context.Context, broker *broker, 
 				return poffset(p), p.LeaderEpoch
 			}
 
-			// We ensured the resp2 shape is as we want and has no
-			// error, so resp2 lookups are safe.
+			// A reset after consuming always lists start then end.
+			// A reset policy that needs a timestamp lists it third.
 			if loadPart.lastConsumedMilli != 0 {
 				n := loadPart.at
 				start, startEpoch := offset, epoch
-				end, endEpoch := end()
+				end, endEpoch := second()
 				if n < start {
 					// The broker deleted what we were consuming. Every record left is one we never
 					// consumed, so the start is exact: no policy, and no data loss to report beyond
@@ -2776,18 +2778,17 @@ func (cl *Client) listOffsetsForBrokerLoad(ctx context.Context, broker *broker, 
 					}
 					err = &ErrDataLoss{topic, partition, n, loadPart.epoch, offset, epoch}
 				}
-			} else if loadPart.afterMilli || loadPart.at == atLookback {
-				// If after a milli, if the milli is after the
-				// end of a partition, the offset is -1. We use
-				// our end offset request: anything after the
-				// end offset *now* is after our milli.
-				if offset == -1 {
-					offset, epoch = end()
+			} else if loadPart.startsByTime() {
+				// Keep the earlier end only if the timestamp lookup
+				// found no match. Any other negative answer must
+				// reach the protocol check below.
+				if byTime, byTimeEpoch := second(); byTime != -1 {
+					offset, epoch = byTime, byTimeEpoch
 				}
 			} else if loadPart.at >= 0 {
 				// If an exact offset, we listed start and end.
 				// We validate the offset is within bounds.
-				end, endEpoch := end()
+				end, endEpoch := second()
 				want := loadPart.at + loadPart.relative
 				if want >= offset {
 					offset, epoch = want, -1
@@ -2799,7 +2800,7 @@ func (cl *Client) listOffsetsForBrokerLoad(ctx context.Context, broker *broker, 
 				// Relative to the start: both start & end were
 				// issued, and we bound to the end.
 				offset, epoch = offset+loadPart.relative, -1
-				if end, endEpoch := end(); offset >= end {
+				if end, endEpoch := second(); offset >= end {
 					offset, epoch = end, endEpoch
 				}
 			} else if loadPart.at == -1 && loadPart.relative < 0 {
@@ -2807,22 +2808,15 @@ func (cl *Client) listOffsetsForBrokerLoad(ctx context.Context, broker *broker, 
 				// issued, offset is currently the start, so we
 				// set to the end and then bound to the start.
 				start, startEpoch := offset, epoch
-				end, _ := end()
+				end, _ := second()
 				offset, epoch = end+loadPart.relative, -1
 				if offset <= start {
 					offset, epoch = start, startEpoch
 				}
 			}
-			// Every arm above yields a non-negative offset from a
-			// well-behaved broker: by-time listings exist only for
-			// afterMilli and for a reset after consuming, whose -1
-			// is replaced by the end listing and by the offset we
-			// were at, and the start/end/exact arms bound within
-			// the responses. A negative offset here means the broker
-			// violated the protocol; clamping to 0 (the old
-			// behavior) would silently re-consume the partition
-			// from the start. Surface the misbehavior and retry
-			// the load instead.
+			// We have handled every legitimate -1 from a by-time
+			// lookup. Clamping a negative offset to 0 here would
+			// silently re-consume the partition from the start.
 			if offset < 0 {
 				loaded.add(loadedOffset{
 					topic:     topic,
@@ -3034,53 +3028,39 @@ func (cl *Client) lookbackMillis(ctx context.Context, broker *broker, load offse
 	return lookbacks, nil
 }
 
-// In general this returns one request, but if the user is using exact offsets
-// rather than start/end, then we issue both the start and end requests to
-// ensure the user's requested offset is within bounds. A load resetting after
-// an out of range fetch also issues a third request, listing by the
-// millisecond of the last record the cursor consumed.
+// A plain start or end needs only r1. For a start by time, we list the end
+// in r1 and the timestamp in r2. If we listed by time first, the broker
+// could return -1 (no match), append a matching record, then return the
+// end past that record. Falling back to that end would skip the record.
+//
+// Exact offsets, relative offsets that need bounding, and resets after
+// consuming list the start in r1 and the end in r2. If we read the end
+// first, the broker could append records and delete old segments before
+// we read the start, leaving us with a start past the end. A reset policy
+// that needs a timestamp lists it in r3.
 func (o offsetLoadMap) buildListReq(isolationLevel int8, reset Offset, lookbacks map[string]map[int32]int64) (r1, r2, r3 *kmsg.ListOffsetsRequest) {
 	r1 = kmsg.NewPtrListOffsetsRequest()
 	r1.ReplicaID = -1
 	r1.IsolationLevel = isolationLevel
 	r1.Topics = make([]kmsg.ListOffsetsRequestTopic, 0, len(o))
-	var createEnd, createByTime bool
+	var createSecond, createThird bool
 	for topic, partitions := range o {
 		parts := make([]kmsg.ListOffsetsRequestTopicPartition, 0, len(partitions))
 		for partition, offset := range partitions {
-			// If this is a milli request, we issue two lists: if
-			// our milli is after the end of a partition, we get no
-			// offset back and we want to know the start offset
-			// (since it will be after our milli).
-			//
-			// If we are using an exact offset request, we issue
-			// the start and end so that we can bound the exact
-			// offset to being within that range.
-			//
-			// If we are using a relative offset, we potentially
-			// issue the end request because relative may shift us
-			// too far in the other direction.
-			//
-			// If we are resetting after falling out of range while
-			// consuming, we issue the by-time list as well: we
-			// resume by time, bounded by the start and the end.
 			timestamp := offset.at
 			switch {
-			case offset.at == atLookback:
-				timestamp = lookbacks[topic][partition]
-				createEnd = true
+			case offset.lastConsumedMilli != 0:
+				timestamp = -2
+				createSecond = true
+				createThird = reset.afterMilli || reset.at == atRewind || reset.at == atLookback
+			case offset.startsByTime():
+				timestamp = -1
+				createSecond = true
 			case offset.at == atRewind: // nothing consumed, so nothing to rewind from
 				timestamp = -2
-			case offset.afterMilli:
-				createEnd = true
 			case timestamp >= 0 || timestamp == -2 && offset.relative > 0 || timestamp == -1 && offset.relative < 0:
 				timestamp = -2
-				createEnd = true
-			}
-			// A reset lists by time only if the policy resuming it needs a
-			// timestamp; AtStart and AtEnd resolve from the other two lists.
-			if offset.lastConsumedMilli != 0 && (reset.afterMilli || reset.at == atRewind || reset.at == atLookback) {
-				createByTime = true
+				createSecond = true
 			}
 			p := kmsg.NewListOffsetsRequestTopicPartition()
 			p.Partition = partition
@@ -3096,42 +3076,44 @@ func (o offsetLoadMap) buildListReq(isolationLevel int8, reset Offset, lookbacks
 		r1.Topics = append(r1.Topics, t)
 	}
 
-	if createEnd {
-		r2 = kmsg.NewPtrListOffsetsRequest()
-		*r2 = *r1
-		r2.Topics = slices.Clone(r1.Topics)
-		for i := range r1.Topics {
-			l := &r2.Topics[i]
-			r := &r1.Topics[i]
-			*l = *r
-			l.Partitions = slices.Clone(r.Partitions)
-			for i := range l.Partitions {
-				l.Partitions[i].Timestamp = -1
+	// alignListResps drops a partition missing from any response, so
+	// keep every partition in each request. For partitions that do not
+	// need another listing, we ask for the end and ignore the answer.
+	clone := func() *kmsg.ListOffsetsRequest {
+		r := *r1
+		r.Topics = slices.Clone(r1.Topics)
+		for i := range r.Topics {
+			t := &r.Topics[i]
+			t.Partitions = slices.Clone(t.Partitions)
+		}
+		return &r
+	}
+	if createSecond {
+		r2 = clone()
+		for _, t := range r2.Topics {
+			for i := range t.Partitions {
+				p := &t.Partitions[i]
+				p.Timestamp = -1
+				if offset := o[t.Topic][p.Partition]; offset.startsByTime() {
+					p.Timestamp = offset.at
+					if offset.at == atLookback {
+						p.Timestamp = lookbacks[t.Topic][p.Partition]
+					}
+				}
 			}
 		}
 	}
 
-	// A reset after consuming also lists by the last consumed timestamp.
-	// The request keeps every partition in the batch, because
-	// alignListResps prunes a partition that is missing from any one
-	// response. Partitions that are not resetting list the end again,
-	// which we ignore.
-	if createByTime {
-		r3 = kmsg.NewPtrListOffsetsRequest()
-		*r3 = *r1
-		r3.Topics = slices.Clone(r1.Topics)
-		for i := range r1.Topics {
-			l := &r3.Topics[i]
-			r := &r1.Topics[i]
-			*l = *r
-			l.Partitions = slices.Clone(r.Partitions)
-			for i := range l.Partitions {
-				p := &l.Partitions[i]
+	if createThird {
+		r3 = clone()
+		for _, t := range r3.Topics {
+			for i := range t.Partitions {
+				p := &t.Partitions[i]
 				p.Timestamp = -1
-				if milli := o[r.Topic][p.Partition].lastConsumedMilli; milli != 0 {
+				if milli := o[t.Topic][p.Partition].lastConsumedMilli; milli != 0 {
 					p.Timestamp = reset.listMilli(milli)
 					if reset.at == atLookback {
-						p.Timestamp = lookbacks[r.Topic][p.Partition]
+						p.Timestamp = lookbacks[t.Topic][p.Partition]
 					}
 				}
 			}
