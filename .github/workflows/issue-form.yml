@@ -1,0 +1,57 @@
+name: issue-form
+
+# Closes an issue from an outside contributor that does not follow an issue
+# form, and reopens it once its description is edited to follow one. GitHub
+# applies the forms only on its website: an issue created through the API or
+# with `gh issue create` can have any description.
+#
+# An edit never closes an issue, so an issue from before the forms existed
+# stays open.
+#
+# NOTE: the patterns below match labels in .github/ISSUE_TEMPLATE. Change both
+# together.
+on:
+  issues:
+    types: [opened, edited]
+
+permissions:
+  issues: write
+
+# We read the issue when we run, not from the event. If the author edits the
+# issue while the run for its opening is about to close it, the run for the edit
+# waits here, sees the closed issue, and reopens it.
+concurrency:
+  group: issue-form-${{ github.event.issue.number }}
+
+jobs:
+  check:
+    if: >-
+      github.event.issue.user.type != 'Bot' &&
+      !contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.issue.author_association)
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          NUMBER: ${{ github.event.issue.number }}
+          ACTION: ${{ github.event.action }}
+        run: |
+          issue=$(gh api "repos/$REPO/issues/$NUMBER")
+          has() {
+            jq -r '.body // ""' <<<"$issue" | grep -iE "$1" >/dev/null
+          }
+          follows=false
+          if has '^#+ *What happened' && has '^ *- *\[x\] *I evaluated this myself'; then
+            follows=true # bug_report.yml
+          elif has '^#+ *What problem does this solve' || has '^#+ *What is your question'; then
+            follows=true # feature_request.yml, question.yml
+          fi
+          state=$(jq -r '.state' <<<"$issue")
+          closer=$(jq -r '.closed_by.login // ""' <<<"$issue")
+          if [ "$follows" = true ]; then
+            if [ "$state" = closed ] && [ "$closer" = "github-actions[bot]" ]; then
+              gh issue reopen "$NUMBER" --repo "$REPO"
+            fi
+          elif [ "$ACTION" = opened ] && [ "$state" = open ]; then
+            gh issue close "$NUMBER" --repo "$REPO" --reason "not planned" --comment "Issues need to follow one of the forms at https://github.com/$REPO/issues/new/choose, and this one does not. Please edit the description to have a form's headings, and this issue reopens. A bug report also needs the checked box from its form: \"- [x] I evaluated this myself.\""
+          fi
