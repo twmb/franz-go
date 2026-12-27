@@ -383,6 +383,7 @@ func (cfg *cfg) validate() error {
 		// The transaction timeout is serialized to an int32-millisecond wire
 		// field and is otherwise unvalidated; bound it so it cannot overflow.
 		{name: "transaction timeout", v: int64(cfg.txnTimeout), allowed: int64(maxWireTimeout), badcmp: i64gt, durs: true},
+		{name: "transaction timeout", v: int64(cfg.txnTimeout), allowed: 0, badcmp: i64lt, durs: true},
 		{name: "record timeout", v: int64(cfg.recordTimeout), allowed: int64(time.Second), badcmp: func(l, r int64) (bool, string) {
 			if l == 0 {
 				return false, "" // we print nothing when things are good
@@ -405,6 +406,9 @@ func (cfg *cfg) validate() error {
 		{name: "rebalance timeout", v: int64(cfg.rebalanceTimeout), allowed: int64(maxWireTimeout), badcmp: i64gt, durs: true},
 		{name: "autocommit interval", v: int64(cfg.autocommitInterval), allowed: int64(100 * time.Millisecond), badcmp: i64lt, durs: true},
 
+		// A non-positive heartbeat interval sleeps for no time between
+		// heartbeats, hot-looping them at round-trip pace.
+		{name: "heartbeat interval", v: int64(cfg.heartbeatInterval), allowed: int64(time.Millisecond), badcmp: i64lt, durs: true},
 		{v: int64(cfg.heartbeatInterval), allowed: int64(cfg.sessionTimeout), badcmp: i64gt, durs: true, fmt: "heartbeat interval %v is erroneously larger than the session timeout %v"},
 	} {
 		bad, cmp := limit.badcmp(limit.v, limit.allowed)
