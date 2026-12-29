@@ -2651,10 +2651,14 @@ func (cl *Client) listOffsetsForBrokerLoad(ctx context.Context, broker *broker, 
 	topics := tps.load()
 	resp := kresp.(*kmsg.ListOffsetsResponse)
 
-	// We look up the second and third answers by index, so every
-	// response must have the same topics and partitions in the same
-	// order. The last pass propagates any errors or missing partitions
-	// from the third response back to the first.
+	// If we issued a second req to check that an exact offset is in
+	// bounds, then regrettably for safety, we have to ensure that the
+	// shapes of both responses match, and the topic & partition at each
+	// index matches. Anything that does not match is skipped (and would be
+	// a bug from Kafka), and we at the end return UnknownTopicOrPartition.
+	// With a by-time req as well, three pairwise passes leave all three
+	// responses the same shape: the last pass prunes the first response
+	// down to whatever the by-time pass removed from the second.
 	var resp2, resp3 *kmsg.ListOffsetsResponse
 	if req2 != nil {
 		resp2 = kresp2.(*kmsg.ListOffsetsResponse)
@@ -2716,7 +2720,7 @@ func (cl *Client) listOffsetsForBrokerLoad(ctx context.Context, broker *broker, 
 			offset := poffset(&rPartition)
 			epoch := rPartition.LeaderEpoch
 			var err error
-			second := func() (int64, int32) {
+			end := func() (int64, int32) {
 				p := &resp2.Topics[i].Partitions[j]
 				return poffset(p), p.LeaderEpoch
 			}
@@ -2725,12 +2729,12 @@ func (cl *Client) listOffsetsForBrokerLoad(ctx context.Context, broker *broker, 
 				return poffset(p), p.LeaderEpoch
 			}
 
-			// A reset after consuming always lists start then end.
-			// A reset policy that needs a timestamp lists it third.
+			// We ensured the resp2 shape is as we want and has no
+			// error, so resp2 lookups are safe.
 			if loadPart.lastConsumedMilli != 0 {
 				n := loadPart.at
 				start, startEpoch := offset, epoch
-				end, endEpoch := second()
+				end, endEpoch := end()
 				if n < start {
 					// The broker deleted what we were consuming. Every record left is one we never
 					// consumed, so the start is exact: no policy, and no data loss to report beyond
@@ -2779,16 +2783,16 @@ func (cl *Client) listOffsetsForBrokerLoad(ctx context.Context, broker *broker, 
 					err = &ErrDataLoss{topic, partition, n, loadPart.epoch, offset, epoch}
 				}
 			} else if loadPart.startsByTime() {
-				// Keep the earlier end only if the timestamp lookup
-				// found no match. Any other negative answer must
-				// reach the protocol check below.
-				if byTime, byTimeEpoch := second(); byTime != -1 {
-					offset, epoch = byTime, byTimeEpoch
+				// We listed the end offset, and then the first offset
+				// at or after our timestamp. If no record matched, the
+				// second answer is -1 and we keep the end.
+				if p := &resp2.Topics[i].Partitions[j]; poffset(p) != -1 {
+					offset, epoch = poffset(p), p.LeaderEpoch
 				}
 			} else if loadPart.at >= 0 {
 				// If an exact offset, we listed start and end.
 				// We validate the offset is within bounds.
-				end, endEpoch := second()
+				end, endEpoch := end()
 				want := loadPart.at + loadPart.relative
 				if want >= offset {
 					offset, epoch = want, -1
@@ -2800,7 +2804,7 @@ func (cl *Client) listOffsetsForBrokerLoad(ctx context.Context, broker *broker, 
 				// Relative to the start: both start & end were
 				// issued, and we bound to the end.
 				offset, epoch = offset+loadPart.relative, -1
-				if end, endEpoch := second(); offset >= end {
+				if end, endEpoch := end(); offset >= end {
 					offset, epoch = end, endEpoch
 				}
 			} else if loadPart.at == -1 && loadPart.relative < 0 {
@@ -2808,15 +2812,22 @@ func (cl *Client) listOffsetsForBrokerLoad(ctx context.Context, broker *broker, 
 				// issued, offset is currently the start, so we
 				// set to the end and then bound to the start.
 				start, startEpoch := offset, epoch
-				end, _ := second()
+				end, _ := end()
 				offset, epoch = end+loadPart.relative, -1
 				if offset <= start {
 					offset, epoch = start, startEpoch
 				}
 			}
-			// We have handled every legitimate -1 from a by-time
-			// lookup. Clamping a negative offset to 0 here would
-			// silently re-consume the partition from the start.
+			// Every arm above yields a non-negative offset from a
+			// well-behaved broker: by-time listings exist only for
+			// afterMilli and for a reset after consuming, whose -1
+			// is replaced by the end listing and by the offset we
+			// were at, and the start/end/exact arms bound within
+			// the responses. A negative offset here means the broker
+			// violated the protocol; clamping to 0 (the old
+			// behavior) would silently re-consume the partition
+			// from the start. Surface the misbehavior and retry
+			// the load instead.
 			if offset < 0 {
 				loaded.add(loadedOffset{
 					topic:     topic,
