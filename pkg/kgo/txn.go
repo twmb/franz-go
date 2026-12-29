@@ -95,20 +95,18 @@ func NewGroupTransactSession(opts ...Opt) (*GroupTransactSession, error) {
 			return
 		}
 
-		// A poll on a quiet topic can span many rebalances. Signal End
-		// once per channel, but forward every revoke and loss to the user.
+		// Many rebalances can happen before the next End. We call userRevoked or
+		// userLost every time, not only the first time.
 		userRevoked := cfg.onRevoked
 		cfg.onRevoked = func(ctx context.Context, cl *Client, rev map[string][]int32) {
 			s.failMu.Lock()
 			defer s.failMu.Unlock()
-			if !s.revoked {
-				if cl.consumer.g.cooperative.Load() && len(rev) == 0 {
-					cl.cfg.logger.Log(LogLevelInfo, "transact session in on_revoke with nothing to revoke; allowing next commit")
-				} else {
-					cl.cfg.logger.Log(LogLevelInfo, "transact session in on_revoke; aborting next commit if we are currently in a transaction")
-					s.revoked = true
-					close(s.revokedCh)
-				}
+			if cl.consumer.g.cooperative.Load() && len(rev) == 0 && !s.revoked {
+				cl.cfg.logger.Log(LogLevelInfo, "transact session in on_revoke with nothing to revoke; allowing next commit")
+			} else if !s.revoked {
+				cl.cfg.logger.Log(LogLevelInfo, "transact session in on_revoke; aborting next commit if we are currently in a transaction")
+				s.revoked = true
+				close(s.revokedCh)
 			}
 
 			if userRevoked != nil {
