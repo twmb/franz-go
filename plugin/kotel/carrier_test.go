@@ -1,6 +1,7 @@
 package kotel
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -119,14 +120,24 @@ func TestRecordCarrier_Set(t *testing.T) {
 				{Key: "key3", Value: []byte("value3")},
 			},
 		},
+		{
+			name:   "Set with spare capacity",
+			record: &kgo.Record{Headers: make([]kgo.RecordHeader, 0, 1)},
+			kvs:    []kv{{key: "key1", val: "value1"}},
+			want:   []kgo.RecordHeader{{Key: "key1", Value: []byte("value1")}},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			// Another record can use the same array, spare capacity included.
+			shared := tt.record.Headers[:cap(tt.record.Headers)]
+			before := slices.Clone(shared)
 			c := RecordCarrier{record: tt.record}
 			for _, kv := range tt.kvs {
 				c.Set(kv.key, kv.val)
 			}
 			assert.ElementsMatch(t, c.record.Headers, tt.want)
+			assert.Equal(t, before, shared, "Set wrote into the shared headers")
 		})
 	}
 }

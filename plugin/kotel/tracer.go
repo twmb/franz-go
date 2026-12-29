@@ -2,7 +2,6 @@ package kotel
 
 import (
 	"context"
-	"slices"
 	"unicode/utf8"
 
 	"go.opentelemetry.io/otel"
@@ -271,9 +270,9 @@ func (t *Tracer) OnProduceRecordBuffered(r *kgo.Record) {
 		span.SetAttributes(t.publishAttrs(r)...)
 	}
 	// Inject the span context into the record. Records can share one Headers
-	// slice, so we clone it to not write into the headers of another record.
-	r.Headers = slices.Clone(r.Headers)
-	t.propagators.Inject(ctx, NewRecordCarrier(r))
+	// slice, so we copy the slice once and then write into our copy.
+	r.Headers = copyHeaders(r.Headers)
+	t.propagators.Inject(ctx, ownedCarrier{NewRecordCarrier(r)})
 	// Update the record context.
 	r.Context = ctx
 }
