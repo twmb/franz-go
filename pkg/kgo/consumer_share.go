@@ -81,12 +81,12 @@ type (
 		// have completed.
 		callbackRing ring[shareCallbackEntry]
 
-		// Per-record ack state for every record returned by the
-		// last poll. On the next poll, any state still pending
-		// (or AckRenew) is auto-accepted. Holds state pointers,
-		// not *Record, so the auto-accept pass is safe against
-		// Record.Recycle + pool reuse aliasing the *Record memory.
-		// Access serialized via sc.c.mu.
+		// Per-record ack state for every record returned since a
+		// poll last started. On the next poll, any state still
+		// pending (or AckRenew) is auto-accepted. Holds state
+		// pointers, not *Record, so the auto-accept pass is safe
+		// against Record.Recycle + pool reuse aliasing the *Record
+		// memory. Access serialized via sc.c.mu.
 		lastPolled []*shareAckState
 
 		//////////////
@@ -405,9 +405,8 @@ func (c *consumer) initShare() {
 }
 
 // poll is the share consumer's implementation of PollRecords, with the added
-// behavior of auto-accepting records from the prior poll that were not
-// explicitly ack'd or that were only renewed (AckRenew does not persist
-// across polls).
+// behavior of auto-accepting records from prior polls that were not explicitly
+// ack'd or that were only renewed (AckRenew does not persist across polls).
 func (sc *shareConsumer) poll(ctx context.Context, maxPollRecords int) Fetches {
 	// Guard race conditions in case people use the API incorrectly
 	// (concurrent leave with poll).
@@ -476,9 +475,9 @@ func (sc *shareConsumer) poll(ctx context.Context, maxPollRecords int) Fetches {
 	}
 }
 
-// finalizePreviousPoll auto-accepts every record from the previous
-// poll whose status is still pending (or AckRenew -- renews do not
-// persist across polls).
+// finalizePreviousPoll auto-accepts every record whose status is still pending
+// (or AckRenew -- renews do not persist across polls), from every poll that
+// returned since a poll last started.
 func (sc *shareConsumer) finalizePreviousPoll() {
 	if len(sc.lastPolled) == 0 {
 		return
@@ -488,11 +487,12 @@ func (sc *shareConsumer) finalizePreviousPoll() {
 	sc.lastPolled = sc.lastPolled[:0]
 }
 
-// trackLastPolled snapshots state pointers (not *Record) so the
-// next-poll auto-accept is safe against Record.Recycle + pool reuse
-// aliasing the *Record memory to a later batch.
+// trackLastPolled snapshots state pointers (not *Record) so the next-poll
+// auto-accept is safe against Record.Recycle + pool reuse aliasing the *Record
+// memory to a later batch. We append because two polls can both start before
+// either returns, and only the next poll to start accepts what they returned.
 func (sc *shareConsumer) trackLastPolled(fetches Fetches) {
-	sc.lastPolled = slices.Grow(sc.lastPolled[:0], fetches.NumRecords())[:0]
+	sc.lastPolled = slices.Grow(sc.lastPolled, fetches.NumRecords())
 	fetches.EachRecord(func(r *Record) {
 		if st := shareAckFromCtx(r); st != nil {
 			sc.lastPolled = append(sc.lastPolled, st)
@@ -501,13 +501,12 @@ func (sc *shareConsumer) trackLastPolled(fetches Fetches) {
 }
 
 // MarkAcks sets the acknowledgement status for share group records.
-// If no records are provided, all records from the last poll that have
-// not already been marked are marked with the given status.
-// If specific records are provided, the status is applied to each
-// using the same per-record CAS rules as [Record.Ack]: terminal
-// statuses override an existing [AckRenew] but not another terminal,
-// and a renew is rejected if the record is already in any non-zero
-// state.
+// If no records are provided, all records from the last poll (or polls, if you
+// poll concurrently) that have not already been marked are marked with the
+// given status. If specific records are provided, the status is applied to
+// each using the same per-record CAS rules as [Record.Ack]: terminal statuses
+// override an existing [AckRenew] but not another terminal, and a renew is
+// rejected if the record is already in any non-zero state.
 func (cl *Client) MarkAcks(status AckStatus, rs ...*Record) {
 	if status < AckAccept || status > AckRenew {
 		return // unknown AckStatus value; silently ignore

@@ -284,7 +284,9 @@ func (r *Record) AcquisitionDeadline() time.Time {
 //
 // Terminal statuses (AckAccept, AckRelease, AckReject) commit the record for
 // the broker. A record that is never explicitly acked is auto-accepted when
-// you poll.
+// you poll. If you poll from more than one goroutine, each poll also accepts
+// the records that other goroutines are still processing, and a later Ack of
+// those records does nothing.
 //
 // AckRenew extends the broker's acquisition lock (requires Kafka 4.2+) so the
 // caller can process a single record for longer than the broker's acquisition

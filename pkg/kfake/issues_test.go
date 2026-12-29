@@ -7037,7 +7037,8 @@ func (pollDelay) OnFetchRecordUnbuffered(_ *kgo.Record, polled bool) {
 
 // With strict pull (MaxConcurrentFetches(0), or ShareMaxRecordsStrict for a
 // share group), nothing is fetched once a poll has records to return, and two
-// concurrent polls both get records. Each fetch returns one record.
+// concurrent polls both get records. Each fetch returns one record. In a share
+// group, the next poll accepts the records of both polls.
 func TestStrictPullFetchesOnlyWhilePolling(t *testing.T) {
 	for _, test := range []struct {
 		name       string
@@ -7084,6 +7085,20 @@ func TestStrictPullFetchesOnlyWhilePolling(t *testing.T) {
 				}
 				if a, b := <-got, <-got; a != 1 || b != 1 {
 					t.Errorf("two polls got %d and %d records, want 1 in each", a, b)
+				}
+				if test.share {
+					cl.PollFetches(ctx) // accepts the two, and returns a third
+					if err := cl.FlushAcks(ctx); err != nil {
+						t.Fatal(err)
+					}
+					cl.Close() // releases the third
+					var next []int64
+					for _, r := range newPlainClient(t, c, opts...).PollFetches(ctx).Records() {
+						next = append(next, r.Offset)
+					}
+					if !slices.Equal(next, []int64{2}) {
+						t.Errorf("the next member got offsets %d, want only 2", next)
+					}
 				}
 			})
 		})
