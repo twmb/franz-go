@@ -377,8 +377,16 @@ func (l ListedOffsets) Error() error {
 	return nil
 }
 
-// Offsets returns these listed offsets as offsets.
+// Offsets returns these listed offsets as offsets. Partitions that failed to
+// be listed, or that have no offset, are left out. You can use Error to check
+// whether any failed.
 func (l ListedOffsets) Offsets() Offsets {
+	os := l.offsets()
+	os.DeleteFunc(func(o Offset) bool { return o.At < 0 || l[o.Topic][o.Partition].Err != nil })
+	return os
+}
+
+func (l ListedOffsets) offsets() Offsets {
 	o := make(Offsets)
 	l.Each(func(l ListedOffset) {
 		o.Add(Offset{
@@ -391,9 +399,10 @@ func (l ListedOffsets) Offsets() Offsets {
 	return o
 }
 
-// KOffsets returns these listed offsets as a kgo offset map.
+// KOffsets returns these listed offsets as a kgo offset map. A partition that
+// the broker returned no offset for is at -1, the partition end.
 func (l ListedOffsets) KOffsets() map[string]map[int32]kgo.Offset {
-	return l.Offsets().KOffsets()
+	return l.offsets().KOffsets()
 }
 
 // ListStartOffsets returns the start (oldest) offsets for each partition in

@@ -322,8 +322,8 @@ func (sgs *shareGroups) getOrCreate(name string) *shareGroup {
 }
 
 // createSession creates a new share session (epoch 0). Returns the session
-// and an error code. On success the session is stored and a disconnect
-// watcher is registered. Must only be called from run().
+// and an error code. On success the session is stored. Must only be called
+// from run().
 func (sgs *shareGroups) createSession(
 	key shareSessionKey,
 	req *kmsg.ShareFetchRequest,

@@ -457,7 +457,8 @@ func (ds DeleteRecordsResponses) Error() error {
 }
 
 // DeleteRecords issues a delete records request for the given offsets. Per
-// offset, only the At field needs to be set.
+// offset, only the At field needs to be set. An At of -1 deletes every record
+// before the high watermark.
 //
 // To delete records, Kafka sets the LogStartOffset for partitions to the
 // requested offset. All segments whose max offset is before the requested
