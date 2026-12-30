@@ -81,12 +81,12 @@ type (
 		// have completed.
 		callbackRing ring[shareCallbackEntry]
 
-		// Per-record ack state for every record returned by the
-		// last poll. On the next poll, any state still pending
-		// (or AckRenew) is auto-accepted. Holds state pointers,
-		// not *Record, so the auto-accept pass is safe against
-		// Record.Recycle + pool reuse aliasing the *Record memory.
-		// Access serialized via sc.c.mu.
+		// Per-record ack state for every record returned since a
+		// poll last started. On the next poll, any state still
+		// pending (or AckRenew) is auto-accepted. Holds state
+		// pointers, not *Record, so the auto-accept pass is safe
+		// against Record.Recycle + pool reuse aliasing the *Record
+		// memory. Access serialized via sc.c.mu.
 		lastPolled []*shareAckState
 
 		//////////////
@@ -384,7 +384,7 @@ func (c *consumer) initShare() {
 		cl:  c.cl,
 		cfg: &c.cl.cfg,
 
-		fm: newFetchManager(ctx, cancel, &c.pollActive, c.pollWake, c.cl.cfg.maxConcurrentFetches),
+		fm: newFetchManager(ctx, cancel, &c.pollActive, c.cl.cfg.maxConcurrentFetches),
 
 		reSeen: make(map[string]bool),
 		tps:    newTopicsPartitions(),
@@ -405,9 +405,8 @@ func (c *consumer) initShare() {
 }
 
 // poll is the share consumer's implementation of PollRecords, with the added
-// behavior of auto-accepting records from the prior poll that were not
-// explicitly ack'd or that were only renewed (AckRenew does not persist
-// across polls).
+// behavior of auto-accepting records from prior polls that were not explicitly
+// ack'd or that were only renewed (AckRenew does not persist across polls).
 func (sc *shareConsumer) poll(ctx context.Context, maxPollRecords int) Fetches {
 	// Guard race conditions in case people use the API incorrectly
 	// (concurrent leave with poll).
@@ -469,41 +468,15 @@ func (sc *shareConsumer) poll(ctx context.Context, maxPollRecords int) Fetches {
 		if len(fetches) > 0 || ctx == nil {
 			return fetches
 		}
-
-		done := make(chan struct{})
-		quit := false
-		go func() {
-			sc.c.sourcesReadyMu.Lock()
-			defer sc.c.sourcesReadyMu.Unlock()
-			defer close(done)
-			for !quit && len(sc.c.sourcesReadyForDraining) == 0 && len(sc.c.fakeReadyForDraining) == 0 {
-				sc.c.sourcesReadyCond.Wait()
-			}
-		}()
-
-		exit := func() {
-			sc.c.sourcesReadyMu.Lock()
-			quit = true
-			sc.c.sourcesReadyMu.Unlock()
-			sc.c.sourcesReadyCond.Broadcast()
+		if err := sc.c.waitReady(ctx, sc.fm.ctx.Done()); err != nil {
+			return NewErrFetch(err)
 		}
-
-		select {
-		case <-sc.fm.ctx.Done():
-			exit()
-			return NewErrFetch(ErrClientClosed)
-		case <-ctx.Done():
-			exit()
-			return NewErrFetch(ctx.Err())
-		case <-done:
-			sc.c.mu.Lock()
-		}
+		sc.c.mu.Lock()
 	}
 }
 
-// finalizePreviousPoll auto-accepts every record from the previous
-// poll whose status is still pending (or AckRenew -- renews do not
-// persist across polls).
+// finalizePreviousPoll auto-accepts every record from prior polls whose status
+// is still pending (or AckRenew -- renews do not persist across polls).
 func (sc *shareConsumer) finalizePreviousPoll() {
 	if len(sc.lastPolled) == 0 {
 		return
@@ -513,11 +486,12 @@ func (sc *shareConsumer) finalizePreviousPoll() {
 	sc.lastPolled = sc.lastPolled[:0]
 }
 
-// trackLastPolled snapshots state pointers (not *Record) so the
-// next-poll auto-accept is safe against Record.Recycle + pool reuse
-// aliasing the *Record memory to a later batch.
+// trackLastPolled snapshots state pointers (not *Record) so the next-poll
+// auto-accept is safe against Record.Recycle + pool reuse aliasing the *Record
+// memory to a later batch. We append because two polls can both start before
+// either returns, and only the next poll to start accepts what they returned.
 func (sc *shareConsumer) trackLastPolled(fetches Fetches) {
-	sc.lastPolled = slices.Grow(sc.lastPolled[:0], fetches.NumRecords())[:0]
+	sc.lastPolled = slices.Grow(sc.lastPolled, fetches.NumRecords())
 	fetches.EachRecord(func(r *Record) {
 		if st := shareAckFromCtx(r); st != nil {
 			sc.lastPolled = append(sc.lastPolled, st)

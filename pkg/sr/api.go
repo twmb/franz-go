@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -384,11 +385,47 @@ func (cl *Client) SchemaTextByVersion(ctx context.Context, subject string, versi
 // AllSchemas returns all schemas for all subjects.
 //
 // This supports params [SubjectPrefix], [ShowDeleted], and [LatestOnly].
+// Confluent's registry returns at most 1000 schemas per request by default, so
+// this requests pages until there are no more. If you pass [Offset] or [Limit],
+// this makes one request with them.
+//
+// Note that if a schema is deleted while AllSchemas requests pages, a different
+// schema can be missed.
 func (cl *Client) AllSchemas(ctx context.Context) ([]SubjectSchema, error) {
 	// GET /schemas => []SubjectSchema
-	var ss []SubjectSchema
-	err := cl.get(ctx, "/schemas", &ss)
-	return ss, err
+	type key struct {
+		subject string
+		version int
+	}
+	return getPaged(ctx, cl, "/schemas", func(s SubjectSchema) key { return key{s.Subject, s.Version} })
+}
+
+// getPaged returns every item of a listing, or makes one request if you passed
+// an offset or a limit. The key identifies an item. A registry can have any
+// page size, or, as Karapace does, ignore paging and answer every request with
+// every item, so we stop at the first page with no new item.
+func getPaged[T any, K comparable](ctx context.Context, cl *Client, path string, key func(T) K) ([]T, error) {
+	all := []T{}
+	if p := cl.params(ctx); p.offset > 0 || p.limit > 0 || p.rawParams.Has("offset") || p.rawParams.Has("limit") {
+		err := cl.get(ctx, path, &all)
+		return all, err
+	}
+	seen := make(map[K]bool)
+	for offset := 0; ; {
+		var page []T
+		if err := cl.get(WithParams(ctx, Offset(offset)), path, &page); err != nil {
+			return nil, err
+		}
+		offset += len(page)
+		page = slices.DeleteFunc(page, func(item T) bool { return seen[key(item)] })
+		if len(page) == 0 {
+			return all, nil
+		}
+		for _, item := range page {
+			seen[key(item)] = true
+		}
+		all = append(all, page...)
+	}
 }
 
 // maxConcurrentRequests is how many requests a client has in flight at the
@@ -582,15 +619,17 @@ func (cl *Client) DeleteSchema(ctx context.Context, subject string, version int,
 	return cl.delete(ctx, path, nil)
 }
 
-// SchemaReferences returns all schemas that references the input
+// SchemaReferences returns all schemas that reference the input
 // subject-version. You can use -1 to check the latest version.
 //
-// This supports param [ShowDeleted].
+// This supports param [ShowDeleted]. Confluent's registry returns at most 1000
+// referencing schema IDs per request by default, so this requests pages as
+// [Client.AllSchemas] does.
 func (cl *Client) SchemaReferences(ctx context.Context, subject string, version int) ([]SubjectSchema, error) {
 	// GET /subjects/{subject}/versions/{version}/referencedby
 	// SchemaUsagesByID
-	var ids []int
-	if err := cl.get(ctx, pathSubjectVersion(subject, version)+"/referencedby", &ids); err != nil {
+	ids, err := getPaged(ctx, cl, pathSubjectVersion(subject, version)+"/referencedby", func(id int) int { return id })
+	if err != nil {
 		return nil, err
 	}
 

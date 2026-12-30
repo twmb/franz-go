@@ -212,12 +212,19 @@ type cursor struct {
 	// CurrentLeader hint, preventing a spin loop.
 	moving atomic.Bool
 
-	// fetchFails counts, in a row, the partition's errored fetches and
-	// its fetches that named a preferred replica that metadata does not
-	// list. While it is non-zero, fetch requests skip the cursor until
-	// the source's retryAt. Kafka answers a fetch immediately in both
-	// cases, so refetching the partition without a wait would spin loop.
+	// fetchFails counts, in a row, the partition's errored fetches, its
+	// fetches that named a preferred replica that metadata does not list,
+	// and its fetches at an offset that the broker refused. While it is
+	// non-zero, fetch requests skip the cursor until the source's retryAt.
+	// Kafka answers all of these fetches immediately, so refetching the
+	// partition without a wait would spin loop. Once this is over five,
+	// polls return a repeated OFFSET_OUT_OF_RANGE.
 	fetchFails atomic.Int32
+
+	// consumed is whether we returned a record since the cursor was
+	// created. This decides where an out of range fetch resumes. A
+	// SetOffsets or a rebalance clears lastConsumedMilli, but not this.
+	consumed bool
 
 	topicPartitionData // updated in metadata when session is stopped
 
@@ -245,10 +252,11 @@ type cursorOffset struct {
 	// details.
 	lastConsumedEpoch int32
 
-	// If we receive OFFSET_OUT_OF_RANGE, and we previously *know* we
-	// consumed an offset, we reset to the nearest offset after our prior
-	// known valid consumed offset. This is the millisecond of the last
-	// record we consumed, at least 1, or zero if we have consumed nothing.
+	// The millisecond of the last record we consumed, at least 1, or zero
+	// if we consumed nothing since the cursor was assigned or SetOffsets
+	// moved it. If we receive OFFSET_OUT_OF_RANGE and this is non-zero, we
+	// resume at the log start if our offset is below it, and per
+	// ConsumeResetOffset if it is not.
 	lastConsumedMilli int64
 
 	// The current high watermark of the partition. Uninitialized (0) means
@@ -276,7 +284,8 @@ func (c *cursor) use() *cursorOffsetNext {
 // unset transitions a cursor to an unusable state when the cursor is no longer
 // to be consumed. This is called exclusively after sources are stopped.
 // This also unsets the cursor offset, which is assumed to be unused now.
-// A later assignment starts the cursor fresh, so a fatal batch is forgotten.
+// We clear `fatal` so that a later assignment can fetch, but we keep
+// `consumed`.
 func (c *cursor) unset() {
 	c.assigned.Store(false)
 	c.useState.Store(false)
@@ -315,6 +324,7 @@ func (c *cursor) allowUsable() {
 // source is stopped, and the caller is responsible for calling maybeConsume
 // after.
 func (c *cursor) setOffset(o cursorOffset) {
+	c.consumed = c.consumed || o.lastConsumedMilli != 0
 	c.cursorOffset = o
 }
 
@@ -1245,9 +1255,11 @@ func (s *source) fetch(consumerSession *consumerSession, doneFetch chan<- bool) 
 	}
 	reloadOffsets.each(deleteReqUsedOffset)
 
-	// A moved or reloading cursor left usedOffsets just above and is not
-	// counted: a reload retries on its own timer, and a moved cursor is
-	// already on its new source, where we must not modify it.
+	// A moved or reloading cursor left usedOffsets just above, and we do
+	// not count it here. handleReqResp counts a cursor that reloads after
+	// OFFSET_OUT_OF_RANGE. Any other reload retries on its own timer. A
+	// moved cursor is already on its new source, where we must not modify
+	// it.
 	var fails int32
 	for _, c := range errored {
 		if _, ok := req.usedOffsets[c.topic][c.partition]; ok {
@@ -1597,16 +1609,20 @@ func (s *source) handleReqResp(br *broker, req *fetchRequest, resp *kmsg.FetchRe
 					keep = true
 
 				case c.lastConsumedMilli == 0:
-					// Nothing consumed: a rewind has nothing to rewind from and
-					// resumes at the log start.
+					// A RewindOffset has no record to rewind from, and resumes at the
+					// log start. A first offset with no epoch may never have existed,
+					// so we resume at the nearest of the log start and the log end.
 					reset := s.cl.cfg.resetOffset
 					if reset.at == atRewind {
 						reset = NewOffset().AtStart()
+						if !c.consumed && partOffset.lastConsumedEpoch < 0 {
+							reset = NewOffset().At(partOffset.offset)
+						}
 					}
 					reloadOffsets.addLoad(topic, partition, loadTypeList, offsetLoad{
 						Offset: reset,
 					})
-					s.cl.cfg.logger.Log(LogLevelInfo, "received OFFSET_OUT_OF_RANGE on the first fetch, resetting to the configured ConsumeResetOffset",
+					s.cl.cfg.logger.Log(LogLevelInfo, "received OFFSET_OUT_OF_RANGE before consuming from the starting offset, resetting per ConsumeResetOffset",
 						"broker", logID(s.nodeID),
 						"topic", topic,
 						"partition", partition,
@@ -1632,6 +1648,16 @@ func (s *source) handleReqResp(br *broker, req *fetchRequest, resp *kmsg.FetchRe
 						"partition", partition,
 						"prior_offset", partOffset.offset,
 					)
+				}
+
+				// A broker can refuse an offset that it lists as in the log.
+				// After more than five refusals in a row, polls return the
+				// error and we back off.
+				if !keep && s.nodeID == c.leader {
+					if fails := c.fetchFails.Add(1); fails > 5 {
+						s.cl.consumer.addFakeReadyForDraining(topic, partition, fp.Err, "the broker keeps refusing the offset we reset to")
+						s.setRetryAt(s.cl.cfg.retryBackoff(int(fails)))
+					}
 				}
 
 			case kerr.FencedLeaderEpoch:

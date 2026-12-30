@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"reflect"
 	"strings"
 	"testing"
@@ -1229,17 +1230,41 @@ func TestGetAllSchemas(t *testing.T) {
 			References: []sr.SchemaReference{{Name: "User", Subject: "user-value", Version: 1}},
 		})
 	}
-	if all, err = cl.AllSchemas(ctx); err != nil || len(all) != 1000 {
-		t.Errorf("AllSchemas: got %d schemas and error %v, want 1000", len(all), err)
+	for _, path := range []string{"/schemas", "/subjects/user-value/versions/1/referencedby"} {
+		resp, err := http.Get(reg.URL() + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var items []json.RawMessage
+		err = json.NewDecoder(resp.Body).Decode(&items)
+		resp.Body.Close()
+		if err != nil || len(items) != 1000 {
+			t.Errorf("%s: got %d items and error %v, want 1000", path, len(items), err)
+		}
 	}
-	resp, err := http.Get(reg.URL() + "/subjects/user-value/versions/1/referencedby")
-	if err != nil {
-		t.Fatal(err)
+	references := func(ctx context.Context) ([]sr.SubjectSchema, error) {
+		return cl.SchemaReferences(ctx, "user-value", 1)
 	}
-	defer resp.Body.Close()
-	var ids []int
-	if err := json.NewDecoder(resp.Body).Decode(&ids); err != nil || len(ids) != 1000 {
-		t.Errorf("referencedby: got %d IDs and error %v, want 1000", len(ids), err)
+	for _, test := range []struct {
+		name   string
+		list   func(context.Context) ([]sr.SubjectSchema, error) // nil is AllSchemas
+		params []sr.Param
+		want   int
+	}{
+		{"no params", nil, nil, 1004},
+		{"subject prefix", nil, []sr.Param{sr.SubjectPrefix("ref-")}, 1001},
+		{"offset", nil, []sr.Param{sr.Offset(2)}, 1000},
+		{"limit", nil, []sr.Param{sr.Limit(5)}, 5},
+		{"raw limit", nil, []sr.Param{sr.RawParams(url.Values{"limit": {"5"}})}, 5},
+		{"references", references, nil, 1001},
+	} {
+		list := test.list
+		if list == nil {
+			list = cl.AllSchemas
+		}
+		if all, err := list(sr.WithParams(ctx, test.params...)); err != nil || len(all) != test.want {
+			t.Errorf("%s: got %d schemas and error %v, want %d", test.name, len(all), err, test.want)
+		}
 	}
 }
 

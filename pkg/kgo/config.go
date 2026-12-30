@@ -1474,7 +1474,8 @@ func ProducerOnDataLossDetected(fn func(string, int32)) ProducerOpt {
 }
 
 // ProducerLinger sets how long individual topic partitions will linger waiting
-// for more records before triggering a request to be built.
+// for more records before triggering a request to be built, overriding the
+// default of 10ms.
 //
 // If a produce request is triggered by any topic partition, all partitions
 // with a possible batch to be sent are used and all lingers are reset.
@@ -1668,7 +1669,8 @@ func FetchMaxPartitionBytes(b int32) ConsumerOpt {
 //
 // Negative values imply unlimited concurrent fetches (bounded by the number of
 // brokers in the cluster). A value of 0 means that a single fetch is allowed
-// only when you poll - there is no fetch buffering.
+// only while you poll. A fetch still in flight when your poll returns is
+// buffered for your next poll.
 func MaxConcurrentFetches(n int) ConsumerOpt {
 	return consumerOpt{func(cfg *cfg) { cfg.maxConcurrentFetches = n }}
 }
@@ -1678,10 +1680,10 @@ func MaxConcurrentFetches(n int) ConsumerOpt {
 // NewOffset().AtStart(), i.e., start processing a partition from the earliest
 // offset.
 //
-// If you use an exact or relative offsets and the offset ends up out of range,
-// the client chooses the nearest of either the log start offset or the log end
-// offset. For example, using At(3) when the partition starts at 8 results in
-// the partition being consumed from offset 8.
+// If you use an exact or relative offset and the offset ends up out of range,
+// by default, the client chooses the nearest of either the log start offset or
+// the log end offset. For example, using At(3) when the partition starts at 8
+// results in the partition being consumed from offset 8.
 //
 // For group consuming, you can use [Offset.AtCommitted] to prevent starting
 // consuming a partition in a group if the partition has no prior commits.
@@ -1737,10 +1739,12 @@ func ConsumeStartOffset(offset Offset) ConsumerOpt {
 // exists is one it never consumed.
 //
 // This option also decides how an OffsetOutOfRange error is handled for a
-// partition that has not consumed anything yet. This happens when a committed
-// or requested offset is no longer in the log, most often a consumer resuming
-// a commit that fell below the log start. In this case, a RewindOffset resumes
-// from the log start.
+// partition that has consumed nothing since it was assigned, or since a
+// SetOffsets. This happens when a committed or requested offset is not in the
+// log, most often a consumer resuming a commit that fell below the log start.
+// In this case, a RewindOffset resumes from the log start. If the client has
+// never consumed from the partition and the offset is past the log end with no
+// leader epoch, a RewindOffset resumes from the log end.
 //
 // The default resumes at the first record stamped one minute before the last
 // consumed record. The client cannot know exactly where to resume to avoid
@@ -2048,10 +2052,10 @@ func ShareMaxRecords(n int32) GroupOpt {
 // splitting batches if necessary.
 //
 // As a secondary effect, this option also flips the [MaxConcurrentFetches]
-// default from unbounded to 0 (one fetch per poll). Setting
-// [MaxConcurrentFetches] to a positive value re-enables pre-fetching;
-// note that the per-fetch limit still holds but in-flight concurrent
-// fetches can cumulatively return more.
+// default from unbounded to 0 (a single fetch, only while you poll).
+// Setting [MaxConcurrentFetches] to a positive value re-enables
+// pre-fetching; note that the per-fetch limit still holds but in-flight
+// concurrent fetches can cumulatively return more.
 //
 // This option only applies when using [ShareGroup].
 func ShareMaxRecordsStrict() GroupOpt {

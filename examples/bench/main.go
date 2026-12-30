@@ -38,7 +38,7 @@ var (
 	noIdempotency       = flag.Bool("disable-idempotency", false, "if true, disable idempotency (force 1 produce rps)")
 	noIdempotentMaxReqs = flag.Int("max-inflight-produce-per-broker", 5, "if idempotency is disabled, the number of produce requests to allow per broker")
 	acks                = flag.Int("acks", -1, "acks required; 0, -1, 1")
-	linger              = flag.Duration("linger", 0, "if non-zero, linger to use when producing")
+	linger              = flag.Duration("linger", 10*time.Millisecond, "linger to use when producing")
 	batchMaxBytes       = flag.Int("batch-max-bytes", 1000000, "the maximum batch size to allow per-partition (must be less than Kafka's max.message.bytes, producing)")
 
 	batchRecs = flag.Int("batch-recs", 1, "number of records to create before produce calls")
@@ -150,9 +150,7 @@ func main() {
 		die("unrecognized log level %s", *logLevel)
 	}
 
-	if *linger != 0 {
-		opts = append(opts, kgo.ProducerLinger(*linger))
-	}
+	opts = append(opts, kgo.ProducerLinger(*linger))
 	switch strings.ToLower(*compression) {
 	case "", "none":
 		opts = append(opts, kgo.ProducerBatchCompression(kgo.NoCompression()))

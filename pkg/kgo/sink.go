@@ -129,8 +129,13 @@ func (s *sink) createReq(id int64, epoch int16, br *broker) (*produceRequest, *k
 		// With batches inflight, we stage nothing more if a seq reset
 		// is pending (it applies only to the first batch), if they went
 		// to another broker, or if our last response was an error.
+		//
+		// With ManualFlushing, this drain loop can still be running
+		// after its Flush returns, and must not send what you produce
+		// before your next Flush.
 		if recBuf.failing ||
 			recBuf.merging ||
+			!s.cl.canDrain() ||
 			len(recBuf.batches) == recBuf.batchDrainIdx ||
 			recBuf.inflightOnSink != nil && recBuf.inflightOnSink != s ||
 			recBuf.inflight != 0 && (recBuf.needSeqReset || recBuf.inflightOnBroker != br || !recBuf.okOnSink) {
@@ -247,7 +252,7 @@ func (t *txnReqBuilder) add(rb *recBuf) {
 }
 
 func (s *sink) maybeDrain() {
-	if s.cl.cfg.manualFlushing && s.cl.producer.flushing.Load() == 0 {
+	if !s.cl.canDrain() {
 		return
 	}
 	if s.drainState.maybeBegin() {
@@ -1554,15 +1559,13 @@ func (s *sink) handleRetryBatches(
 	}
 }
 
-// addRecBuf adds a new record buffer to be drained to a sink and clears the
-// buffer's failing state.
+// addRecBuf adds a new record buffer to be drained to a sink. The caller must
+// call clearFailing after.
 func (s *sink) addRecBuf(add *recBuf) {
 	s.recBufsMu.Lock()
 	add.recBufsIdx = len(s.recBufs)
 	s.recBufs = append(s.recBufs, add)
 	s.recBufsMu.Unlock()
-
-	add.clearFailing()
 }
 
 func (s *sink) empty() bool {
@@ -1710,9 +1713,9 @@ type recBuf struct {
 	// This is read while buffering and modified in a few places.
 	batchDrainIdx int
 
-	// If we fail with UNKNOWN_TOPIC_OR_PARTITION, we bump this and fail
-	// all records once this exceeds the config's unknown topic fail limit.
-	// If we ever see a different error (or no error), this is reset.
+	// If we fail with an unknown topic error, we bump this and fail all
+	// records once this exceeds the config's unknown topic fail limit.
+	// Only a successful produce resets this.
 	unknownFailures int64
 
 	// lingering is a timer that avoids starting maybeDrain until expiry,
@@ -1731,14 +1734,16 @@ type recBuf struct {
 
 	// failing is set when we encounter a temporary partition error during
 	// producing, such as UnknownTopicOrPartition (signifying the partition
-	// moved to a different broker).
+	// moved to a different broker). A new buffer starts with this set, so
+	// that nothing is sent until the records that waited for the topic to
+	// load are buffered.
 	//
 	// It is always cleared on metadata update.
 	failing bool
 
 	// abandoned is set once the buffer is done for good: the topic was
 	// purged, or it was deleted and recreated. Anything buffered after
-	// it is set fails with it at once.
+	// it is set fails with it immediately.
 	abandoned error
 }
 
@@ -2014,11 +2019,12 @@ func (recBuf *recBuf) failAllRecords(err error) {
 	}
 }
 
-// clearFailing clears a buffer's failing state if it is failing.
+// clearFailing clears a buffer's failing state and drains the buffer if it has
+// anything to send.
 //
-// This is called when a buffer is added to a sink (to clear a failing state
-// from migrating buffers between sinks) or when a metadata update sees the
-// sink is still on the same source.
+// This is called once a new buffer has the records that waited for its topic,
+// after a buffer moves to another sink, and when a metadata update sees that a
+// buffer's sink did not change.
 func (recBuf *recBuf) clearFailing() {
 	recBuf.mu.Lock()
 	defer recBuf.mu.Unlock()

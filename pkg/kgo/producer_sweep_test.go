@@ -725,6 +725,7 @@ func TestFatalMetadataErrFailsRecords(t *testing.T) {
 					sns:    sinkAndSource{sink: cl.newSink(1)},
 				}.newPartition(cl, partitionKindProduce)
 				tp.records.sink.addRecBuf(tp.records)
+				tp.records.clearFailing()
 				p := &cl.producer
 				p.topics.storeTopics([]string{"K"})
 				p.topics.load()["K"].v.Store(&topicPartitionsData{

@@ -38,6 +38,7 @@ func TestSchemaRegistryAPI(t *testing.T) {
 		},
 	}
 	dummyAuthToken := "foobar"
+	versions := []SubjectSchema{{Version: 1}, {Version: 2}, {Version: 3}, {Version: 4}, {Version: 5}}
 	ts := httptest.NewServer(
 		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.Header.Get("Authorization") != dummyAuthToken {
@@ -113,6 +114,16 @@ func TestSchemaRegistryAPI(t *testing.T) {
 				output = dummySchemaWithRef
 			case "/schemas":
 				output = []SubjectSchema{dummySchema, dummySchemaWithRef}
+			case "/contexts/.short/schemas": // a limit of 2
+				offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+				output = versions[min(offset, 5):min(offset+2, 5)]
+			case "/contexts/.changing/schemas": // ignores paging; version 1 is deleted and 5 is registered after the first request
+				output = versions[:4]
+				if r.URL.Query().Has("offset") {
+					output = versions[1:]
+				}
+			case "/contexts/.empty/schemas":
+				output = []SubjectSchema{}
 			case "/schemas/ids/1":
 				output = dummySchema
 			case "/schemas/ids/1/schema":
@@ -192,8 +203,18 @@ func TestSchemaRegistryAPI(t *testing.T) {
 		t.Fatalf("unable to create client: %s", err)
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
+	// Most paths here ignore paging. If AllSchemas or SchemaReferences
+	// requests pages forever, this timeout ends the test.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	t.Cleanup(cancel)
+
+	allVersions := func(registry string) (versions string, err error) {
+		ss, err := c.AllSchemas(InContext(ctx, registry))
+		for _, s := range ss {
+			versions += strconv.Itoa(s.Version)
+		}
+		return versions, err
+	}
 
 	// notSent reports whether err is an error from the client itself: the
 	// test server answers a path it does not know with a ResponseError.
@@ -252,6 +273,21 @@ func TestSchemaRegistryAPI(t *testing.T) {
 			name:     "get all schemas",
 			fn:       func() (any, error) { return c.AllSchemas(ctx) },
 			expected: `[{"subject":"foo","version":1,"id":1,"guid":"11111111-2222-4333-8444-555555555555","schema":"{\"name\":\"foo\", \"type\": \"record\", \"fields\":[{\"name\":\"str\", \"type\": \"string\"}]}"},{"subject":"bar","version":1,"id":2,"guid":"aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee","schema":"{\"name\":\"bar\",  \"type\": \"record\", \"fields\":[{\"name\":\"data\", \"type\": \"foo\"}]}}","references":[{"name":"foo","subject":"foo","version":1}]}]`,
+		},
+		{
+			name:     "get all schemas from a registry with a limit of 2",
+			fn:       func() (any, error) { return allVersions(".short") },
+			expected: `"12345"`,
+		},
+		{
+			name:     "get all schemas from a registry that does not page, while schemas change",
+			fn:       func() (any, error) { return allVersions(".changing") },
+			expected: `"12345"`,
+		},
+		{
+			name:     "get all schemas from an empty registry",
+			fn:       func() (any, error) { return c.AllSchemas(InContext(ctx, ".empty")) },
+			expected: `[]`,
 		},
 		{
 			name:     "get all schemas for subject",

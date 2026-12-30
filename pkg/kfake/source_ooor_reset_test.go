@@ -185,14 +185,14 @@ func TestOutOfRangeBelowStart(t *testing.T) {
 	}
 }
 
-// TestOutOfRangeNothingConsumed seeks a partition we have never consumed past
-// the log end and requires ConsumeResetOffset to decide what happens, which is
-// what it has always meant there. The default rewinds from the last record
-// consumed, and there is none, so it resumes at the log start. A start offset
-// set alone does not reach here, so AtEnd resolves to the log start too.
-// NoResetOffset surfaces the error rather than resolving,
-// whether set as the reset offset or carried from the start offset, which is
-// what a group consumer using AtCommitted as its start offset relies on.
+// TestOutOfRangeNothingConsumed seeks a partition past the log end and requires
+// ConsumeResetOffset to decide where we resume. The default rewinds from the
+// last record consumed since the seek. There is none, so it resumes at the log
+// end, the nearest boundary, or at the log start if the offset has an epoch or
+// if we consumed from the partition before the seek. NoResetOffset surfaces the
+// error rather than resolving, whether set as the reset offset or carried from
+// the start offset, which is what a group consumer using AtCommitted as its
+// start offset relies on.
 func TestOutOfRangeNothingConsumed(t *testing.T) {
 	t.Parallel()
 
@@ -202,14 +202,19 @@ func TestOutOfRangeNothingConsumed(t *testing.T) {
 	)
 
 	for _, test := range []struct {
-		name string
-		opt  kgo.Opt
-		want int64 // -1: the seek errors rather than resolving
+		name   string
+		opt    kgo.Opt
+		want   int64 // -1: the seek errors rather than resolving
+		set    bool  // consume the log, and then seek with SetOffsets
+		refuse bool  // answer every fetch with OFFSET_OUT_OF_RANGE
 	}{
-		{name: "default rewind", want: 0},
-		{name: "start offset at end", opt: kgo.ConsumeStartOffset(kgo.NewOffset().AtEnd()), want: 0},
+		{name: "default rewind", want: nrecs},
+		{name: "SetOffsets after consuming", opt: kgo.ConsumePartitions(map[string]map[int32]kgo.Offset{topic: {0: kgo.NewOffset().At(0)}}), want: 0, set: true},
+		{name: "reset offset at start", opt: kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()), want: 0},
+		{name: "epoch unknown to the broker", opt: kgo.ConsumePartitions(map[string]map[int32]kgo.Offset{topic: {0: kgo.NewOffset().At(500).WithEpoch(9)}}), want: 0},
 		{name: "reset offset none", opt: kgo.ConsumeResetOffset(kgo.NoResetOffset()), want: -1},
 		{name: "start offset none", opt: kgo.ConsumeStartOffset(kgo.NoResetOffset()), want: -1},
+		{name: "every fetch refused", want: -1, refuse: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
@@ -218,6 +223,9 @@ func TestOutOfRangeNothingConsumed(t *testing.T) {
 			// An hour old.
 			produceSpaced(t, c, topic, nrecs, time.Now().Add(-time.Hour), time.Second)
 			listed := c.Fault(Fault{Keys: []kmsg.Key{kmsg.ListOffsets}, Observe: true, Count: -1})
+			if test.refuse {
+				c.Fault(Fault{Keys: []kmsg.Key{kmsg.Fetch}, Err: kerr.OffsetOutOfRange, Count: -1})
+			}
 
 			opts := []kgo.Opt{
 				kgo.ConsumePartitions(map[string]map[int32]kgo.Offset{topic: {0: kgo.NewOffset().At(500)}}),
@@ -240,9 +248,14 @@ func TestOutOfRangeNothingConsumed(t *testing.T) {
 				return
 			}
 
-			// The reset lists the log before it resumes. Producing
-			// after that list lands past the end it saw, so the at
-			// end row has a record to read.
+			if test.set {
+				consumeN(t, cl, nrecs, 8*time.Second)
+				cl.SetOffsets(map[string]map[int32]kgo.EpochOffset{topic: {0: {Epoch: -1, Offset: 500}}})
+			}
+
+			// The reset lists the log before it resumes. We produce after
+			// that list, past the end it saw, so that a row that resumes
+			// at the end has a record to read.
 			waitHits(t, listed, 1, "the reset never listed offsets")
 			produceN(t, c, topic, 1)
 			if got := consumeN(t, cl, 1, 8*time.Second); got[0].Offset != test.want {
@@ -423,7 +436,8 @@ func TestOutOfRangeInRangeNeverSkipsForward(t *testing.T) {
 // before it, record 4. Set only as the reset offset, the lookback becomes the
 // start offset too. Below ListOffsets v7 the client looks back from the
 // current time instead, which a moment after producing falls between records
-// 4 and 5.
+// 4 and 5. The last row consumes records from before 1970 with a negative
+// AfterMilli instead, which must start at the log start.
 func TestLookbackStartOffset(t *testing.T) {
 	t.Parallel()
 
@@ -439,17 +453,24 @@ func TestLookbackStartOffset(t *testing.T) {
 		name string
 		opts []kgo.Opt
 		want int
+
+		before1970 bool
 	}{
 		{name: "start offset", opts: []kgo.Opt{kgo.ConsumeStartOffset(kgo.LookbackOffset(5 * time.Minute))}, want: 4},
 		{name: "reset offset alone", opts: []kgo.Opt{kgo.ConsumeResetOffset(kgo.LookbackOffset(5 * time.Minute))}, want: 4},
 		{name: "relative and epoch ignored", opts: []kgo.Opt{kgo.ConsumeStartOffset(kgo.LookbackOffset(5 * time.Minute).Relative(-2).WithEpoch(3))}, want: 4},
 		{name: "below ListOffsets v7", opts: []kgo.Opt{kgo.ConsumeStartOffset(kgo.LookbackOffset(5 * time.Minute)), kgo.MaxVersions(v6)}, want: 5},
+		{name: "after milli -1", opts: []kgo.Opt{kgo.ConsumeStartOffset(kgo.NewOffset().AfterMilli(-1))}, want: 0, before1970: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 
 			c := newCluster(t, NumBrokers(1), SeedTopics(1, topic))
-			produceSpaced(t, c, topic, nrecs, time.Now().Add(-10*time.Minute+30*time.Second), time.Minute)
+			first := time.Now().Add(-10*time.Minute + 30*time.Second)
+			if test.before1970 {
+				first = time.UnixMilli(0).Add(-time.Hour)
+			}
+			produceSpaced(t, c, topic, nrecs, first, time.Minute)
 
 			cl := newPlainClient(t, c, append([]kgo.Opt{kgo.ConsumeTopics(topic), kgo.FetchMaxWait(100 * time.Millisecond)}, test.opts...)...)
 			got := consumeN(t, cl, nrecs-test.want, 8*time.Second)

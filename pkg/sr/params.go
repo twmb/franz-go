@@ -40,12 +40,16 @@ func WithParams(ctx context.Context, p ...Param) context.Context {
 }
 
 func (cl *Client) applyParams(ctx context.Context, req *http.Request) {
+	cl.params(ctx).apply(req)
+}
+
+func (cl *Client) params(ctx context.Context) Param {
 	p := cl.defParams
 	user, ok := ctx.Value(&paramsKey).(Param)
 	if ok {
 		p = mergeParams(p, user)
 	}
-	p.apply(req)
+	return p
 }
 
 func (p Param) apply(req *http.Request) {

@@ -485,13 +485,17 @@ func (cl *Client) ListCommittedOffsets(ctx context.Context, topics ...string) (L
 // returned from this function also include the timestamp of the offset. If no
 // topics are specified, all topics except internal topics are listed. If a
 // partition has no offsets after the requested millisecond, the offset will be
-// the current end offset.
+// the current end offset. A negative millisecond, a time before 1970, lists the
+// start offsets, without timestamps.
 //
 // If any topics being listed do not exist, a special -1 partition is added
 // to the response with the expected error code kerr.UnknownTopicOrPartition.
 //
 // This may return *ShardErrors.
 func (cl *Client) ListOffsetsAfterMilli(ctx context.Context, millisecond int64, topics ...string) (ListedOffsets, error) {
+	if millisecond < 0 { // ListOffsets reserves negative timestamps, such as -1 for the end
+		millisecond = -2 // the log start
+	}
 	return cl.listOffsets(ctx, 0, millisecond, topics)
 }
 

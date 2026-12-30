@@ -1474,7 +1474,10 @@ func (cl *Client) unlingerDueToMaxRecsBuffered() {
 // Flush hangs waiting for all buffered records to be flushed, stopping all
 // lingers if necessary.
 //
-// If the context finishes (Done), this returns the context's error.
+// If the context finishes (Done), this returns the context's error. With
+// ManualFlushing, this also stops the flush: records that are not yet in a
+// request stay buffered until you call Flush again. The error does not say
+// which records were produced; each record's promise does.
 //
 // This function is safe to call multiple times concurrently, and safe to call
 // concurrent with AbortBufferedRecords.
@@ -1525,6 +1528,11 @@ func (cl *Client) Flush(ctx context.Context) error {
 		p.c.Broadcast()
 		return ctx.Err()
 	}
+}
+
+// Returns whether we can send: ManualFlushing requires a running Flush.
+func (cl *Client) canDrain() bool {
+	return !cl.cfg.manualFlushing || cl.producer.flushing.Load() > 0
 }
 
 // Bumps the tries for all buffered records in the client.

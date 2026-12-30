@@ -90,10 +90,13 @@ To see more documentation about transactions and EOS, see the
 
 ### Latency
 
-Producer latency can be modified by adding a linger. By default, there is no
-linger and records are sent as soon as they are published. In a high throughput
-scenario, this is fine and will not lead to single-record batches, but in a low
-throughput scenario it may be worth it to add lingering.
+Producer latency can be modified by changing the linger. By default, the client
+waits up to 10ms for more records to a partition before it sends the records it
+has. You can use
+[`ProducerLinger(0)`](https://pkg.go.dev/github.com/twmb/franz-go/pkg/kgo#ProducerLinger)
+to send records as soon as they are produced. In a high throughput scenario,
+this is fine and will not lead to single-record batches, but in a low throughput
+scenario it may be worth it to keep lingering.
 
 As well, it is possible to completely disable auto-flushing and instead only
 have manual flushes with the
