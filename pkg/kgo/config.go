@@ -1571,7 +1571,7 @@ func TransactionalID(id string) ProducerOpt {
 	return producerOpt{func(cfg *cfg) { cfg.txnID = &id }}
 }
 
-// TransactionTimeout sets the allowed for a transaction, overriding the
+// TransactionTimeout sets the allowed time for a transaction, overriding the
 // default 40s. It is a good idea to keep this less than a group's session
 // timeout, so that a group member will always be alive for the duration of a
 // transaction even if connectivity dies. This helps prevent a transaction
@@ -2129,7 +2129,7 @@ func SessionTimeout(timeout time.Duration) GroupOpt {
 	return groupOpt{func(cfg *cfg) { cfg.sessionTimeout = timeout }}
 }
 
-// RebalanceTimeout sets how long group members are allowed to take when a a
+// RebalanceTimeout sets how long group members are allowed to take when a
 // rebalance has begun, overriding the default 60,000ms. This timeout is how
 // long all members are allowed to complete work and commit offsets, minus the
 // time it took to detect the rebalance (from a heartbeat).
@@ -2280,8 +2280,9 @@ func OnPartitionsAssigned(onAssigned func(context.Context, *Client, map[string][
 // that once the callback has completed any subsequent polls will not return
 // records for the revoked partitions.
 //
-// This function is called if a "fatal" group error is encountered and you have
-// not set [OnPartitionsLost]. See OnPartitionsLost for more details.
+// This function is not called on "fatal" group errors; use [OnPartitionsLost]
+// for those. A [GroupTransactSession] does call this function on fatal errors
+// if you have not set OnPartitionsLost.
 //
 // Do not call Close or LeaveGroup synchronously from within this callback;
 // see the warning on [OnPartitionsAssigned].

@@ -385,9 +385,8 @@ func (c *consumer) initGroup() {
 		if g.cfg.onRevoked == nil {
 			g.cfg.onRevoked = g.defaultRevoke
 		}
-		// For onLost, we do not want to commit in onLost, so we
-		// explicitly set onLost to an empty function to avoid the
-		// fallback to onRevoked.
+		// The default onLost does not commit, because a commit is
+		// unlikely to succeed once partitions are lost.
 		if g.cfg.onLost == nil {
 			g.cfg.onLost = func(context.Context, *Client, map[string][]int32) {}
 		}

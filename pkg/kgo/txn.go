@@ -102,9 +102,9 @@ func NewGroupTransactSession(opts ...Opt) (*GroupTransactSession, error) {
 			s.failMu.Lock()
 			defer s.failMu.Unlock()
 			if cl.consumer.g.cooperative.Load() && len(rev) == 0 && !s.revoked {
-				cl.cfg.logger.Log(LogLevelInfo, "transact session in on_revoke with nothing to revoke; allowing next commit")
+				cl.cfg.logger.Log(LogLevelInfo, "transact session in on_revoke with nothing to revoke")
 			} else if !s.revoked {
-				cl.cfg.logger.Log(LogLevelInfo, "transact session in on_revoke; aborting next commit if we are currently in a transaction")
+				cl.cfg.logger.Log(LogLevelInfo, "transact session in on_revoke; the next End will abort")
 				s.revoked = true
 				close(s.revokedCh)
 			}
@@ -119,7 +119,7 @@ func NewGroupTransactSession(opts ...Opt) (*GroupTransactSession, error) {
 			s.failMu.Lock()
 			defer s.failMu.Unlock()
 			if !s.lost {
-				cl.cfg.logger.Log(LogLevelInfo, "transact session in on_lost; aborting next commit if we are currently in a transaction")
+				cl.cfg.logger.Log(LogLevelInfo, "transact session in on_lost; the next End will abort")
 				s.lost = true
 				close(s.lostCh)
 			}
@@ -224,9 +224,9 @@ func (s *GroupTransactSession) failed() bool {
 }
 
 // End ends a transaction, committing if commit is true, if the group did not
-// rebalance since the transaction began, and if committing offsets is
-// successful. If any of these conditions are false, this aborts. This flushes
-// or aborts depending on `commit`.
+// rebalance since the last End (or since the client was created), and if
+// committing offsets is successful. If any of these conditions are false, this
+// aborts. This flushes or aborts depending on `commit`.
 //
 // End returns whether the transaction committed, and any error. No error End
 // returns is retryable. Either the transactional ID is in a failed state, or
