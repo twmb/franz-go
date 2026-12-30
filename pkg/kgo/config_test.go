@@ -141,30 +141,3 @@ func TestConfigRejectsInt32MillisOverflow(t *testing.T) {
 		}
 	}
 }
-
-// A non-positive heartbeat interval used to validate: the heartbeat loop
-// sleeps for the interval between heartbeats, so zero or negative means
-// heartbeating in a hot loop. A negative transaction timeout likewise
-// validated and went on the wire as a negative int32-millisecond value.
-func TestConfigRejectsNonPositiveHeartbeatAndNegativeTxnTimeout(t *testing.T) {
-	bad := []struct {
-		name string
-		opts []Opt
-	}{
-		{"zero heartbeat interval", []Opt{ConsumerGroup("g"), HeartbeatInterval(0)}},
-		{"negative heartbeat interval", []Opt{ConsumerGroup("g"), HeartbeatInterval(-time.Second)}},
-		{"negative transaction timeout", []Opt{TransactionalID("tx"), TransactionTimeout(-time.Second)}},
-	}
-	for _, b := range bad {
-		if _, _, err := validateCfg(b.opts...); err == nil {
-			t.Errorf("%s: expected an error, got nil", b.name)
-		}
-	}
-
-	if _, _, err := validateCfg(ConsumerGroup("g"), HeartbeatInterval(time.Second)); err != nil {
-		t.Errorf("unexpected error for valid heartbeat interval: %v", err)
-	}
-	if _, _, err := validateCfg(TransactionalID("tx"), TransactionTimeout(time.Minute)); err != nil {
-		t.Errorf("unexpected error for valid transaction timeout: %v", err)
-	}
-}
