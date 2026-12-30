@@ -1054,6 +1054,50 @@ func TestPreferredReplicaFallsBackToLeader(t *testing.T) {
 	}
 }
 
+// Many rebalances can happen before a GroupTransactSession's next End. Ensure
+// the user's callbacks run for each rebalance, and that End still aborts.
+func TestIssue1682(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, NumBrokers(1), SeedTopics(1, "in", "out"))
+	assigned := make(chan struct{}, 10)
+	var revoked, lost atomic.Int32
+	s, err := kgo.NewGroupTransactSession(
+		kgo.SeedBrokers(c.ListenAddrs()...),
+		kgo.ConsumerGroup("g"),
+		kgo.ConsumeTopics("in"),
+		kgo.TransactionalID("txn"),
+		kgo.Balancers(kgo.RangeBalancer()), // eager: every rebalance revokes
+		kgo.HeartbeatInterval(10*time.Millisecond),
+		kgo.RetryBackoffFn(func(int) time.Duration { return 10 * time.Millisecond }),
+		kgo.OnPartitionsAssigned(func(context.Context, *kgo.Client, map[string][]int32) { assigned <- struct{}{} }),
+		kgo.OnPartitionsRevoked(func(context.Context, *kgo.Client, map[string][]int32) { revoked.Add(1) }),
+		kgo.OnPartitionsLost(func(context.Context, *kgo.Client, map[string][]int32) { lost.Add(1) }),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	waitCh(t, assigned, "the session never joined")
+	for range 2 {
+		s.Client().ForceRebalance()
+		waitCh(t, assigned, "the session never rejoined after a rebalance")
+	}
+	if err := s.Begin(); err != nil {
+		t.Fatal(err)
+	}
+	produceSync(t, s.Client(), &kgo.Record{Topic: "out", Value: []byte("v")})
+	if committed, err := s.End(t.Context(), kgo.TryCommit); committed || err != nil {
+		t.Errorf("End after a revoke = %v, %v, want false, nil", committed, err)
+	}
+	c.Fault(Fault{Keys: []kmsg.Key{kmsg.Heartbeat}, Err: kerr.IllegalGeneration, Count: 2})
+	for range 2 {
+		waitCh(t, assigned, "the session never rejoined after a failed heartbeat")
+	}
+	if r, l := revoked.Load(), lost.Load(); r != 2 || l != 2 {
+		t.Errorf("got %d revokes and %d losses, want 2 and 2", r, l)
+	}
+}
+
 // Ensure GroupTransactSession.End returns, before AllowRebalance, while a
 // rebalance blocked by BlockRebalanceOnPoll waits.
 func TestTransactSessionEndWhileRebalanceBlocked(t *testing.T) {
