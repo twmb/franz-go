@@ -1,6 +1,8 @@
 package kotel
 
 import (
+	"slices"
+
 	"github.com/twmb/franz-go/pkg/kgo"
 )
 
@@ -26,8 +28,23 @@ func (c RecordCarrier) Get(key string) string {
 	return ""
 }
 
-// Set sets a header.
+// Set copies the Headers slice and sets the header in the copy, because
+// records can share one slice.
 func (c RecordCarrier) Set(key, val string) {
+	c.record.Headers = copyHeaders(c.record.Headers)
+	ownedCarrier{c}.Set(key, val)
+}
+
+// Returns a copy of hs with room to add a header.
+func copyHeaders(hs []kgo.RecordHeader) []kgo.RecordHeader {
+	return slices.Grow(slices.Clip(hs), 1)
+}
+
+// A RecordCarrier for a record that shares its Headers slice with no other
+// record, so Set writes into the slice.
+type ownedCarrier struct{ RecordCarrier }
+
+func (c ownedCarrier) Set(key, val string) {
 	// Check if key already exists.
 	for i, h := range c.record.Headers {
 		if h.Key == key {

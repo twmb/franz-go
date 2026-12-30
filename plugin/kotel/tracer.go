@@ -269,8 +269,10 @@ func (t *Tracer) OnProduceRecordBuffered(r *kgo.Record) {
 	if t.deferAttrs && span.IsRecording() {
 		span.SetAttributes(t.publishAttrs(r)...)
 	}
-	// Inject the span context into the record.
-	t.propagators.Inject(ctx, NewRecordCarrier(r))
+	// Inject the span context into the record. Records can share one Headers
+	// slice, so we copy the slice once and then write into our copy.
+	r.Headers = copyHeaders(r.Headers)
+	t.propagators.Inject(ctx, ownedCarrier{NewRecordCarrier(r)})
 	// Update the record context.
 	r.Context = ctx
 }
