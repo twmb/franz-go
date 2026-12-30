@@ -117,7 +117,7 @@ func (se *ShardErrors) into() error {
 	return se
 }
 
-// Merges two shard errors; the input errors should come from the same request.
+// Merges the errors of two listings of the same partitions.
 func mergeShardErrs(e1, e2 error) error {
 	if e1 == nil {
 		return e2
@@ -125,10 +125,8 @@ func mergeShardErrs(e1, e2 error) error {
 	if e2 == nil {
 		return e1
 	}
-	// A non-ShardErrors error (e.g. *AuthError from a first round) must
-	// win, not vanish: returning e2 here previously dropped a round-one
-	// auth error whenever a rerequest round followed with no error of
-	// its own, reporting partial results as clean.
+	// An error that is not a *ShardErrors, such as an *AuthError, fails
+	// the whole listing, so we return that error alone.
 	se1, ok := errors.AsType[*ShardErrors](e1)
 	if !ok {
 		return e1

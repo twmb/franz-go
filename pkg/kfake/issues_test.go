@@ -759,6 +759,28 @@ func TestIssueTimestampInclusivity(t *testing.T) {
 			)
 		}
 	}
+
+	// A matching record can arrive between the two listings. The answer
+	// must not be past that record.
+	var lists int
+	prod := newPlainClient(t, c)
+	c.ControlKey(int16(kmsg.ListOffsets), func(kmsg.Request) (kmsg.Response, error, bool) {
+		c.KeepControl()
+		lists++
+		if lists == 2 {
+			c.SleepControl(func() {
+				produceSync(t, prod, &kgo.Record{Topic: testTopic, Timestamp: time.UnixMilli(12_000)})
+			})
+		}
+		return nil, nil, false
+	})
+	offsets, err := adm.ListOffsetsAfterMilli(ctx, 11_000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if o, _ := offsets.Lookup(testTopic, 0); lists != 2 || o.Offset != 15 {
+		t.Errorf("got %d listings and offset %d, want 2 listings and offset 15", lists, o.Offset)
+	}
 }
 
 func TestIssue1142(t *testing.T) {

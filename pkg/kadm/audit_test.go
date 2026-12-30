@@ -133,9 +133,8 @@ func TestShardErrEachBrokerRecordsResponseErrors(t *testing.T) {
 	}
 }
 
-// mergeShardErrs must not lose a non-ShardErrors error: a first-round
-// AuthError followed by an error-free rerequest round previously merged to
-// nil, reporting partial results as clean.
+// mergeShardErrs must return an error if either input is an error:
+// ListOffsetsAfterMilli would otherwise report partial results as clean.
 func TestMergeShardErrs(t *testing.T) {
 	ae := &AuthError{Err: kerr.GroupAuthorizationFailed}
 	if got := mergeShardErrs(ae, nil); got != error(ae) {
