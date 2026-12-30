@@ -5,9 +5,12 @@ import (
 	"compress/gzip"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"hash/crc32"
+	"math/rand/v2"
 	"runtime"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/twmb/franz-go/pkg/kbin"
@@ -322,6 +325,193 @@ func TestCorruptBatches(t *testing.T) {
 					len(fp.Records), next, fp.Err, tc.records, tc.next, tc.skipTo)
 			}
 		})
+	}
+}
+
+// TestShareUndecodedOffsets gives random batches, some of them corrupt, to a
+// share group that acquired random offsets of them. We must deliver or ack each
+// acquired offset exactly once, and stop only if we acquired something that we
+// can neither decode nor skip.
+func TestShareUndecodedOffsets(t *testing.T) {
+	t.Parallel()
+
+	cl, err := NewClient(SeedBrokers("127.0.0.1:1"), ShareGroup("g"), MaxDecompressBatchBytes(1<<10))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cl.Close()
+	s := cl.newSource(0)
+
+	var big bytes.Buffer
+	gz := gzip.NewWriter(&big)
+	gz.Write(make([]byte, 2<<10))
+	gz.Close()
+
+	var sawEnd bool // if any error said to skip more than one offset of a corrupt batch
+	const delivered, gap, undecoded = 100, 0, 101
+	for seed := range uint64(5000) {
+		rng := rand.New(rand.NewPCG(seed, 0))
+		var (
+			set     []byte
+			want    []int  // by offset
+			limit   []int  // by offset, the most that an error can say to skip to
+			good    []byte // a batch from before what we are at
+			lastBad bool
+			behind  bool // we ended with an earlier batch after a corrupt one
+			lost    bool // a length is too short, so we cannot find the batches after it
+		)
+		for range rng.IntN(6) {
+			kind, start := rng.IntN(11), len(want)
+			if behind && kind == 1 {
+				kind = 2 // after an earlier batch, we release an empty one: as good as a gap
+			}
+			bad := kind > 3
+			for range rng.IntN(3) { // offsets that no batch has: next to a corrupt batch, we cannot know that
+				if want = append(want, gap); lastBad || bad && kind != 4 {
+					want[len(want)-1] = undecoded
+				}
+			}
+			base := int64(len(want))
+			for len(limit) < start { // the last batch: an error cannot skip any of this one
+				limit = append(limit, int(base))
+			}
+			var batch []byte
+			switch kind {
+			case 0: // compressed v1 set, which has the offset of its last message
+				batch = wrapLegacySet(1, base+2, encodeLegacyMsg(1, 0, 0, 0, []byte("a")), encodeLegacyMsg(1, 2, 0, 0, []byte("b")))
+				want = append(want, delivered, gap, delivered)
+			case 1: // compacted to nothing
+				batch = encodeV2Batch(base, 1, 0, nil)
+				want = append(want, gap, gap)
+			default: // two records, and the last offset is compacted
+				recs := slices.Concat((&kmsg.Record{Length: 6}).AppendTo(nil), (&kmsg.Record{Length: 6, OffsetDelta: 1}).AppendTo(nil))
+				switch kind {
+				case 4:
+					recs = recs[:7] // the second record is missing
+				case 9:
+					recs = big.Bytes()
+				}
+				batch = encodeV2Batch(base, 2, 2, recs)
+				want = append(want, delivered, delivered, gap)
+			}
+			switch kind {
+			case 4:
+				copy(want[base+1:], []int{undecoded, undecoded})
+			case 5, 9: // does not decompress, or is over the limit
+				batch[22] = 1
+				binary.BigEndian.PutUint32(batch[17:], crc32.Checksum(batch[21:], crc32.MakeTable(crc32.Castagnoli)))
+			case 6: // bad crc, and the header says that the batch ends much later
+				batch[25]++
+			case 7: // unknown magic
+				batch[16] = 9
+			case 8: // the length does not match
+				batch = append(batch, 0)
+				binary.BigEndian.PutUint32(batch[8:], uint32(len(batch)-12))
+			case 10: // the length is too short
+				binary.BigEndian.PutUint32(batch[8:], uint32(rng.IntN(len(batch)-12)))
+			}
+			if kind > 4 {
+				copy(want[base:], []int{undecoded, undecoded, undecoded})
+			}
+			for i := start; lost && i < len(want); i++ {
+				want[i] = undecoded
+			}
+			lost = lost || kind == 10
+			set, lastBad, behind = append(set, batch...), lost || bad && kind != 9, false // we know where a batch over the limit ends
+			if kind == 3 {
+				set, good = append(set, batch...), batch // a repeated batch
+			} else if bad && lastBad && !lost && good != nil && rng.IntN(2) == 0 {
+				set, behind = append(set, good...), true
+			}
+		}
+		if len(set) > 0 && rng.IntN(4) == 0 { // the broker cut off one more batch, and we acquire nothing from there on
+			set = append(set, encodeV2Batch(int64(len(want)), 0, 1, nil)[:10+rng.IntN(40)]...)
+		} else {
+			for range rng.IntN(3) { // a hole after the last batch; with no batch at all, we have no records to go by
+				if want = append(want, gap); lastBad || len(set) == 0 {
+					want[len(want)-1] = undecoded
+				}
+			}
+		}
+		if len(want) == 0 {
+			continue
+		}
+		for len(limit) < len(want) {
+			limit = append(limit, len(want))
+		}
+
+		rp := kmsg.NewShareFetchResponseTopicPartition()
+		rp.Records = set
+		acquired := make([]bool, len(want))
+		for at := 0; at < len(want); {
+			n := min(1+rng.IntN(6), len(want)-at)
+			if rng.IntN(3) > 0 {
+				rp.AcquiredRecords = append(rp.AcquiredRecords, kmsg.ShareFetchResponseTopicPartitionAcquiredRecord{
+					FirstOffset: int64(at), LastOffset: int64(at + n - 1), DeliveryCount: 1,
+				})
+				for i := range n {
+					acquired[at+i] = true
+				}
+			}
+			at += n
+		}
+
+		cursor := &shareCursor{topic: "t"}
+		skipFrom, skipTo := rng.IntN(len(want)+1), rng.IntN(len(want)+1)
+		cursor.skipFrom.Store(int64(skipFrom))
+		cursor.skipTo.Store(int64(skipTo))
+		fp, acks := s.processSharePartition("t", cursor, 1, &rp, 0)
+
+		got := make([][]int, len(want))
+		for _, r := range fp.Records {
+			got[r.Offset] = append(got[r.Offset], delivered)
+		}
+		for _, a := range acks {
+			for o := a.firstOffset; o <= a.lastOffset; o++ {
+				got[o] = append(got[o], int(a.ackType))
+			}
+		}
+		stopAt := -1
+		for o, w := range want {
+			if w == undecoded && o >= skipFrom && o < skipTo {
+				w = int(AckReject)
+			} else if w == undecoded {
+				w = int(AckRelease)
+				if acquired[o] && stopAt < 0 {
+					stopAt = o
+				}
+			}
+			if acquired[o] && !slices.Equal(got[o], []int{w}) || !acquired[o] && len(got[o]) > 0 {
+				t.Fatalf("seed %d: offset %d, acquired %v: got %v, want %d", seed, o, acquired[o], got[o], w)
+			}
+		}
+		errs := Fetches(cl.consumer.fakeReadyForDraining).Errors()
+		cl.consumer.fakeReadyForDraining = nil
+		if stop := cursor.stopped.Load(); stop != (stopAt >= 0) || stop != (len(errs) == 1) || fp.Err != nil {
+			t.Fatalf("seed %d: stopped %v with errors %v, want a stop at %d", seed, stop, errs, stopAt)
+		}
+		if stopAt < 0 {
+			continue
+		}
+		var skip int
+		msg := errs[0].Err.Error()
+		_, after, _ := strings.Cut(msg, "use SetOffsets to skip to offset ")
+		if _, err := fmt.Sscanf(after, "%d", &skip); err != nil || strings.Contains(after, "SetOffsets") ||
+			cursor.skipFrom.Load() != int64(stopAt) || skip <= stopAt || skip > limit[stopAt] || want[skip-1] != undecoded ||
+			len(set) == 0 && slices.Contains(acquired[skip:], true) || // with no data, we skip all that we acquired
+			len(set) > 0 && strings.Contains(msg, "no complete batch") { // a cut-off batch is not why we stopped
+			t.Fatalf("seed %d: stopped from %d with error %q, want a stop at %d", seed, cursor.skipFrom.Load(), msg, stopAt)
+		}
+		sawEnd = sawEnd || len(set) > 0 && skip > stopAt+1 && strings.Contains(msg, "unable to decode the batch")
+		rp.Records = set // a new assignment, with no SetOffsets, tries everything again
+		_, acks = s.processSharePartition("t", cursor, 1, &rp, 0)
+		cl.consumer.fakeReadyForDraining = nil
+		if slices.ContainsFunc(acks, func(a shareAckRange) bool { return a.ackType == int8(AckReject) }) {
+			t.Fatalf("seed %d: rejected what SetOffsets did not skip after a stop at %d", seed, stopAt)
+		}
+	}
+	if !sawEnd {
+		t.Error("every error for a corrupt batch said to skip only one offset")
 	}
 }
 

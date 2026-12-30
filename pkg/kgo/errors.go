@@ -590,5 +590,9 @@ var errShareAckDeadline = errors.New("unable to acknowledge before the record's 
 // the right user response is to log and treat the ack as failed.
 var errBrokerOmittedAckPartition = errors.New("broker omitted partition from share fetch response that we sent acks for")
 
+// Returned from polls in a share group when the broker says that it acquired
+// records for us, but its response has no record data.
+var errShareNoRecords = errors.New("the broker acquired records for us, but returned no record data")
+
 func (e *errApiVersionsReset) Error() string { return e.err.Error() }
 func (e *errApiVersionsReset) Unwrap() error { return e.err }

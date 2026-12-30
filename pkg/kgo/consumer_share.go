@@ -3,9 +3,11 @@ package kgo
 import (
 	"cmp"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -121,6 +123,17 @@ type (
 
 		fetchFails atomic.Int32 // as cursor.fetchFails
 
+		// stopped is set when we acquire a batch that we cannot decode
+		// and that SetOffsets did not skip. We do not fetch the
+		// partition until SetOffsets or a new assignment clears
+		// `stopped`: each fetch of the batch uses one of the few
+		// deliveries that the broker allows. We reject what we cannot
+		// decode from skipFrom, where we stopped, up to skipTo, which
+		// SetOffsets sets.
+		stopped  atomic.Bool
+		skipFrom atomic.Int64
+		skipTo   atomic.Int64
+
 		cursorsIdx int
 
 		// assigned is true when the cursor's partition is currently
@@ -144,7 +157,7 @@ type (
 
 		ackMu       xsync.Mutex
 		pendingAcks []*shareAckState // user acks (r.Ack, finalizePreviousPoll, batchAckRecords)
-		pendingGaps []shareAckRange  // internal acks (gap acks, release-undeliverable)
+		pendingGaps []shareAckRange  // internal acks (gap acks, and acks of what we could not decode)
 		closed      bool             // set to reject user-side acks arriving after shutdown
 	}
 
@@ -174,9 +187,9 @@ type (
 	// shareAckRange is a contiguous offset range with a fixed ack
 	// type. Used for:
 	//   - wire format: merged ranges sent in ShareFetch/ShareAcknowledge
-	//   - internal acks: gap acks and release-undeliverable (cursor's
-	//     pendingGaps queue); these have no status pointer because
-	//     the user never saw the records
+	//   - internal acks: gap acks and acks of what we could not decode
+	//     (cursor's pendingGaps queue); these have no status pointer
+	//     because the user never saw the records
 	//
 	// source and sessionGen are used by the staleness filter to
 	// drop acks the broker would reject (session reset or cursor
@@ -1321,9 +1334,11 @@ func (sc *shareConsumer) assignPartitions(assignments map[string][]int32) {
 				continue
 			}
 			cursor := td.partitions[p].shareCursor
-			if cursor.assigned.Swap(true) {
+			if cursor.assigned.Load() {
 				continue // already active from a prior pass
 			}
+			cursor.stopped.Store(false)
+			cursor.assigned.Store(true)
 			sourcesToWake[cursor.source.Load()] = struct{}{}
 		}
 	}
@@ -1998,27 +2013,26 @@ func (s *source) shareAck(predrained []cursorAckDrain) {
 	}
 }
 
-// releaseUndeliverable releases records that were "acquired" but for which the
-// broker gave us no record data (i.e. protocol violation).
-func (s *source) releaseUndeliverable(cursor *shareCursor, acquired []kmsg.ShareFetchResponseTopicPartitionAcquiredRecord, gen uint32, deadline int64) {
-	if len(acquired) == 0 {
-		return
-	}
-	releases := make([]shareAckRange, 0, len(acquired))
-	for _, ar := range acquired {
-		if ar.LastOffset < ar.FirstOffset {
-			continue // inverted range, skip
+// setOffsets resumes stopped partitions, see [Client.SetOffsets].
+func (sc *shareConsumer) setOffsets(offsets map[string]map[int32]EpochOffset) {
+	tps := sc.tps.load()
+	for t, ps := range offsets {
+		tp, ok := tps[t]
+		if !ok {
+			continue
 		}
-		releases = append(releases, shareAckRange{
-			firstOffset: ar.FirstOffset,
-			lastOffset:  ar.LastOffset,
-			source:      s,
-			sessionGen:  gen,
-			ackType:     int8(AckRelease),
-			deadline:    deadline,
-		})
+		td := tp.load()
+		for p, o := range ps {
+			if p < 0 || int(p) >= len(td.partitions) || o.Offset < 0 {
+				continue
+			}
+			if c := td.partitions[p].shareCursor; c.stopped.Load() {
+				c.skipTo.Store(o.Offset)
+				c.stopped.Store(false)
+				c.source.Load().maybeShareConsume()
+			}
+		}
 	}
-	cursor.enqueueGaps(releases)
 }
 
 func (sc *shareConsumer) enqueueAllAcks(byCursor cursorsAcks) {
@@ -2762,7 +2776,7 @@ func (s *source) discardShareBuffered() {
 }
 
 // handleShareReqResp decodes partitions, bumps the session epoch,
-// and handles gap acks, undeliverable releases, and ack requeues.
+// and handles gap acks, what we could not decode, and ack requeues.
 // Returns a shareFetchResult for shareFetch to act on.
 func (s *source) handleShareReqResp(req *kmsg.ShareFetchRequest, resp *kmsg.ShareFetchResponse, usable []*shareCursor, piggybackAcks []cursorAckDrain, piggybackIdx map[tidp]int) shareFetchResult {
 	sc := s.share.sc
@@ -2979,17 +2993,6 @@ func (s *source) handleShareReqResp(req *kmsg.ShareFetchRequest, resp *kmsg.Shar
 				continue
 			}
 
-			if len(rp.Records) == 0 && len(rp.AcquiredRecords) > 0 { // buggy broker guard
-				s.cl.cfg.logger.Log(LogLevelWarn, "broker share fetch response has acquired records but no record data; releasing for redelivery",
-					"broker", logID(s.nodeID),
-					"topic", topicName,
-					"partition", rp.Partition,
-					"acquired_ranges", len(rp.AcquiredRecords),
-				)
-				s.releaseUndeliverable(cursor, rp.AcquiredRecords, gen, acqLockDeadlineNanos)
-				continue
-			}
-
 			// We could be delivered acks that are no longer
 			// assigned (concurrent heartbeat update); that's
 			// fine, we deliver anyway and user will ack.
@@ -3001,7 +3004,7 @@ func (s *source) handleShareReqResp(req *kmsg.ShareFetchRequest, resp *kmsg.Shar
 				cursor.enqueueGaps(gapAcks)
 			}
 
-			if len(fp.Records) == 0 && fp.Err == nil {
+			if len(fp.Records) == 0 {
 				continue
 			}
 			partitions = append(partitions, fp)
@@ -3053,13 +3056,14 @@ func (s *source) handleShareReqResp(req *kmsg.ShareFetchRequest, resp *kmsg.Shar
 }
 
 // processSharePartition decodes a single partition from a ShareFetch
-// response, filters to acquired records, and generates gap acks.
+// response, filters to acquired records, and generates acks for the acquired
+// offsets that have no record. This stops the partition if we could not
+// decode some of those offsets and SetOffsets did not skip them.
 //
 // Gap acks cover offsets in AcquiredRecords ranges that have no
-// corresponding record data (compaction holes or decode errors).
-// The broker tracks acks in blocks - regardless of whether there are
-// actually underlying records. We ack the gaps immediately to free
-// up the acquired count on the broker.
+// corresponding record data (compaction holes). The broker tracks acks in
+// blocks - regardless of whether there are actually underlying records. We ack
+// the gaps immediately to free up the acquired count on the broker.
 func (s *source) processSharePartition(topicName string, cursor *shareCursor, sessionGen uint32, rp *kmsg.ShareFetchResponseTopicPartition, acqLockDeadlineNanos int64) (FetchPartition, []shareAckRange) {
 	sc := s.share.sc
 	// Build a synthetic FetchResponseTopicPartition because ShareFetch
@@ -3067,11 +3071,11 @@ func (s *source) processSharePartition(topicName string, cursor *shareCursor, se
 	fakePart := kmsg.NewFetchResponseTopicPartition()
 	fakePart.Partition = rp.Partition
 	fakePart.RecordBatches = rp.Records
-	fakePart.HighWatermark = -1
+	fakePart.HighWatermark = math.MaxInt64 // unknown; with -1, offsetAfterBatch would ignore the header
 	fakePart.LastStableOffset = -1
 	fakePart.LogStartOffset = -1
 
-	fp, _ := ProcessFetchPartition(ProcessFetchPartitionOpts{
+	opts := ProcessFetchPartitionOpts{
 		KeepControlRecords:   sc.cfg.keepControl,
 		DisableCRCValidation: sc.cfg.disableFetchCRCValidation,
 		Topic:                topicName,
@@ -3087,7 +3091,10 @@ func (s *source) processSharePartition(topicName string, cursor *shareCursor, se
 				sessionGen:           sessionGen,
 			}
 		},
-	}, &fakePart, sc.cfg.decompressor, nil)
+	}
+	fp := FetchPartition{Partition: rp.Partition, HighWatermark: -1, LastStableOffset: -1, LogStartOffset: -1}
+	var undecoded []undecodedOffsets
+	fp.Records, undecoded = decodeShareBatches(opts, &fakePart, sc.cfg.decompressor)
 
 	// Defense: validate AcquiredRecords. The two-pointer scan
 	// below assumes the ranges are sorted by FirstOffset, non-
@@ -3153,33 +3160,56 @@ func (s *source) processSharePartition(topicName string, cursor *shareCursor, se
 		}
 	}
 
-	// Filter to acquired & gaps using a two-pointer scan.
-	gapType := int8(0) // 0 = gap
-	if fp.Err != nil { // error codes are handled before entering; an error here is a decode error
-		// fp.Err here is a whole-batch decode failure: the batch
-		// header, CRC, or compressed payload could not be parsed
-		// (kgo has no per-record deserializers, so there is no
-		// per-record decode error to surface). We cannot tell which
-		// acquired offsets belonged to the bad batch, so we release
-		// the unfilled offsets and the broker re-delivers them after
-		// acquisition-lock expiry. Reject would permanently archive
-		// records that could be fine on redelivery (e.g. transient
-		// corruption on the wire); kgo cannot distinguish
-		// irrecoverable corruption from transport issues, so release
-		// is the safe default.
-		gapType = int8(AckRelease)
-		sc.cl.cfg.logger.Log(LogLevelWarn, "share fetch decode error on batch; releasing affected offsets for broker redelivery",
-			"topic", topicName,
-			"partition", rp.Partition,
-			"err", fp.Err,
-			"acquired_ranges", len(rp.AcquiredRecords),
-			"records_decoded", len(fp.Records),
-		)
-	}
+	// Filter to acquired records and gaps using a two-pointer scan. Of the
+	// offsets that we acquired but could not decode, we reject those from
+	// skipFrom up to skipTo. If any are left, we release them and stop the
+	// partition. We ignore a corrupt batch that another member acquired. On a
+	// compacted topic, the broker can also give us offsets past the last batch
+	// that it returns: those are a gap.
 	var (
-		gapAcks []shareAckRange
-		ri, n   int
+		gapAcks  []shareAckRange
+		ri, n    int
+		skipFrom = cursor.skipFrom.Load()
+		skipTo   = cursor.skipTo.Load()
+		stop     undecodedOffsets
 	)
+	ackMissing := func(first, last int64) {
+		for first <= last {
+			for len(undecoded) > 0 && undecoded[0].last < first {
+				undecoded = undecoded[1:]
+			}
+			end, ackType := last, int8(0) // 0 = gap
+			if len(undecoded) > 0 {
+				bad := undecoded[0]
+				switch {
+				case first < bad.first:
+					end = min(last, bad.first-1)
+				case first >= skipFrom && first < skipTo:
+					end, ackType = min(last, bad.last, skipTo-1), int8(AckReject)
+				default:
+					end, ackType = min(last, bad.last), int8(AckRelease)
+					if first < skipFrom {
+						end = min(end, skipFrom-1)
+					}
+					if stop.err == nil {
+						stop.first, stop.err = first, bad.err
+					}
+				}
+			}
+			gapAcks = append(gapAcks, shareAckRange{
+				firstOffset: first,
+				lastOffset:  end,
+				source:      s,
+				sessionGen:  sessionGen,
+				ackType:     ackType,
+				deadline:    acqLockDeadlineNanos,
+			})
+			if end == last {
+				return
+			}
+			first = end + 1
+		}
+	}
 
 	for _, ar := range rp.AcquiredRecords {
 		nextExpected := ar.FirstOffset
@@ -3188,16 +3218,7 @@ func (s *source) processSharePartition(topicName string, cursor *shareCursor, se
 		}
 		for ri < len(fp.Records) && fp.Records[ri].Offset <= ar.LastOffset {
 			r := fp.Records[ri]
-			if r.Offset > nextExpected {
-				gapAcks = append(gapAcks, shareAckRange{
-					firstOffset: nextExpected,
-					lastOffset:  r.Offset - 1,
-					source:      s,
-					sessionGen:  sessionGen,
-					ackType:     gapType,
-					deadline:    acqLockDeadlineNanos,
-				})
-			}
+			ackMissing(nextExpected, r.Offset-1)
 			slab := r.Context.Value(shareAckKey).(*shareAckSlab)
 			idx := int((uintptr(unsafe.Pointer(r)) - uintptr(unsafe.Pointer(slab.records0))) / recSize) //nolint:gosec // pointer arithmetic to index the slab (same as pools.go)
 			deliveryCount := int32(ar.DeliveryCount)
@@ -3214,21 +3235,85 @@ func (s *source) processSharePartition(topicName string, cursor *shareCursor, se
 			nextExpected = r.Offset + 1
 			ri++
 		}
-		if nextExpected <= ar.LastOffset {
-			gapAcks = append(gapAcks, shareAckRange{
-				firstOffset: nextExpected,
-				lastOffset:  ar.LastOffset,
-				source:      s,
-				sessionGen:  sessionGen,
-				ackType:     gapType,
-				deadline:    acqLockDeadlineNanos,
-			})
+		ackMissing(nextExpected, ar.LastOffset)
+	}
+
+	if stop.err != nil {
+		if e, ok := errors.AsType[*errUndecoded](stop.err); ok { // we may have acquired only some of the batch
+			end := rp.AcquiredRecords[len(rp.AcquiredRecords)-1].LastOffset + 1
+			e.offset, e.skipTo = stop.first, min(max(e.skipTo, stop.first+1), end)
 		}
+		sc.cl.cfg.logger.Log(LogLevelError, "unable to decode a batch in a share group, stopping consuming the partition; skip the batch with SetOffsets",
+			"broker", logID(s.nodeID),
+			"topic", topicName,
+			"partition", rp.Partition,
+			"err", stop.err,
+		)
+		// We do not return the error with the records: a poll drops a
+		// buffered fetch if the partition is paused, and nothing would
+		// say that we stopped.
+		cursor.skipFrom.Store(stop.first)
+		cursor.skipTo.Store(0) // from an earlier stop, which can be past this one
+		cursor.stopped.Store(true)
+		sc.c.addFakeReadyForDraining(topicName, rp.Partition, stop.err, "share consumer stopped the partition at a batch that does not decode")
 	}
 
 	clear(fp.Records[n:])
 	fp.Records = fp.Records[:n]
 	return fp, gapAcks
+}
+
+// undecodedOffsets is an inclusive range of offsets that we did not decode, and
+// why. If the length of a corrupt batch is damaged, the good batches that
+// follow can be in the range as well: the error says what to skip.
+type undecodedOffsets struct {
+	first, last int64
+	err         error
+}
+
+// decodeShareBatches decodes every batch of a share fetch and also returns, in
+// offset order, the ranges that we could not decode. The range of a batch over
+// MaxDecompressBatchBytes ends at the last offset in the batch's header. We
+// cannot trust the header of a corrupt batch, so its range ends where the next
+// batch that is not corrupt starts, or has no end if there is none.
+func decodeShareBatches(opts ProcessFetchPartitionOpts, rp *kmsg.FetchResponseTopicPartition, decompressor Decompressor) (records []*Record, undecoded []undecodedOffsets) {
+	if len(rp.RecordBatches) == 0 {
+		return nil, []undecodedOffsets{{0, math.MaxInt64, &errUndecoded{opts.Topic, opts.Partition, 0, math.MaxInt64, errShareNoRecords}}}
+	}
+	var open bool // whether the last range has no end yet
+	opts.rest = &rp.RecordBatches
+	for len(rp.RecordBatches) > 0 {
+		in := rp.RecordBatches
+		fp, next := ProcessFetchPartition(opts, rp, decompressor, nil)
+		tooLarge, isTooLarge := errors.AsType[*ErrDecompressTooLarge](fp.Err)
+		if open && (next > opts.Offset || isTooLarge) {
+			first := int64(binary.BigEndian.Uint64(in))
+			if first < opts.Offset { // an earlier batch, which does not end the range
+				if first = next; isTooLarge {
+					first = tooLarge.Offset
+				}
+			}
+			if len(fp.Records) > 0 {
+				first = min(first, fp.Records[0].Offset) // a compressed v0 or v1 set starts with its last offset
+			}
+			undecoded[len(undecoded)-1].last = max(opts.Offset, first-1)
+			next, open = max(next, first), false
+		}
+		opts.Offset = next
+		if records == nil {
+			records = fp.Records
+		} else {
+			records = append(records, fp.Records...)
+		}
+		if isTooLarge {
+			opts.Offset = max(next+1, tooLarge.NextOffset)
+			undecoded = append(undecoded, undecodedOffsets{next, opts.Offset - 1, fp.Err})
+		} else if fp.Err != nil && !open {
+			undecoded = append(undecoded, undecodedOffsets{next, math.MaxInt64, fp.Err})
+			open = true
+		}
+	}
+	return records, undecoded
 }
 
 // createShareReq builds a ShareFetch request under share.mu.
@@ -3260,7 +3345,7 @@ func (s *source) createShareReq(skipAckDrain bool) (
 	var backedOff []*shareCursor
 
 	// Build the WANT set: assigned cursors that are not paused, moving,
-	// or backed off after an error. usable (the returned slice)
+	// stopped, or backed off after an error. usable (the returned slice)
 	// preserves round-robin fairness for req.Topics ordering. wantSet is
 	// the set form for the diff against sessionParts below.
 	wantSet := make(map[tidp]struct{}, len(s.share.cursors))
@@ -3276,7 +3361,7 @@ func (s *source) createShareReq(skipAckDrain bool) (
 		// lands. Skipping drops it into the forget set below, releasing it
 		// from the old broker's session (the share analog of the classic
 		// strip). doMove re-enables it once the move has run.
-		if !c.assigned.Load() || c.moving.Load() || paused.has(c.topic, c.partition) {
+		if !c.assigned.Load() || c.moving.Load() || c.stopped.Load() || paused.has(c.topic, c.partition) {
 			continue
 		}
 		// Skipping a backed off cursor also forgets it from the session:

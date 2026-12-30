@@ -500,7 +500,8 @@ type FetchError struct {
 //     says. This usually implies data corruption on the broker, and
 //     restarting usually does not help. The client fetches the batch again
 //     after each of these errors, so if only the response was corrupt, the
-//     client continues by itself.
+//     client continues by itself. In a share group, the client instead
+//     stops the partition and returns this error once.
 //
 //  8. An untyped non-retryable error that the client does not know how to
 //     handle when it was trying to validate some aspect of fetching (something

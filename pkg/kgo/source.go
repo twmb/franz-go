@@ -1779,6 +1779,11 @@ type ProcessFetchPartitionOpts struct {
 	// record or batch that moves Offset forward, including control records
 	// and aborted batches that are not returned.
 	lastEpoch *int32
+
+	// rest, if non-nil, is set to what is left of the response: after an
+	// error, what follows the batch that did not decode, else what starts
+	// with the first batch that we did not decode, if any.
+	rest *[]byte
 }
 
 // ProcessFetchPartition processes all records in all batches or message sets
@@ -1972,6 +1977,15 @@ func ProcessFetchPartition(o ProcessFetchPartitionOpts, rp *kmsg.FetchResponseTo
 		if _, ok := errors.AsType[*ErrDecompressTooLarge](fp.Err); !ok {
 			fp.Err = &errUndecoded{o.Topic, o.Partition, asked, offsetAfterBatch(in, o.Offset+1, rp.HighWatermark), fp.Err}
 		}
+	}
+	if o.rest != nil {
+		if fp.Err != nil {
+			if length <= 17 || int(length) > len(in) {
+				length = int32(len(in)) // we cannot find the batches after this one
+			}
+			in = in[length:]
+		}
+		*o.rest = in
 	}
 	return fp, o.Offset
 }
