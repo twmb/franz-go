@@ -159,7 +159,7 @@ func TestReadRawRecordsOverflowingLength(t *testing.T) {
 		{0xff, 0xff, 0xff, 0xff, 0xff, 0x01, 0x02, 0x03},
 		{0xfe, 0xff, 0xff, 0xff, 0x0f, 0x01, 0x02, 0x03},
 	} {
-		if n := readRawRecordsDirect(context.Background(), make([]Record, 2), in, "t", 0, new(kmsg.RecordBatch)); n != 0 {
+		if n, _ := readRawRecordsDirect(context.Background(), make([]Record, 2), in, "t", 0, new(kmsg.RecordBatch)); n != 0 {
 			t.Errorf("decoded %d records from %x, want none", n, in)
 		}
 	}
@@ -238,7 +238,7 @@ func TestReadRawRecordsDirect(t *testing.T) {
 
 		// Every record decodes to what we encoded.
 		rs := make([]Record, n+rng.IntN(3))
-		if got := readRawRecordsDirect(ctx, rs, raw, "topic", 7, batch); got != n {
+		if got, _ := readRawRecordsDirect(ctx, rs, raw, "topic", 7, batch); got != n {
 			t.Fatalf("decoded %d records, want %d", got, n)
 		}
 		for i, kr := range krs {
@@ -282,13 +282,13 @@ func TestReadRawRecordsDirect(t *testing.T) {
 			for want < n && ends[want] <= cut {
 				want++
 			}
-			if got := readRawRecordsDirect(ctx, make([]Record, n), raw[:cut], "topic", 7, batch); got != want {
+			if got, _ := readRawRecordsDirect(ctx, make([]Record, n), raw[:cut], "topic", 7, batch); got != want {
 				t.Fatalf("decoded %d records cut at %d, want %d", got, cut, want)
 			}
 		}
 		if n > 0 {
 			slots := rng.IntN(n)
-			if got := readRawRecordsDirect(ctx, make([]Record, slots), raw, "topic", 7, batch); got != slots {
+			if got, _ := readRawRecordsDirect(ctx, make([]Record, slots), raw, "topic", 7, batch); got != slots {
 				t.Fatalf("decoded %d records into %d slots", got, slots)
 			}
 		}
@@ -305,7 +305,7 @@ func FuzzReadRawRecordsDirect(f *testing.F) {
 	}
 	f.Add([]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0x01}, uint8(2))
 	f.Fuzz(func(t *testing.T, raw []byte, n uint8) {
-		if got := readRawRecordsDirect(context.Background(), make([]Record, n), raw, "t", 0, new(kmsg.RecordBatch)); got > int(n) {
+		if got, _ := readRawRecordsDirect(context.Background(), make([]Record, n), raw, "t", 0, new(kmsg.RecordBatch)); got > int(n) {
 			t.Fatalf("decoded %d records into %d slots", got, n)
 		}
 	})

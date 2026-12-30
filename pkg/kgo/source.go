@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/crc32"
+	"math"
 	"slices"
 	"sort"
 	"strings"
@@ -1486,6 +1487,14 @@ func (s *source) handleReqResp(br *broker, req *fetchRequest, resp *kmsg.FetchRe
 
 			priorOffset := partOffset.offset
 			fp := partOffset.processRespPartition(br, rp, s.cl.cfg.decompressor, s.cl.cfg.hooks)
+			if len(fp.Records) > 0 {
+				// We return the error of a corrupt batch by itself:
+				// the next fetch starts at the batch. If a poll
+				// returned the records before the batch as well,
+				// SetOffsets past the batch could drop or commit
+				// records that the user did not process yet.
+				fp.Err = nil
+			}
 			if fp.Err != nil {
 				if moving := kmove.maybeAddFetchPartition(resp, rp, c); moving {
 					c.moving.Store(true)
@@ -1516,16 +1525,15 @@ func (s *source) handleReqResp(br *broker, req *fetchRequest, resp *kmsg.FetchRe
 			// containing the fetch offset"). Nothing buffers, no
 			// error is set, and the cursor re-enables at the same
 			// offset, so the next fetch re-requests immediately and
-			// the loop spins. We strip the partition and back it off
-			// as if it errored. Legitimate empties are excluded: a
+			// the loop spins. We return an error and back the
+			// partition off. Legitimate empties are excluded: a
 			// caught-up partition has no batch bytes, control/aborted
 			// records advance the offset even when not kept, and a
 			// compacted empty batch advances via its preserved last
 			// offset.
 			if fp.Err == nil && len(fp.Records) == 0 && partOffset.offset == priorOffset && len(rp.RecordBatches) > 0 {
-				strip(topic, partition, errFetchNoProgress)
+				fp.Err = &errUndecoded{topic, partition, priorOffset, priorOffset + 1, errors.New("every batch in the response ends before the requested offset")}
 				errored = append(errored, c)
-				continue
 			}
 
 			// We only keep the partition if it has no error, or an
@@ -1775,8 +1783,14 @@ type ProcessFetchPartitionOpts struct {
 
 // ProcessFetchPartition processes all records in all batches or message sets
 // in a *kmsg.FetchResponseTopicPartition, returning the processed
-// FetchPartition and the offset of the last record that was processed. If
-// hooks is non-nil, it is called with the metrics from processing this batch.
+// FetchPartition and the offset to fetch next. If hooks is non-nil, it is
+// called with the metrics of each batch.
+//
+// If a batch does not decode, this stops at the batch, and the offset to fetch
+// next is not past any record that did not decode. The error in the
+// FetchPartition says why, with one exception: if the batch does not decompress
+// and there are records before the batch, this returns the records with no
+// error, and a fetch from the returned offset returns the error.
 //
 // This function is useful when issuing manual Fetch requests for records or in
 // any scenario where you want to process raw fetch responses.
@@ -1807,7 +1821,8 @@ func ProcessFetchPartition(o ProcessFetchPartitionOpts, rp *kmsg.FetchResponseTo
 	// we "abstract" away the high level stuff into a check function just
 	// below, and then switch based on the magic for how to process.
 	var (
-		in = rp.RecordBatches
+		in    = rp.RecordBatches // starts with the batch that we are processing
+		asked = o.Offset         // the offset that we want from that batch
 
 		r           readerFrom
 		kind        string
@@ -1839,7 +1854,7 @@ func ProcessFetchPartition(o ProcessFetchPartitionOpts, rp *kmsg.FetchResponseTo
 					return false
 				}
 				if crcCalc := int32(crc32.Checksum(in[crcAt:length], crcTable)); crcCalc != *crcField {
-					fp.Err = fmt.Errorf("encoded crc %x does not match calculated crc %x", *crcField, crcCalc)
+					fp.Err = fmt.Errorf("encoded crc %08x does not match calculated crc %08x", uint32(*crcField), uint32(crcCalc))
 					return false
 				}
 			}
@@ -1848,7 +1863,7 @@ func ProcessFetchPartition(o ProcessFetchPartitionOpts, rp *kmsg.FetchResponseTo
 	)
 
 	for len(in) > 17 && fp.Err == nil {
-		offset := int64(binary.BigEndian.Uint64(in))
+		asked = o.Offset
 		length = int32(binary.BigEndian.Uint32(in[8:]))
 		length += 12 // for the int64 offset we skipped and int32 length field itself
 		// length is read as a signed int32: a high-bit-set length field (or a
@@ -1888,18 +1903,22 @@ func ProcessFetchPartition(o ProcessFetchPartitionOpts, rp *kmsg.FetchResponseTo
 			r = rb
 
 		default:
-			fp.Err = fmt.Errorf("unknown magic %d; message offset is %d and length is %d, skipping and setting to next offset", magic, offset, length)
-			if next := offset + 1; next > o.Offset {
-				o.Offset = next
-			}
-			return fp, o.Offset
+			fp.Err = fmt.Errorf("unknown magic %d", magic)
 		}
 
-		if !check() {
+		if fp.Err != nil || !check() {
+			// Before 4.1, Kafka finds the batch for our offset by the
+			// last offset in each header, so it can return a corrupt
+			// batch that is before our offset. If the next batch starts
+			// at or before our offset, we do not need this one.
+			if next := in[length:]; len(next) > 17 {
+				if first := int64(binary.BigEndian.Uint64(next)); first > int64(binary.BigEndian.Uint64(in)) && first <= o.Offset {
+					fp.Err, in = nil, next
+					continue
+				}
+			}
 			break
 		}
-
-		in = in[length:]
 
 		var m FetchBatchMetrics
 
@@ -1927,11 +1946,8 @@ func ProcessFetchPartition(o ProcessFetchPartitionOpts, rp *kmsg.FetchResponseTo
 			hooks(m)
 		}
 
-		// If we encounter a decompression error BUT we have successfully decompressed
-		// one batch, it is likely that we have received a partial batch. Kafka returns
-		// UP TO the requested max partition bytes, sometimes truncating data at the end.
-		// It returns at least one valid batch, but everything after is copied as is
-		// (i.e. a quick slab copy). We set the error to nil and return what we have.
+		// If a batch does not decompress and we already have records, we return only
+		// the records. The next fetch starts at the batch and returns only the error.
 		//
 		// If we have a decompression error immediately, we keep it and bubble it up.
 		// The client cannot progress, and the end user needs visibility.
@@ -1939,9 +1955,59 @@ func ProcessFetchPartition(o ProcessFetchPartitionOpts, rp *kmsg.FetchResponseTo
 			fp.Err = nil
 			break
 		}
+		if fp.Err == nil {
+			in = in[length:]
+		}
 	}
 
+	// Since Kafka 0.10.1, a broker can cut off any batch but the first. An
+	// older broker also cuts off a first batch that is larger than
+	// FetchMaxPartitionBytes. If the first is cut off, the client cannot
+	// progress.
+	if fp.Err == nil && len(in) > 0 && len(in) == len(rp.RecordBatches) {
+		fp.Err = fmt.Errorf("no complete batch in the last %d bytes of the response (before Kafka 0.10.1, the batch may be larger than FetchMaxPartitionBytes)", len(in))
+	}
+	if fp.Err != nil && rp.ErrorCode == 0 {
+		// ErrDecompressTooLarge already says which offset to skip to.
+		if _, ok := errors.AsType[*ErrDecompressTooLarge](fp.Err); !ok {
+			fp.Err = &errUndecoded{o.Topic, o.Partition, asked, offsetAfterBatch(in, o.Offset+1, rp.HighWatermark), fp.Err}
+		}
+	}
 	return fp, o.Offset
+}
+
+// offsetAfterBatch returns the offset to pass to SetOffsets to skip the batch
+// that `in` starts with, which we could not decode. We cannot trust the header
+// of a corrupt batch. If the offset is too high, SetOffsets skips good records;
+// if the offset is too low, we only return another error. Thus, this returns
+// the lower of where the header says that the batch ends and where the next v2
+// batch starts, or atLeast if that is before atLeast or past `end`. With no
+// next batch, we use the record count: only compaction makes it lower than the
+// number of offsets in the batch.
+func offsetAfterBatch(in []byte, atLeast, end int64) int64 {
+	if len(in) < 17 || in[16] > 1 && len(in) < 61 {
+		return atLeast
+	}
+	after, next := int64(binary.BigEndian.Uint64(in))+1, int64(math.MaxInt64)
+	v2 := in[16] > 1
+	if n := int64(int32(binary.BigEndian.Uint32(in[8:]))) + 12; n > 17 && n+17 <= int64(len(in)) {
+		if o := int64(binary.BigEndian.Uint64(in[n:])); v2 && in[n+16] > 1 {
+			next = o
+		} else if o >= atLeast && o <= end { // else the length is damaged
+			v2 = false // before a v0 or v1 set, a higher magic is likely damage
+		}
+	}
+	if v2 { // else the header starts with the last offset of the set, not the first
+		lastDelta := int64(int32(binary.BigEndian.Uint32(in[23:])))
+		if next == math.MaxInt64 {
+			lastDelta = min(lastDelta, int64(int32(binary.BigEndian.Uint32(in[57:])))-1)
+		}
+		after += lastDelta
+	}
+	if after = min(after, next); after < atLeast || after > end {
+		return atLeast
+	}
+	return after
 }
 
 func (o *ProcessFetchPartitionOpts) decompress(decompressor Decompressor, src []byte, compression CompressionCodecType, offset, nextOffset int64, epoch int32) ([]byte, error) {
@@ -2057,7 +2123,7 @@ func (o *ProcessFetchPartitionOpts) processRecordBatch(
 		var err error
 		if rawRecords, err = o.decompress(decompressor, rawRecords, compression, batch.FirstOffset, lastOffset+1, batch.PartitionLeaderEpoch); err != nil {
 			fp.Err = err
-			return 0, 0 // truncated batch
+			return 0, 0
 		}
 		// We only put back into the decompress pool IF we decompressed
 		// AND if a pool implement the interface AND if the batch was
@@ -2085,29 +2151,18 @@ func (o *ProcessFetchPartitionOpts) processRecordBatch(
 	// as a corrupt batch, as Kafka's client does. A count larger than the
 	// available record bytes is likewise impossible for a well-formed
 	// batch, so alloc below bounds the up-front allocation, to keep a
-	// bogus huge count from driving a massive allocation. The true
-	// decodable count is recomputed by readRawRecordsDirect, and the
-	// truncation defer below leaves the offset unadvanced whenever it
-	// disagrees with numRecords.
+	// bogus huge count from driving a massive allocation. We return an
+	// error below if readRawRecordsDirect decodes a different count.
 	if numRecords < 0 {
 		fp.Err = fmt.Errorf("invalid record batch: negative record count %d", numRecords)
 		return 0, 0
-	}
-	// A batch claiming records with ZERO record bytes deserves a special
-	// word. The legitimate compacted-empty batch (KAFKA-5443) claims zero
-	// records, so claiming more with no bytes is corruption; error loudly,
-	// as Kafka's client does, rather than decode zero records and leave
-	// the offset unadvanced.
-	if numRecords > 0 && len(rawRecords) == 0 {
-		fp.Err = fmt.Errorf("invalid record batch: %d claimed records with no record bytes", numRecords)
-		return 0, uncompressedBytes
 	}
 
 	// We allocate for every claimed record before decoding any, so we
 	// allocate for no more records than the bytes can hold. A record is
 	// at least 7 bytes: its length, attributes, timestamp delta, offset
 	// delta, key length, value length, and header count. numRecords
-	// itself stays as is for the truncation check in the defer below.
+	// itself stays as is for the check after we decode.
 	alloc := min(numRecords, len(rawRecords)/7)
 
 	// Presize for the first batch; later batches grow the slice normally.
@@ -2115,21 +2170,15 @@ func (o *ProcessFetchPartitionOpts) processRecordBatch(
 		fp.Records = make([]*Record, 0, alloc)
 	}
 
-	var ndecoded int // set once we decode, below
-
 	// KAFKA-5443: compacted topics preserve the last offset in a batch,
 	// even if the last record is removed, meaning that using offsets from
 	// records alone may not get us to the next offset we need to ask for.
 	//
-	// We only perform this logic if we did not consume a truncated batch.
-	// If we consume a truncated batch, then what was truncated could have
-	// been an offset we are interested in consuming. Even if our fetch did
-	// not advance this partition at all, we will eventually fetch from the
-	// partition and not have a truncated response, at which point we will
-	// either advance offsets or will set to nextAskOffset.
+	// We do not advance past a corrupt batch, because what did not decode
+	// could be an offset we are interested in consuming.
 	nextAskOffset := lastOffset + 1
 	defer func() {
-		if numRecords == ndecoded && o.Offset < nextAskOffset {
+		if fp.Err == nil && o.Offset < nextAskOffset {
 			o.Offset = nextAskOffset
 			if o.lastEpoch != nil {
 				*o.lastEpoch = batch.PartitionLeaderEpoch
@@ -2168,7 +2217,10 @@ func (o *ProcessFetchPartitionOpts) processRecordBatch(
 		}
 	}
 
-	ndecoded = readRawRecordsDirect(recordCtx, rrecords, rawRecords, o.Topic, fp.Partition, batch)
+	ndecoded, left := readRawRecordsDirect(recordCtx, rrecords, rawRecords, o.Topic, fp.Partition, batch)
+	if ndecoded != numRecords || numRecords > 0 && len(left) > 0 {
+		fp.Err = fmt.Errorf("invalid record batch: decoded %d of %d claimed records, with %d bytes left", ndecoded, numRecords, len(left))
+	}
 	var nkept int
 	defer func() {
 		if p == nil {
@@ -2223,9 +2275,9 @@ func (o *ProcessFetchPartitionOpts) processRecordBatch(
 }
 
 // readRawRecordsDirect decodes up to len(rs) raw v2 records from in into rs,
-// returning how many it decoded; it stops at the first record that is
-// truncated or does not decode.
-func readRawRecordsDirect(ctx context.Context, rs []Record, in []byte, topic string, partition int32, batch *kmsg.RecordBatch) int {
+// returning how many it decoded and what is left of in; it stops at the first
+// record that is truncated or does not decode.
+func readRawRecordsDirect(ctx context.Context, rs []Record, in []byte, topic string, partition int32, batch *kmsg.RecordBatch) (int, []byte) {
 	var (
 		attrs = RecordAttrs{uint8(batch.Attributes)}
 		n     int
@@ -2302,7 +2354,7 @@ func readRawRecordsDirect(ctx context.Context, rs []Record, in []byte, topic str
 		r.Context = ctx //nolint:fatcontext // not a nested context
 		in = in[total:]
 	}
-	return n
+	return n, in
 }
 
 // Processes an outer v1 message. There could be no inner message, which makes
@@ -2323,7 +2375,7 @@ func (o *ProcessFetchPartitionOpts) processV1OuterMessage(
 	rawInner, err := o.decompress(decompressor, message.Value, compression, message.Offset, message.Offset+1, -1)
 	if err != nil {
 		fp.Err = err
-		return 0, 0 // truncated batch
+		return 0, 0
 	}
 
 	uncompressedBytes := len(rawInner)
@@ -2375,14 +2427,19 @@ out:
 		}
 		if !o.DisableCRCValidation {
 			if crcCalc := int32(crc32.ChecksumIEEE(rawInner[16:length])); crcCalc != *crcField {
-				fp.Err = fmt.Errorf("encoded crc %x does not match calculated crc %x", *crcField, crcCalc)
+				fp.Err = fmt.Errorf("encoded crc %08x does not match calculated crc %08x", uint32(*crcField), uint32(crcCalc))
 				break
 			}
 		}
 		innerMessages = append(innerMessages, msg)
 		rawInner = rawInner[length:]
 	}
-	if len(innerMessages) == 0 {
+	if fp.Err == nil && (len(rawInner) > 0 || len(innerMessages) == 0) {
+		fp.Err = fmt.Errorf("message set v1 is corrupt after %d messages, with %d bytes left", len(innerMessages), len(rawInner))
+	}
+	// We compute every offset from the last inner message, so if any
+	// message is corrupt, we return only the error.
+	if len(innerMessages) == 0 || fp.Err != nil {
 		return 0, uncompressedBytes
 	}
 
@@ -2476,7 +2533,7 @@ func (o *ProcessFetchPartitionOpts) processV0OuterMessage(
 	rawInner, err := o.decompress(decompressor, message.Value, compression, message.Offset, message.Offset+1, -1)
 	if err != nil {
 		fp.Err = err
-		return 0, 0 // truncated batch
+		return 0, 0
 	}
 
 	uncompressedBytes := len(rawInner)
@@ -2489,7 +2546,7 @@ func (o *ProcessFetchPartitionOpts) processV0OuterMessage(
 		// slip past the truncation check and panic rawInner[:length]; treat it
 		// as a truncated message set. See the record-batch loop's guard.
 		if length < 0 || len(rawInner) < int(length) {
-			break // truncated batch
+			break
 		}
 		var m kmsg.MessageV0
 		if err := m.ReadFrom(rawInner[:length]); err != nil {
@@ -2502,12 +2559,15 @@ func (o *ProcessFetchPartitionOpts) processV0OuterMessage(
 		}
 		if !o.DisableCRCValidation {
 			if crcCalc := int32(crc32.ChecksumIEEE(rawInner[16:length])); crcCalc != m.CRC {
-				fp.Err = fmt.Errorf("encoded crc %x does not match calculated crc %x", m.CRC, crcCalc)
+				fp.Err = fmt.Errorf("encoded crc %08x does not match calculated crc %08x", uint32(m.CRC), uint32(crcCalc))
 				break
 			}
 		}
 		innerMessages = append(innerMessages, m)
 		rawInner = rawInner[length:]
+	}
+	if fp.Err == nil && (len(rawInner) > 0 || len(innerMessages) == 0) {
+		fp.Err = fmt.Errorf("message set v0 is corrupt after %d messages, with %d bytes left", len(innerMessages), len(rawInner))
 	}
 	if len(innerMessages) == 0 {
 		return 0, uncompressedBytes

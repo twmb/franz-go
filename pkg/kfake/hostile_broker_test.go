@@ -7,9 +7,17 @@ package kfake
 // pre-fix client and flip to a graceful parse against the fix.
 
 import (
+	"context"
 	"encoding/binary"
+	"errors"
+	"fmt"
 	"hash/crc32"
+	"slices"
+	"strconv"
+	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/twmb/franz-go/pkg/kgo"
 	"github.com/twmb/franz-go/pkg/kmsg"
@@ -21,6 +29,9 @@ import (
 // check() runs in[:length] and panics with a negative slice bound. The sibling
 // length-parse sites (broker.go parseReadSize, compression.go xerial) already
 // guard `size < 0`.
+//
+// A first batch that is cut off is an error, because we can never read past it.
+// A later batch that is cut off is not an error.
 func TestAuditFetchNegativeBatchLengthNoPanic(t *testing.T) {
 	t.Parallel()
 
@@ -28,13 +39,119 @@ func TestAuditFetchNegativeBatchLengthNoPanic(t *testing.T) {
 	binary.BigEndian.PutUint32(in[8:12], 0x80000000) // batch length field; <0 as int32
 	in[16] = 2                                       // record-batch magic, so we reach check()
 
-	rp := kmsg.NewFetchResponseTopicPartition()
-	rp.RecordBatches = in
+	whole := buildRecordBatchBytes(1, (&kmsg.Record{Length: 6}).AppendTo(nil))
 
-	fp, _ := kgo.ProcessFetchPartition(kgo.ProcessFetchPartitionOpts{Offset: 0}, &rp, nil, nil)
-	if len(fp.Records) != 0 {
-		t.Fatalf("expected no records from a corrupt batch, got %d", len(fp.Records))
+	for _, test := range []struct {
+		name    string
+		in      []byte
+		records int
+		wantErr bool
+	}{
+		{"negative length", in, 0, true},
+		{"too short for a header", in[:17], 0, true},
+		{"after a whole batch", append(whole, in...), 1, false},
+	} {
+		rp := kmsg.NewFetchResponseTopicPartition()
+		rp.RecordBatches = test.in
+
+		fp, _ := kgo.ProcessFetchPartition(kgo.ProcessFetchPartitionOpts{Offset: 0}, &rp, nil, nil)
+		if len(fp.Records) != test.records || (fp.Err != nil) != test.wantErr {
+			t.Errorf("%s: got %d records and err %v, want %d records and an error: %v", test.name, len(fp.Records), fp.Err, test.records, test.wantErr)
+		}
 	}
+}
+
+// TestSkipCorruptBatches verifies that a consumer reads every good record of a
+// log that has corrupt batches, if the user does only what each error says. The
+// tests of ProcessFetchPartition cannot show what a poll returns together. The
+// batch with a damaged first offset is last in the log, because nothing notices
+// that damage if another batch follows.
+func TestSkipCorruptBatches(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const topic = "skip-corrupt"
+		var stack VirtualNetwork
+		dial := kgo.Dialer(stack.DialContext)
+		c := newCluster(t, NumBrokers(1), Ports(19637), ListenFn(stack.Listen), SeedTopics(1, topic))
+
+		// Each batch has three records.
+		var log [][]byte
+		var want []string
+		for _, b := range []struct {
+			corrupt func([]byte)
+			want    []string
+		}{
+			{nil, []string{"0", "1", "2"}},
+			{func(b []byte) { b[17]++ }, []string{"skip to 6"}},   // crc
+			{func(b []byte) { b[16] = 9 }, []string{"skip to 9"}}, // magic
+			{nil, []string{"9", "10", "11"}},
+			{func(b []byte) { b[22] = 1; sealBatch(b) }, []string{"skip to 15"}}, // does not decompress
+			{nil, []string{"15", "16", "17"}},
+			{func(b []byte) { b[len(b)-8] = 0x7e; sealBatch(b) }, []string{"18", "19", "skip to 21"}}, // length of the last record
+			{nil, []string{"21", "22", "23"}},
+			{func(b []byte) { b[7] = 0 }, []string{"skip to 25", "skip to 26", "skip to 27"}}, // first offset
+		} {
+			batch := timestampBatch([]int64{1, 1, 1})
+			binary.BigEndian.PutUint64(batch, uint64(3*len(log)))
+			if b.corrupt != nil {
+				b.corrupt(batch)
+			}
+			log, want = append(log, batch), append(want, b.want...)
+		}
+		produceNStrings(t, newPlainClient(t, c, dial), topic, 3*len(log)) // so that kfake has the same offsets
+
+		c.ControlKey(int16(kmsg.Fetch), func(kreq kmsg.Request) (kmsg.Response, error, bool) {
+			c.KeepControl()
+			req := kreq.(*kmsg.FetchRequest)
+			if len(req.Topics) == 0 {
+				return nil, nil, false
+			}
+			at := req.Topics[0].Partitions[0].FetchOffset / 3
+			if at >= int64(len(log)) {
+				return nil, nil, false
+			}
+			resp := req.ResponseKind().(*kmsg.FetchResponse)
+			rt := kmsg.NewFetchResponseTopic()
+			rt.Topic, rt.TopicID = topic, req.Topics[0].TopicID
+			rp := kmsg.NewFetchResponseTopicPartition()
+			rp.HighWatermark = int64(3 * len(log))
+			rp.LastStableOffset = rp.HighWatermark
+			rp.RecordBatches = slices.Concat(log[at:]...)
+			rt.Partitions = append(rt.Partitions, rp)
+			resp.Topics = append(resp.Topics, rt)
+			return resp, nil, true
+		})
+
+		cl := newPlainClient(t, c, dial,
+			kgo.ConsumeTopics(topic),
+			kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()),
+			kgo.DisableFetchSessions(),
+		)
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		var got []string
+		for ctx.Err() == nil {
+			fs := cl.PollRecords(ctx, 2)
+			fs.EachRecord(func(r *kgo.Record) { got = append(got, strconv.FormatInt(r.Offset, 10)) })
+			for _, e := range fs.Errors() {
+				if errors.Is(e.Err, context.DeadlineExceeded) {
+					continue
+				}
+				if n := fs.NumRecords(); n > 0 {
+					t.Errorf("a poll returned %d records with the error %v; SetOffsets can commit them before the user processes them", n, e.Err)
+				}
+				_, after, _ := strings.Cut(e.Err.Error(), "use SetOffsets to skip to offset ")
+				var skipTo int64
+				if _, err := fmt.Sscanf(after, "%d", &skipTo); err != nil {
+					t.Fatalf("the error has no offset to skip to: %v", e.Err)
+				}
+				got = append(got, fmt.Sprintf("skip to %d", skipTo))
+				cl.SetOffsets(map[string]map[int32]kgo.EpochOffset{topic: {0: {Epoch: -1, Offset: skipTo}}})
+			}
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("got  %q\nwant %q", got, want)
+		}
+	})
 }
 
 // buildControlBatchBytes hand-builds a v2 control record batch: transactional

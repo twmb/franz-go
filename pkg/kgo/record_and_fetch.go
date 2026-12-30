@@ -371,8 +371,8 @@ type FetchPartition struct {
 	Partition int32
 	// Err is an error for this partition in the fetch.
 	//
-	// Note that if this is a fatal error, such as data loss or non
-	// retryable errors, this partition will never be fetched again.
+	// Note that the client can still fetch this partition after an error,
+	// see [Fetches.Errors].
 	Err error
 	// HighWatermark is the current high watermark for this partition, that
 	// is, the current offset that is on all in sync replicas.
@@ -495,10 +495,12 @@ type FetchError struct {
 //  6. If using NewOffset().AtCommitted(), an untyped error is injected if a
 //     partition the client wants to consume has no commit.
 //
-//  7. an untyped batch parse failure; these are usually unrecoverable by
-//     restarts, and it may be best to just let the client continue.
-//     Restarting is an option, but you may need to manually repair your
-//     partition. This usually implies data corruption on the broker.
+//  7. an untyped batch parse failure; the client cannot consume past the
+//     batch until you use SetOffsets to skip to the offset that the error
+//     says. This usually implies data corruption on the broker, and
+//     restarting usually does not help. The client fetches the batch again
+//     after each of these errors, so if only the response was corrupt, the
+//     client continues by itself.
 //
 //  8. An untyped non-retryable error that the client does not know how to
 //     handle when it was trying to validate some aspect of fetching (something

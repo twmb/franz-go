@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"compress/gzip"
 	"encoding/binary"
+	"errors"
 	"hash/crc32"
 	"runtime"
+	"slices"
 	"testing"
 
 	"github.com/twmb/franz-go/pkg/kbin"
@@ -72,6 +74,11 @@ func processLegacySet(t *testing.T, askOffset int64, set []byte) (FetchPartition
 // resumed from it.
 func TestLegacyMessageSetInnerOffsets(t *testing.T) {
 	t.Parallel()
+
+	badCRC := encodeLegacyMsg(1, 2, 0, 0, []byte("c"))
+	badCRC[len(badCRC)-1]++
+	badLength := encodeLegacyMsg(0, 12, 0, 0, []byte("c"))
+	badLength[11] = 200 // past the end of the set
 
 	for _, tc := range []struct {
 		name    string
@@ -144,6 +151,29 @@ func TestLegacyMessageSetInnerOffsets(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name: "v1 bad inner crc",
+			ask:  10,
+			set: wrapLegacySet(1, 13,
+				encodeLegacyMsg(1, 0, 0, 0, []byte("a")),
+				encodeLegacyMsg(1, 1, 0, 0, []byte("b")),
+				badCRC,
+				encodeLegacyMsg(1, 3, 0, 0, []byte("d")),
+			),
+			wantErr: true,
+		},
+		{
+			name: "v1 trailing bytes",
+			ask:  10,
+			set: wrapLegacySet(1, 12,
+				encodeLegacyMsg(1, 0, 0, 0, []byte("a")),
+				encodeLegacyMsg(1, 1, 0, 0, []byte("b")),
+				badCRC[:17],
+			),
+			wantErr: true,
+		},
+		{name: "v1 no messages", ask: 10, set: wrapLegacySet(1, 13), wantErr: true},
+		{name: "v0 no messages", ask: 10, set: wrapLegacySet(0, 13), wantErr: true},
+		{
 			// v0 wrappers carry ABSOLUTE inner offsets (magic-0-era
 			// brokers rewrote sets server-side); gaps preserved.
 			name: "v0 compacted gap",
@@ -156,12 +186,26 @@ func TestLegacyMessageSetInnerOffsets(t *testing.T) {
 			),
 			want: []int64{10, 11, 12, 20},
 		},
+		{
+			name: "v0 bad inner length",
+			ask:  12,
+			set: wrapLegacySet(0, 13,
+				encodeLegacyMsg(0, 10, 0, 0, []byte("a")),
+				encodeLegacyMsg(0, 11, 0, 0, []byte("b")),
+				badLength,
+				encodeLegacyMsg(0, 13, 0, 0, []byte("d")),
+			),
+			wantErr: true,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fp, next := processLegacySet(t, tc.ask, tc.set)
 			if tc.wantErr {
 				if fp.Err == nil {
 					t.Fatal("expected an error, got none")
+				}
+				if len(fp.Records) != 0 || next != tc.ask { // we stall on corruption
+					t.Errorf("got %d records and next offset %d, want 0 and %d", len(fp.Records), next, tc.ask)
 				}
 				return
 			}
@@ -219,47 +263,71 @@ func encodeV2Batch(firstOffset int64, lastOffsetDelta, numRecords int32, records
 	return raw
 }
 
-// A CRC-valid v2 batch claiming records with ZERO record bytes is corrupt:
-// the record-count clamp used to make it decode zero records "successfully"
-// and the KAFKA-5443 defer then advanced the offset past the batch's whole
-// claimed range, silently skipping offsets the broker asserts hold records.
-// The legitimate compacted-empty batch claims zero records and must still
+// A CRC-valid v2 batch that has more or fewer records than it claims is
+// corrupt. We return an error and do not advance past what we decoded, or we
+// would silently skip offsets the broker asserts hold records. The legitimate
+// compacted-empty batch (KAFKA-5443) claims zero records and must still
 // advance.
-func TestEmptyBatchClaimingRecords(t *testing.T) {
+//
+// The error says to skip to the end of the batch, or only to the next offset if
+// the header is of no use.
+func TestCorruptBatches(t *testing.T) {
 	t.Parallel()
 
-	process := func(set []byte, ask int64) (FetchPartition, int64) {
-		rp := &kmsg.FetchResponseTopicPartition{
-			Partition:     0,
-			HighWatermark: 1000,
-			RecordBatches: set,
-		}
-		opts := ProcessFetchPartitionOpts{Offset: ask, Topic: "t", Partition: 0}
-		return ProcessFetchPartition(opts, rp, DefaultDecompressor(), nil)
+	one := (&kmsg.Record{Length: 6}).AppendTo(nil)
+	whole := encodeV2Batch(10, 0, 1, one)
+	compressed := encodeV2Batch(11, 0, 1, one)
+	compressed[22] = 1 // gzip, which the records are not
+	binary.BigEndian.PutUint32(compressed[17:], crc32.Checksum(compressed[21:], crc32.MakeTable(crc32.Castagnoli)))
+	magic, length := encodeV2Batch(10, 4, 5, one), slices.Concat(encodeV2Batch(10, 4, 5, one), encodeV2Batch(15, 4, 1, one))
+	magic[16], length[11] = 9, 40
+	corrupt := func(crcAt int, batch []byte) []byte {
+		batch[crcAt]++
+		return batch
 	}
 
-	// Corrupt: claims 5 records, zero record bytes.
-	fp, next := process(encodeV2Batch(10, 4, 5, nil), 10)
-	if fp.Err == nil {
-		t.Error("corrupt batch (claimed records, no bytes) produced no error")
-	}
-	if next != 10 {
-		t.Errorf("corrupt batch advanced the offset to %d; want unmoved at 10", next)
-	}
-
-	// Legitimate KAFKA-5443 compacted-empty batch: claims zero, advances.
-	fp, next = process(encodeV2Batch(10, 4, 0, nil), 10)
-	if fp.Err != nil {
-		t.Errorf("compacted-empty batch errored: %v", fp.Err)
-	}
-	if next != 15 {
-		t.Errorf("compacted-empty batch advanced to %d; want 15 (past the preserved last offset)", next)
+	for _, tc := range []struct {
+		name    string
+		set     []byte
+		records int
+		next    int64
+		skipTo  int64 // 0 if we want no error
+	}{
+		{name: "one record of none", set: encodeV2Batch(10, 4, 0, one), next: 15},
+		{name: "no record bytes", set: encodeV2Batch(10, 4, 5, nil), next: 10, skipTo: 15},
+		{name: "one record of two", set: encodeV2Batch(10, 1, 2, one), records: 1, next: 11, skipTo: 12},
+		{name: "two records of one", set: encodeV2Batch(10, 1, 1, slices.Concat(one, one)), records: 1, next: 11, skipTo: 12},
+		{name: "unknown magic", set: magic, next: 10, skipTo: 15},
+		{name: "length", set: length, next: 10, skipTo: 15},
+		{name: "compacted, with no next batch", set: corrupt(17, encodeV2Batch(10, 4, 3, one)), next: 10, skipTo: 13},
+		{name: "compacted, with a next batch", set: slices.Concat(corrupt(17, encodeV2Batch(10, 4, 3, one)), encodeV2Batch(15, 0, 1, one)), next: 10, skipTo: 15},
+		{name: "ends past the log", set: corrupt(17, encodeV2Batch(10, 990, 1, one)), next: 10, skipTo: 11},
+		{name: "ends before the offset", set: corrupt(17, encodeV2Batch(5, 4, 1, one)), next: 10, skipTo: 11},
+		{name: "ends before the offset, but the header says after", set: slices.Concat(corrupt(17, encodeV2Batch(5, 99, 1, one)), whole), records: 1, next: 11},
+		{name: "v1", set: corrupt(12, wrapLegacySet(1, 13, encodeLegacyMsg(1, 0, 0, 0, nil))), next: 10, skipTo: 14},
+		{name: "cut off", set: encodeV2Batch(10, 4, 5, nil)[:26], next: 10, skipTo: 11},
+		{name: "compacted empty", set: encodeV2Batch(10, 4, 0, nil), next: 15},
+		{name: "second does not decompress", set: slices.Concat(whole, compressed), records: 1, next: 11},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rp := &kmsg.FetchResponseTopicPartition{HighWatermark: 1000, RecordBatches: tc.set}
+			opts := ProcessFetchPartitionOpts{Offset: 10, Topic: "t"}
+			fp, next := ProcessFetchPartition(opts, rp, DefaultDecompressor(), nil)
+			var skipTo int64
+			if e, ok := errors.AsType[*errUndecoded](fp.Err); ok {
+				skipTo = e.skipTo
+			}
+			if len(fp.Records) != tc.records || next != tc.next || skipTo != tc.skipTo || (fp.Err != nil) != (tc.skipTo > 0) {
+				t.Errorf("got %d records, next offset %d, and err %v, want %d, %d, and an error to skip to %d",
+					len(fp.Records), next, fp.Err, tc.records, tc.next, tc.skipTo)
+			}
+		})
 	}
 }
 
 // A batch's claimed record count and a record's claimed header count are
 // limited to what the bytes can hold, since we allocate for every claimed
-// element before decoding any. TestEmptyBatchClaimingRecords runs in
+// element before decoding any. TestCorruptBatches runs in
 // parallel; this test measures allocation, so it does not.
 func TestBatchCountsBoundAllocation(t *testing.T) {
 	process := func(numRecords int32, records []byte) uint64 {

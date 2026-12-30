@@ -890,7 +890,10 @@ func (cl *Client) ResumeFetchPartitions(topicPartitions map[string][]int32) {
 
 // SetOffsets sets the partitions in setOffsets to the given offsets.
 // Fetching continues from the new offset. SetOffsets skips a partition that
-// is not being consumed and skips a negative offset.
+// is not being consumed and skips a negative offset. If you do not know the
+// leader epoch of an offset, set Epoch to -1. In a group, the next commit
+// commits the new offset, even if you did not finish or mark the records
+// that you polled before it.
 //
 // If using transactions, it is advised to just use a GroupTransactSession and
 // avoid this function entirely.

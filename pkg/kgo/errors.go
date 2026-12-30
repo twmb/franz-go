@@ -301,8 +301,6 @@ var (
 	// time after an epoch validation could not answer.
 	errResetAfterUndefinedEpoch = errors.New("resetting by time after an undefined epoch offset")
 
-	errFetchNoProgress = errors.New("fetch response contained record batches but none contained or exceeded the requested offset")
-
 	// Injected as a fake errored fetch when an OffsetFetch response
 	// repeatedly omits a partition we requested; the group coordinator
 	// answers every requested partition, so an omission is a broker bug
@@ -521,6 +519,22 @@ func (e *ErrDecompressTooLarge) Error() string {
 }
 
 func (*ErrDecompressTooLarge) Unwrap() error { return ErrMaxDecompress }
+
+// errUndecoded is returned from polls when we cannot decode a batch.
+type errUndecoded struct {
+	topic     string
+	partition int32
+	offset    int64 // the first offset that we want from the batch
+	skipTo    int64 // the offset after the batch, as far as we can tell
+	err       error
+}
+
+func (e *errUndecoded) Error() string {
+	return fmt.Sprintf("topic %s partition %d: unable to decode the batch at offset %d; use SetOffsets to skip to offset %d: %v",
+		e.topic, e.partition, e.offset, e.skipTo, e.err)
+}
+
+func (e *errUndecoded) Unwrap() error { return e.err }
 
 type errDecompress struct {
 	err error
