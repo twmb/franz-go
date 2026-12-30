@@ -475,9 +475,8 @@ func (sc *shareConsumer) poll(ctx context.Context, maxPollRecords int) Fetches {
 	}
 }
 
-// finalizePreviousPoll auto-accepts every record whose status is still pending
-// (or AckRenew -- renews do not persist across polls), from every poll that
-// returned since a poll last started.
+// finalizePreviousPoll auto-accepts every record from prior polls whose status
+// is still pending (or AckRenew -- renews do not persist across polls).
 func (sc *shareConsumer) finalizePreviousPoll() {
 	if len(sc.lastPolled) == 0 {
 		return
@@ -501,12 +500,13 @@ func (sc *shareConsumer) trackLastPolled(fetches Fetches) {
 }
 
 // MarkAcks sets the acknowledgement status for share group records.
-// If no records are provided, all records from the last poll (or polls, if you
-// poll concurrently) that have not already been marked are marked with the
-// given status. If specific records are provided, the status is applied to
-// each using the same per-record CAS rules as [Record.Ack]: terminal statuses
-// override an existing [AckRenew] but not another terminal, and a renew is
-// rejected if the record is already in any non-zero state.
+// If no records are provided, all records from the last poll that have
+// not already been marked are marked with the given status.
+// If specific records are provided, the status is applied to each
+// using the same per-record CAS rules as [Record.Ack]: terminal
+// statuses override an existing [AckRenew] but not another terminal,
+// and a renew is rejected if the record is already in any non-zero
+// state.
 func (cl *Client) MarkAcks(status AckStatus, rs ...*Record) {
 	if status < AckAccept || status > AckRenew {
 		return // unknown AckStatus value; silently ignore
