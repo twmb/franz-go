@@ -6885,6 +6885,122 @@ func TestClassicJoinRebalanceInProgressRejoins(t *testing.T) {
 	}
 }
 
+// A by-time lookup finds nothing on an empty partition. If a matching
+// record then arrives before the end lookup, falling back to that end
+// skips the record and the first fetch returns only the later one.
+func TestIssue1679(t *testing.T) {
+	t.Parallel()
+	const topic = "start-by-time"
+	start := time.Now().UnixMilli()
+	for _, test := range []struct {
+		name       string
+		offset     kgo.Offset
+		older      bool
+		wantOffset int64
+		wantValue  string
+	}{
+		{"AfterMilli", kgo.NewOffset().AfterMilli(start), false, 0, "during"},
+		{"LookbackOffset", kgo.LookbackOffset(time.Minute), false, 0, "during"},
+		{"no match", kgo.NewOffset().AfterMilli(start), true, 1, "after"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			c := newCluster(t, NumBrokers(1), SeedTopics(1, topic))
+			prod := newPlainClient(t, c)
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+			produce := func(value string) {
+				r := &kgo.Record{Topic: topic, Timestamp: time.Now(), Value: []byte(value)}
+				if err := prod.ProduceSync(ctx, r).FirstErr(); err != nil {
+					t.Errorf("producing %q: %v", value, err)
+				}
+			}
+			if test.older {
+				produceSync(t, prod, &kgo.Record{Topic: topic, Timestamp: time.UnixMilli(start - 1), Value: []byte("old")})
+			} else {
+				// Ignore the lookback's max timestamp probe. Count the
+				// remaining requests so the append lands between the two
+				// lookups whichever order the client issues them in.
+				var lists int
+				c.ControlKey(int16(kmsg.ListOffsets), func(req kmsg.Request) (kmsg.Response, error, bool) {
+					if req.(*kmsg.ListOffsetsRequest).Topics[0].Partitions[0].Timestamp == -3 {
+						return nil, nil, false
+					}
+					lists++
+					if lists == 2 {
+						c.SleepControl(func() { produce("during") })
+					}
+					return nil, nil, false
+				})
+			}
+			// The first fetch means the client has chosen its offset.
+			c.ControlKey(int16(kmsg.Fetch), func(kmsg.Request) (kmsg.Response, error, bool) {
+				c.DropControl()
+				c.SleepControl(func() { produce("after") })
+				return nil, nil, false
+			})
+			cl := newPlainClient(t, c,
+				kgo.ConsumeTopics(topic),
+				kgo.ConsumeStartOffset(test.offset),
+				kgo.FetchMaxWait(250*time.Millisecond),
+			)
+			r := consumeN(t, cl, 1, 2*time.Second)[0]
+			if r.Offset != test.wantOffset || string(r.Value) != test.wantValue {
+				t.Fatalf("first record at offset %d = %q, want offset %d = %q", r.Offset, r.Value, test.wantOffset, test.wantValue)
+			}
+		})
+	}
+}
+
+func TestIssue1679MixedOffsets(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		const topic = "mixed-offsets"
+		var stack VirtualNetwork
+		c := newCluster(t, NumBrokers(1), ListenFn(stack.Listen), SeedTopics(2, topic))
+		prod := newPlainClient(t, c, kgo.Dialer(stack.DialContext), kgo.RecordPartitioner(kgo.ManualPartitioner()))
+		start := time.Now()
+		produceSync(t, prod,
+			&kgo.Record{Topic: topic, Partition: 0, Timestamp: start.Add(-time.Second)},
+			&kgo.Record{Topic: topic, Partition: 0, Timestamp: start},
+			&kgo.Record{Topic: topic, Partition: 1},
+			&kgo.Record{Topic: topic, Partition: 1},
+			&kgo.Record{Topic: topic, Partition: 1},
+		)
+
+		// With metadata already loaded, At(2) sets the cursor directly.
+		// Miss both partitions on the first metadata request so both
+		// offsets are listed together when the client retries.
+		c.Fault(Fault{Keys: []kmsg.Key{kmsg.Metadata}, Topic: topic, Err: kerr.LeaderNotAvailable})
+		var mixed atomic.Bool
+		c.ControlKey(int16(kmsg.ListOffsets), func(req kmsg.Request) (kmsg.Response, error, bool) {
+			if len(req.(*kmsg.ListOffsetsRequest).Topics[0].Partitions) == 2 {
+				mixed.Store(true)
+			}
+			return nil, nil, false
+		})
+		cl := newPlainClient(t, c, kgo.Dialer(stack.DialContext),
+			kgo.MetadataMinAge(10*time.Millisecond),
+			kgo.FetchMaxWait(250*time.Millisecond),
+			kgo.ConsumePartitions(map[string]map[int32]kgo.Offset{topic: {
+				0: kgo.NewOffset().AfterMilli(start.UnixMilli()),
+				1: kgo.NewOffset().At(2),
+			}}),
+		)
+		got := consumeN(t, cl, 2, 3*time.Second)
+		if !mixed.Load() {
+			t.Fatal("expected both partitions in the same ListOffsets request")
+		}
+		want := map[int32]int64{0: 1, 1: 2}
+		for _, r := range got {
+			if offset, ok := want[r.Partition]; !ok || r.Offset != offset {
+				t.Fatalf("unexpected partition %d offset %d, remaining offsets %v", r.Partition, r.Offset, want)
+			}
+			delete(want, r.Partition)
+		}
+	})
+}
+
 // A record produced with an already canceled context is failed rather than
 // buffered, even while an earlier batch for its partition is in flight.
 func TestIssue1632(t *testing.T) {
