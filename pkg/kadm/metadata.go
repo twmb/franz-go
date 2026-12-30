@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"sort"
+	"sync"
 
 	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
@@ -497,6 +498,9 @@ func (cl *Client) ListCommittedOffsets(ctx context.Context, topics ...string) (L
 // the current end offset. A negative millisecond, a time before 1970, lists the
 // start offsets, without timestamps.
 //
+// Kafka 0.10.0 and older look up whole segments by time and return no
+// timestamps, so with those brokers an offset can be before the millisecond.
+//
 // If any topics being listed do not exist, a special -1 partition is added
 // to the response with the expected error code kerr.UnknownTopicOrPartition.
 //
@@ -515,25 +519,26 @@ func (cl *Client) ListOffsetsAfterMilli(ctx context.Context, millisecond int64, 
 	// would return the end past that record.
 	ends, endErr := cl.listTopicOffsets(ctx, 0, -1, tds)
 	list, err := cl.listTopicOffsets(ctx, 0, millisecond, tds)
-	var missingEnd bool
+	listStarts := sync.OnceValues(func() (ListedOffsets, error) { return cl.listTopicOffsets(ctx, 0, -2, tds) })
+	var missingErr error
 	for t, ps := range list {
-		tends := ends[t]
 		for p, o := range ps {
-			if o.Err != nil || o.Offset != -1 {
+			if o.Err != nil || o.Offset >= 0 {
 				continue
 			}
-			if end, ok := tends[p]; ok {
-				ps[p] = end
+			from, fromErr := ends, endErr
+			if o.Offset == -2 { // an empty ListOffsets v0 answer
+				from, fromErr = listStarts()
+			}
+			if o, ok := from.Lookup(t, p); ok {
+				ps[p] = o
 			} else {
 				delete(ps, p)
-				missingEnd = true
+				missingErr = fromErr
 			}
 		}
 	}
-	if missingEnd {
-		err = mergeShardErrs(endErr, err)
-	}
-	return list, err
+	return list, mergeShardErrs(missingErr, err)
 }
 
 func (cl *Client) listOffsets(ctx context.Context, isolation int8, timestamp int64, topics []string) (ListedOffsets, error) {
@@ -570,11 +575,22 @@ func (cl *Client) listTopicOffsets(ctx context.Context, isolation int8, timestam
 				if err := maybeAuthErr(p.ErrorCode); err != nil {
 					return err
 				}
+				offset := p.Offset
+				if old := p.OldStyleOffsets; len(old) > 0 {
+					offset = old[0]
+				} else if resp.Version == 0 && timestamp >= 0 && p.ErrorCode == 0 {
+					// v0 lists the start offsets of the segments last
+					// modified at or before timestamp. If there are none,
+					// any segment can have the first matching record, so
+					// we use -2. ListOffsetsAfterMilli turns -2 into the
+					// log start.
+					offset = -2
+				}
 				lt[p.Partition] = ListedOffset{
 					Topic:       t.Topic,
 					Partition:   p.Partition,
 					Timestamp:   p.Timestamp,
-					Offset:      p.Offset,
+					Offset:      offset,
 					LeaderEpoch: p.LeaderEpoch,
 					Err:         kerr.ErrorForCode(p.ErrorCode),
 				}

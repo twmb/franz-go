@@ -5647,6 +5647,30 @@ func TestListOffsetsV0(t *testing.T) {
 	check("before everything", list(0, 10), nil)
 	check("after everything", list(time.Now().Add(time.Hour).UnixMilli(), 10), []int64{3, 2, 1, 0})
 
+	adm := kadm.NewClient(cl)
+	for _, test := range []struct {
+		name string
+		list func(context.Context, ...string) (kadm.ListedOffsets, error)
+		want int64
+	}{
+		{"start", adm.ListStartOffsets, 0},
+		{"end", adm.ListEndOffsets, 3},
+		{"before everything", func(ctx context.Context, topics ...string) (kadm.ListedOffsets, error) {
+			return adm.ListOffsetsAfterMilli(ctx, 0, topics...)
+		}, 0},
+		{"after everything", func(ctx context.Context, topics ...string) (kadm.ListedOffsets, error) {
+			return adm.ListOffsetsAfterMilli(ctx, time.Now().Add(time.Hour).UnixMilli(), topics...)
+		}, 3},
+	} {
+		listed, err := test.list(ctx, topic)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if o, _ := listed.Lookup(topic, 0); o.Offset != test.want {
+			t.Errorf("kadm %s: got offset %d, want %d", test.name, o.Offset, test.want)
+		}
+	}
+
 	// A timestamp equal to segment 1's modification time lists from the
 	// last segment modified at or before it down to the first.
 	mid := pd.segments[1].lastModified
