@@ -432,6 +432,8 @@ func (cfg *cfg) validate() error {
 		if cfg.dialTLS != nil {
 			return errors.New("cannot set both Dialer and DialTLSConfig")
 		}
+	} else if cfg.dialTimeout < 0 { // net.Dialer fails every dial
+		return fmt.Errorf("invalid negative dial timeout %v", cfg.dialTimeout)
 	}
 
 	if len(cfg.group) > 0 {
@@ -521,14 +523,8 @@ func (cfg *cfg) validate() error {
 		return errors.New("RewindOffset is only valid as ConsumeResetOffset, not as ConsumeStartOffset")
 	}
 
-	// These options take a value; if explicitly set to "" it is a mistake (an
-	// empty transactional or instance ID is not valid). Both are *string so an
-	// explicit "" is distinguishable from unset (nil). ConsumerGroup and
-	// ShareGroup are plain strings, indistinguishable from unset, so they are
-	// not checked here.
-	if cfg.txnID != nil && *cfg.txnID == "" {
-		return errors.New("invalid empty TransactionalID")
-	}
+	// We do not reject an empty ConsumerGroup or ShareGroup: both are
+	// plain strings, where "" is the same as unset.
 	if cfg.instanceID != nil && *cfg.instanceID == "" {
 		return errors.New("invalid empty InstanceID")
 	}
@@ -1603,7 +1599,8 @@ func TransactionTimeout(timeout time.Duration) ProducerOpt {
 // ShareFetch is in flight, no acks can be sent to the broker, so a long
 // MaxWait stalls ack delivery for that entire window.
 func FetchMaxWait(wait time.Duration) ConsumerOpt {
-	return consumerOpt{func(cfg *cfg) { cfg.maxWait = int32(wait.Milliseconds()) }}
+	millis := max(-math.MaxInt32, min(wait.Milliseconds(), math.MaxInt32)) // math.MinInt32 means unset
+	return consumerOpt{func(cfg *cfg) { cfg.maxWait = int32(millis) }}
 }
 
 // FetchMaxBytes sets the maximum amount of bytes a broker will try to send
