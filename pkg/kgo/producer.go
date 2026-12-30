@@ -1042,12 +1042,17 @@ type producerID struct {
 // The producer ID and epoch of an EndTxn, and whether the EndTxn commits.
 // EndTransaction recovers the producer ID after the EndTxn ends the
 // transaction if recoverID is set: the EndTxn is an abort at a producer ID that
-// needs recovery.
+// needs recovery. forcedAbort is set when EndTransaction turned a caller's
+// TryCommit into an abort because nothing was confirmed as added to the
+// transaction; mayHaveBegun is set when the abort was speculative and Kafka
+// may answer INVALID_TXN_STATE because no transaction was begun.
 type sentEndTxn struct {
-	id        int64
-	epoch     int16
-	commit    bool
-	recoverID bool
+	id           int64
+	epoch        int16
+	commit       bool
+	recoverID    bool
+	forcedAbort  bool
+	mayHaveBegun bool
 }
 
 // producerID returns, loading if necessary, the client's producer ID for idempotent

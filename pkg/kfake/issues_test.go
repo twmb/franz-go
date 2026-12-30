@@ -4469,7 +4469,11 @@ func TestEndTxnUnconfirmedRetry(t *testing.T) {
 		{name: "abort-then-commit", flip: true, wantMsg: "again with TryAbort"},
 		{name: "commit-concurrent", commit: true, concurrent: true, wantEnds: 1},
 		{name: "tv1-commit-purged", tv1: true, commit: true, purge: true, wantEnds: 1},
+		{name: "tv1-abort-purged", tv1: true, purge: true, wantEnds: 1},
+		{name: "tv1-abort-purged-then-commit", tv1: true, purge: true, flip: true, wantMsg: "again with TryAbort"},
+		{name: "abort-purged-then-commit", purge: true, flip: true, wantMsg: "again with TryAbort"},
 		{name: "commit-failed-produce", commit: true, failProd: true, wantEnds: 1},
+		{name: "abort-failed-produce-then-commit", failProd: true, flip: true, wantMsg: "again with TryAbort"},
 		{name: "commit-fenced", commit: true, flip: true, firstErr: kerr.ProducerFenced, wantErr: kerr.ProducerFenced},
 		{name: "commit-abortable", commit: true, flip: true, firstErr: kerr.TransactionAbortable, wantEnds: 1},
 		{name: "abortable-takeover", commit: true, flip: true, firstErr: kerr.TransactionAbortable, takeover: true, wantErr: kerr.ProducerFenced, wantEnds: 1},
@@ -4662,7 +4666,13 @@ func TestEndTxnUnconfirmedRetry(t *testing.T) {
 					t.Fatalf("begin after the retry failed: got %v, want %v", err, test.wantErr)
 				}
 			}
-			if test.wantErr != nil || test.wantMsg != "" || test.committed || test.purge {
+			if test.wantErr != nil || test.wantMsg != "" || test.committed {
+				return
+			}
+			if test.purge {
+				if err := cl.BeginTransaction(); err != nil {
+					t.Fatalf("begin after purged retry: %v", err)
+				}
 				return
 			}
 			if test.initErr != nil {
