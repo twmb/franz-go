@@ -3518,7 +3518,7 @@ func TestPersistShareGroupRestart(t *testing.T) {
 					sg := c.shareGroups.getOrCreate(group)
 					sg.partitions.set(topic, 0, sharePartition{records: make(map[int64]shareRecord)})
 					size := c.groupsLogSize
-					sg.releaseRecordsForSession("m", &shareSession{partitions: map[uuid]map[int32]bool{c.data.t2id[topic]: {0: false}}})
+					sg.releaseRecordsForSession("m", &shareSession{cc: &clientConn{b: c.bs[0]}, partitions: map[uuid]map[int32]bool{c.data.t2id[topic]: {0: false}}})
 					if c.groupsLogSize != size {
 						t.Error("closing a session that held no record wrote to groups.log")
 					}

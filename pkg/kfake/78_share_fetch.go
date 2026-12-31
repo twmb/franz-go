@@ -344,7 +344,7 @@ func (c *Cluster) handleShareFetch(creq *clientReq, w *watchShareFetch) (kmsg.Re
 				}
 				continue
 			}
-			if pd.leader.node != creq.cc.b.node {
+			if pd.leader != creq.cc.b {
 				if gone(topicID, p) {
 					continue
 				}

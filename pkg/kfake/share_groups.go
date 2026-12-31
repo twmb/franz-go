@@ -124,7 +124,7 @@ type (
 		epoch      int32
 		partitions map[uuid]map[int32]bool // topicID -> partition -> requiresUpdate
 		names      map[uuid]string         // topic name when the topic joined, "" if unknown then
-		cc         *clientConn             // owning connection, for disconnect cleanup
+		cc         *clientConn             // the connection that created the session; its drop ends the session
 	}
 
 	// watchShareFetch suspends a ShareFetch request until new records are
@@ -1006,10 +1006,10 @@ func (g *shareGroup) kill() {
 	g.c.persistGroupEntry(groupLogEntry{Type: "deleteGroup", Group: g.name})
 }
 
-// releaseRecordsForSession releases records acquired by memberID only for
-// partitions tracked by the given session. This is used during session
-// close (ShareAcknowledge/ShareFetch epoch=-1) to avoid releasing records
-// from other sessions on different brokers.
+// releaseRecordsForSession releases the records that memberID acquired on the
+// session's partitions. The member can have a session on each broker: its
+// records on other partitions, and on partitions that moved to another broker,
+// stay acquired.
 func (g *shareGroup) releaseRecordsForSession(memberID string, session *shareSession) bool {
 	maxDelivery := g.c.shareMaxDeliveryAttempts(g.name)
 	released := false
@@ -1019,6 +1019,9 @@ func (g *shareGroup) releaseRecordsForSession(memberID string, session *shareSes
 			continue
 		}
 		for partition := range parts {
+			if pd, ok := g.c.data.tps.getp(topicName, partition); !ok || pd.leader != session.cc.b {
+				continue
+			}
 			sp, ok := g.partitions.getp(topicName, partition)
 			if !ok {
 				continue
@@ -1253,7 +1256,7 @@ func (g *shareGroup) processShareAcks(
 			// UNKNOWN_TOPIC_OR_PARTITION, and creates no state.
 			pd, ok := g.c.data.tps.getp(topicName, ap.partition)
 			shp, hasState := g.partitions.getp(topicName, ap.partition)
-			if !ok || pd.leader.node != creq.cc.b.node || !hasState || shp.spso == -1 {
+			if !ok || pd.leader != creq.cc.b || !hasState || shp.spso == -1 {
 				onPartition(at.topicID, ap.partition, kerr.UnknownTopicOrPartition.Code)
 				continue
 			}

@@ -2933,6 +2933,8 @@ func TestShareGroupStartOffset(t *testing.T) {
 // TestShareGroupLeaderMoveDropsAcquisitions verifies that a partition's new
 // leader does not know the old leader's acquisitions, as in Kafka: records
 // acquired before the move are available again at their prior delivery count.
+// If a connection to the old leader drops after the move, records acquired
+// from the new leader stay acquired.
 func TestShareGroupLeaderMoveDropsAcquisitions(t *testing.T) {
 	t.Parallel()
 
@@ -2967,6 +2969,30 @@ func TestShareGroupLeaderMoveDropsAcquisitions(t *testing.T) {
 	}
 	if got != 2 {
 		t.Fatalf("B got %d records after the move, want 2", got)
+	}
+
+	// A member has a session with the old leader, and acquires both records
+	// from the new leader. The connection to the old leader then drops,
+	// which does not release the records.
+	const group2 = group + "2"
+	produceShareN(t, c, topic, group2, 0)
+	cl, cl2 := newPlainClient(t, c), newPlainClient(t, c)
+	member, topicID := joinShareGroupRaw(t, cl2, group2, topic)
+	old := c.LeaderFor(topic, 0)
+	rawShareFetch(t, cl.Broker(int(old)), group2, member, topicID, 0)
+	if err := c.MoveTopicPartition(topic, 0, 1-old); err != nil {
+		t.Fatal(err)
+	}
+	if _, n := rawShareFetch(t, cl2.Broker(int(1-old)), group2, member, topicID, 0); n != 2 {
+		t.Fatalf("acquired %d records from the new leader, want 2", n)
+	}
+	cl.Close()
+	waitFor(t, 10*time.Second, "the drop never ended the session with the old leader", func() (ended bool) {
+		c.admin(func() { ended = c.shareGroups.sessions[shareSessionKey{group2, member, old}] == nil })
+		return ended
+	})
+	if code := rawShareAck(t, cl2.Broker(int(1-old)), group2, member, topicID, 1, 0, 1, int8(kgo.AckAccept)); code != 0 {
+		t.Errorf("ack after the connection to the old leader dropped: %v", kerr.ErrorForCode(code))
 	}
 }
 
