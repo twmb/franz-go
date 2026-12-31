@@ -3092,9 +3092,6 @@ func (s *source) processSharePartition(topicName string, cursor *shareCursor, se
 			}
 		},
 	}
-	fp := FetchPartition{Partition: rp.Partition, HighWatermark: -1, LastStableOffset: -1, LogStartOffset: -1}
-	var undecoded []undecodedOffsets
-	fp.Records, undecoded = decodeShareBatches(opts, &fakePart, sc.cfg.decompressor)
 
 	// Defense: validate AcquiredRecords. The two-pointer scan
 	// below assumes the ranges are sorted by FirstOffset, non-
@@ -3159,6 +3156,13 @@ func (s *source) processSharePartition(topicName string, cursor *shareCursor, se
 			rp.AcquiredRecords = out
 		}
 	}
+	if len(rp.AcquiredRecords) > 0 {
+		opts.acquired = rp.AcquiredRecords[0].FirstOffset
+	}
+
+	fp := FetchPartition{Partition: rp.Partition, HighWatermark: -1, LastStableOffset: -1, LogStartOffset: -1}
+	var undecoded []undecodedOffsets
+	fp.Records, undecoded = decodeShareBatches(opts, &fakePart, sc.cfg.decompressor)
 
 	// Filter to acquired records and gaps using a two-pointer scan. Of the
 	// offsets that we acquired but could not decode, we reject those from
@@ -3288,11 +3292,6 @@ func decodeShareBatches(opts ProcessFetchPartitionOpts, rp *kmsg.FetchResponseTo
 		tooLarge, isTooLarge := errors.AsType[*ErrDecompressTooLarge](fp.Err)
 		if open && (next > opts.Offset || isTooLarge) {
 			first := int64(binary.BigEndian.Uint64(in))
-			if first < opts.Offset { // an earlier batch, which does not end the range
-				if first = next; isTooLarge {
-					first = tooLarge.Offset
-				}
-			}
 			if len(fp.Records) > 0 {
 				first = min(first, fp.Records[0].Offset) // a compressed v0 or v1 set starts with its last offset
 			}
@@ -3312,6 +3311,7 @@ func decodeShareBatches(opts ProcessFetchPartitionOpts, rp *kmsg.FetchResponseTo
 			undecoded = append(undecoded, undecodedOffsets{next, math.MaxInt64, fp.Err})
 			open = true
 		}
+		opts.prevEnd = opts.Offset
 	}
 	return records, undecoded
 }

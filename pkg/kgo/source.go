@@ -1784,6 +1784,11 @@ type ProcessFetchPartitionOpts struct {
 	// error, what follows the batch that did not decode, else what starts
 	// with the first batch that we did not decode, if any.
 	rest *[]byte
+
+	// prevEnd is the offset after the previous batch in the response, and
+	// acquired is the first offset that a share fetch acquired. We compare
+	// the first offset of a batch to these.
+	prevEnd, acquired int64
 }
 
 // ProcessFetchPartition processes all records in all batches or message sets
@@ -1826,8 +1831,9 @@ func ProcessFetchPartition(o ProcessFetchPartitionOpts, rp *kmsg.FetchResponseTo
 	// we "abstract" away the high level stuff into a check function just
 	// below, and then switch based on the magic for how to process.
 	var (
-		in    = rp.RecordBatches // starts with the batch that we are processing
-		asked = o.Offset         // the offset that we want from that batch
+		in     = rp.RecordBatches // starts with the batch that we are processing
+		asked  = o.Offset         // the offset that we want from that batch
+		skipTo int64              // the offset after a batch that did not decode, if we know it
 
 		r           readerFrom
 		kind        string
@@ -1925,6 +1931,32 @@ func ProcessFetchPartition(o ProcessFetchPartitionOpts, rp *kmsg.FetchResponseTo
 			break
 		}
 
+		// The CRC does not cover the first offset, but batches are in
+		// offset order. The first offset is too low if the batch starts
+		// before the previous one ends. It is too high if the batch ends
+		// after a later one starts. Some old clients produced v1 sets
+		// with the offset 0.
+		first, end := batchOffsets(in)
+		if in[16] == 2 || first != 0 {
+			at := max(o.Offset, o.acquired)
+			if first < o.prevEnd {
+				skipTo = max(o.prevEnd+end-first, o.Offset+1)
+			} else if first > at {
+				next, before := nextBatch(in[length:], at, o.prevEnd)
+				if next < end && before { // before 4.1, as above
+					in = in[length:]
+					continue
+				} else if next < end {
+					skipTo = min(at+end-first, next) // `at` can be in the middle of the batch
+				}
+			}
+			if skipTo > 0 {
+				fp.Err = fmt.Errorf("the first offset %d is out of order", first)
+				break
+			}
+		}
+		o.prevEnd = end
+
 		var m FetchBatchMetrics
 
 		switch t := r.(type) {
@@ -1975,7 +2007,10 @@ func ProcessFetchPartition(o ProcessFetchPartitionOpts, rp *kmsg.FetchResponseTo
 	if fp.Err != nil && rp.ErrorCode == 0 {
 		// ErrDecompressTooLarge already says which offset to skip to.
 		if _, ok := errors.AsType[*ErrDecompressTooLarge](fp.Err); !ok {
-			fp.Err = &errUndecoded{o.Topic, o.Partition, asked, offsetAfterBatch(in, o.Offset+1, rp.HighWatermark), fp.Err}
+			if skipTo == 0 {
+				skipTo = offsetAfterBatch(in, o.Offset+1, rp.HighWatermark)
+			}
+			fp.Err = &errUndecoded{o.Topic, o.Partition, asked, skipTo, fp.Err}
 		}
 	}
 	if o.rest != nil {
@@ -1988,6 +2023,37 @@ func ProcessFetchPartition(o ProcessFetchPartitionOpts, rp *kmsg.FetchResponseTo
 		*o.rest = in
 	}
 	return fp, o.Offset
+}
+
+// batchOffsets returns the first offset of a batch and the offset after its
+// last, from the header. A v0 or v1 set has only its last offset.
+func batchOffsets(in []byte) (first, end int64) {
+	first = int64(binary.BigEndian.Uint64(in))
+	if in[16] < 2 {
+		return first, first + 1
+	}
+	return first, first + int64(int32(binary.BigEndian.Uint32(in[23:]))) + 1
+}
+
+// nextBatch returns the first offset of the first batch that ends after `at`,
+// or MaxInt64 if there is none, and whether what is before that batch is also
+// before `at`. We ignore a batch with a first offset that is too low: `in`
+// follows a batch that is itself after prevEnd.
+func nextBatch(in []byte, at, prevEnd int64) (next int64, before bool) {
+	for len(in) >= 27 {
+		if first, end := batchOffsets(in); first >= max(prevEnd, 1) {
+			if end > at {
+				return first, before || first <= at
+			}
+			before = true
+		}
+		length := int64(binary.BigEndian.Uint32(in[8:])) + 12
+		if length > int64(len(in)) {
+			break
+		}
+		in = in[length:]
+	}
+	return math.MaxInt64, false
 }
 
 // offsetAfterBatch returns the offset to pass to SetOffsets to skip the batch

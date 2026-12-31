@@ -304,6 +304,18 @@ func TestCorruptBatches(t *testing.T) {
 		{name: "length", set: length, next: 10, skipTo: 15},
 		{name: "compacted, with no next batch", set: corrupt(17, encodeV2Batch(10, 4, 3, one)), next: 10, skipTo: 13},
 		{name: "compacted, with a next batch", set: slices.Concat(corrupt(17, encodeV2Batch(10, 4, 3, one)), encodeV2Batch(15, 0, 1, one)), next: 10, skipTo: 15},
+		{name: "first offset too high", set: slices.Concat(encodeV2Batch(99, 1, 1, one), encodeV2Batch(20, 0, 1, one)), next: 10, skipTo: 12},
+		{name: "first offset too high, and we start in the middle of the batch", set: slices.Concat(encodeV2Batch(99, 4, 5, one), encodeV2Batch(12, 0, 1, one)), next: 10, skipTo: 12},
+		{name: "first offset too high, before the batch that we want", set: slices.Concat(encodeV2Batch(99, 1, 1, one), whole), records: 1, next: 11},
+		{name: "first offset too high, before the gap that we are in", set: slices.Concat(encodeV2Batch(99, 1, 1, one), encodeV2Batch(9, 0, 1, one), encodeV2Batch(12, 0, 1, one)), records: 1, next: 13},
+		{name: "first offset too low", set: slices.Concat(encodeV2Batch(10, 1, 1, one), encodeV2Batch(11, 2, 1, one), encodeV2Batch(20, 0, 1, one)), records: 1, next: 12, skipTo: 15},
+		{name: "first offset too low, after a gap", set: slices.Concat(whole, encodeV2Batch(13, 0, 1, one), encodeV2Batch(10, 2, 1, one), encodeV2Batch(20, 0, 1, one)), records: 2, next: 14, skipTo: 17},
+		{name: "first offset below 0", set: encodeV2Batch(-5, 2, 1, one), next: 10, skipTo: 11},
+		{name: "v1 offset too low", set: slices.Concat(whole, wrapLegacySet(1, 3, encodeLegacyMsg(1, 0, 0, 0, nil))), records: 1, next: 11, skipTo: 12},
+		{name: "v1 offset 0", set: slices.Concat(whole, wrapLegacySet(1, 0, encodeLegacyMsg(1, 0, 0, 0, nil))), records: 1, next: 11},
+		{name: "starts before the offset, after a batch that ends before it", set: slices.Concat(encodeV2Batch(5, 1, 1, one), encodeV2Batch(9, 1, 1, one)), next: 11},
+		{name: "starts after the offset", set: slices.Concat(encodeV2Batch(12, 0, 1, one), encodeV2Batch(13, 0, 1, one)), records: 2, next: 14},
+		{name: "cut off, with an offset that is too low", set: slices.Concat(encodeV2Batch(12, 0, 1, one), encodeV2Batch(5, 0, 1, one)[:40]), records: 1, next: 13},
 		{name: "ends past the log", set: corrupt(17, encodeV2Batch(10, 990, 1, one)), next: 10, skipTo: 11},
 		{name: "ends before the offset", set: corrupt(17, encodeV2Batch(5, 4, 1, one)), next: 10, skipTo: 11},
 		{name: "ends before the offset, but the header says after", set: slices.Concat(corrupt(17, encodeV2Batch(5, 99, 1, one)), whole), records: 1, next: 11},
@@ -353,22 +365,27 @@ func TestShareUndecodedOffsets(t *testing.T) {
 		rng := rand.New(rand.NewPCG(seed, 0))
 		var (
 			set     []byte
-			want    []int  // by offset
-			limit   []int  // by offset, the most that an error can say to skip to
-			good    []byte // a batch from before what we are at
+			begin   = rng.IntN(8)
+			want    = make([]int, begin) // by offset
+			limit   []int                // by offset, the most that an error can say to skip to
+			at      = int64(begin)       // the offset that the client wants next
+			before  = at                 // `at` before the last batch
 			lastBad bool
-			behind  bool // we ended with an earlier batch after a corrupt one
+			last    int  // the kind of the last batch
+			tooHigh bool // a batch has a first offset that is too high
 			lost    bool // a length is too short, so we cannot find the batches after it
 		)
-		for range rng.IntN(6) {
-			kind, start := rng.IntN(11), len(want)
-			if behind && kind == 1 {
-				kind = 2 // after an earlier batch, we release an empty one: as good as a gap
+		for n := rng.IntN(6); n > 0 || last == 3; n-- {
+			kind, start := rng.IntN(12), len(want)
+			if (last == 3 || last == 11) && (kind == 3 || kind == 11) || last == 6 && kind == 3 {
+				kind = 2 // the batches around a damaged one show that it is
 			}
-			bad := kind > 3
-			for range rng.IntN(3) { // offsets that no batch has: next to a corrupt batch, we cannot know that
-				if want = append(want, gap); lastBad || bad && kind != 4 {
-					want[len(want)-1] = undecoded
+			bad := kind > 2
+			if len(set) > 0 || begin == 0 {
+				for range rng.IntN(3) { // offsets that no batch has: next to a corrupt batch, we cannot know that
+					if want = append(want, gap); lastBad || bad && kind != 4 {
+						want[len(want)-1] = undecoded
+					}
 				}
 			}
 			base := int64(len(want))
@@ -409,19 +426,29 @@ func TestShareUndecodedOffsets(t *testing.T) {
 				binary.BigEndian.PutUint32(batch[8:], uint32(len(batch)-12))
 			case 10: // the length is too short
 				binary.BigEndian.PutUint32(batch[8:], uint32(rng.IntN(len(batch)-12)))
+			case 3: // the first offset is too high
+				binary.BigEndian.PutUint64(batch, uint64(base+10))
+			case 11: // the first offset is too low
+				first := int64(-1)
+				if at > int64(begin) { // else we have no earlier batch to compare with
+					first += rng.Int64N(max(before-2, 1) + 1) // the batch ends before the last one starts
+				}
+				binary.BigEndian.PutUint64(batch, uint64(first))
 			}
-			if kind > 4 {
+			if bad && kind != 4 {
 				copy(want[base:], []int{undecoded, undecoded, undecoded})
 			}
 			for i := start; lost && i < len(want); i++ {
 				want[i] = undecoded
 			}
 			lost = lost || kind == 10
-			set, lastBad, behind = append(set, batch...), lost || bad && kind != 9, false // we know where a batch over the limit ends
-			if kind == 3 {
-				set, good = append(set, batch...), batch // a repeated batch
-			} else if bad && lastBad && !lost && good != nil && rng.IntN(2) == 0 {
-				set, behind = append(set, good...), true
+			set, lastBad = append(set, batch...), lost || bad && kind != 9 // we know where a batch over the limit ends
+			last, before, tooHigh = kind, at, tooHigh || kind == 3
+			switch {
+			case kind == 4:
+				at = base + 1
+			case !bad || kind == 9:
+				at = int64(len(want))
 			}
 		}
 		if len(set) > 0 && rng.IntN(4) == 0 { // the broker cut off one more batch, and we acquire nothing from there on
@@ -433,7 +460,7 @@ func TestShareUndecodedOffsets(t *testing.T) {
 				}
 			}
 		}
-		if len(want) == 0 {
+		if len(want) == begin {
 			continue
 		}
 		for len(limit) < len(want) {
@@ -443,9 +470,9 @@ func TestShareUndecodedOffsets(t *testing.T) {
 		rp := kmsg.NewShareFetchResponseTopicPartition()
 		rp.Records = set
 		acquired := make([]bool, len(want))
-		for at := 0; at < len(want); {
+		for at := begin; at < len(want); {
 			n := min(1+rng.IntN(6), len(want)-at)
-			if rng.IntN(3) > 0 {
+			if rng.IntN(3) > 0 || at == begin && tooHigh { // the batch that we acquired first is the first that Kafka returns
 				rp.AcquiredRecords = append(rp.AcquiredRecords, kmsg.ShareFetchResponseTopicPartitionAcquiredRecord{
 					FirstOffset: int64(at), LastOffset: int64(at + n - 1), DeliveryCount: 1,
 				})

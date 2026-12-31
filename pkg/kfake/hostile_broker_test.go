@@ -88,7 +88,9 @@ func TestSkipCorruptBatches(t *testing.T) {
 			{nil, []string{"15", "16", "17"}},
 			{func(b []byte) { b[len(b)-8] = 0x7e; sealBatch(b) }, []string{"18", "19", "skip to 21"}}, // length of the last record
 			{nil, []string{"21", "22", "23"}},
-			{func(b []byte) { b[7] = 0 }, []string{"skip to 25", "skip to 26", "skip to 27"}}, // first offset
+			{func(b []byte) { b[5] = 1 }, []string{"skip to 27"}}, // first offset, too high
+			{nil, []string{"27", "28", "29"}},
+			{func(b []byte) { b[7] = 0 }, []string{"skip to 31", "skip to 32", "skip to 33"}}, // first offset, too low
 		} {
 			batch := timestampBatch([]int64{1, 1, 1})
 			binary.BigEndian.PutUint64(batch, uint64(3*len(log)))
