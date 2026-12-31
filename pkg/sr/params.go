@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 )
 
 // Param is a parameter that can be passed to various APIs. Each API documents
@@ -165,8 +166,13 @@ func mergeParams(p ...Param) Param {
 		if p.hardDelete {
 			merged.hardDelete = p.hardDelete
 		}
-		if p.rawParams != nil {
-			merged.rawParams = p.rawParams
+		if len(p.rawParams) > 0 {
+			if merged.rawParams == nil {
+				merged.rawParams = make(url.Values, len(p.rawParams))
+			}
+			for key, values := range p.rawParams {
+				merged.rawParams[key] = slices.Clone(values)
+			}
 		}
 	}
 	return merged
