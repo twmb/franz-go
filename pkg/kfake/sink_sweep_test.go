@@ -891,8 +891,9 @@ func TestLeaderHintMovesWithoutBackoff(t *testing.T) {
 // fail with context.DeadlineExceeded, not with the other partition's
 // context.Canceled, and that a partition whose context did not end succeeds.
 //
-// The load starts while the topic itself is loading, and must still use the
-// context of the record that waited for the topic.
+// Partition 0's record waits for the topic to load. The producer ID load must
+// start after that record is buffered, so that the load uses the record's
+// context.
 func TestProduceProducerIDCancelKeepsEachContextsError(t *testing.T) {
 	t.Parallel()
 	const topic = "foo"

@@ -1734,9 +1734,8 @@ type recBuf struct {
 
 	// failing is set when we encounter a temporary partition error during
 	// producing, such as UnknownTopicOrPartition (signifying the partition
-	// moved to a different broker). A new buffer starts with this set, so
-	// that nothing is sent until the records that waited for the topic to
-	// load are buffered.
+	// moved to a different broker). A new buffer starts with this set,
+	// until the records that waited for the topic to load are buffered.
 	//
 	// It is always cleared on metadata update.
 	failing bool
@@ -2023,8 +2022,8 @@ func (recBuf *recBuf) failAllRecords(err error) {
 // anything to send.
 //
 // This is called once a new buffer has the records that waited for its topic,
-// after a buffer moves to another sink, and when a metadata update sees that a
-// buffer's sink did not change.
+// after a buffer moves to another sink, and when a metadata update or a leader
+// hint leaves a buffer on its sink.
 func (recBuf *recBuf) clearFailing() {
 	recBuf.mu.Lock()
 	defer recBuf.mu.Unlock()

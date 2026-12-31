@@ -487,8 +487,9 @@ func (c *consumer) waitReady(ctx context.Context, closed <-chan struct{}) error 
 	return err
 }
 
-// allowFetch adds a poll to pollActive and wakes the current session's fetch
-// manager. We add first, so that a new session's manager counts this poll.
+// allowFetch adds a poll to pollActive and wakes the fetch manager of the
+// current session, or of the share consumer. We add first, so that a new
+// session's manager counts this poll.
 func (c *consumer) allowFetch() {
 	c.pollActive.Add(1)
 	fm := &c.loadSession().fetchManager
