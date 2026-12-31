@@ -5784,11 +5784,7 @@ func TestShareGroupRecyclePoolAliasing(t *testing.T) {
 
 	// Batch 1 (offsets 0..2): produce, poll, Recycle all without Acking.
 	produceNStrings(t, admin, topic, 3)
-	var batch1 []*kgo.Record
-	for len(batch1) < 3 {
-		fs := consumer.PollFetches(ctx)
-		fs.EachRecord(func(r *kgo.Record) { batch1 = append(batch1, r) })
-	}
+	batch1 := consumeN(t, consumer, 3, 10*time.Second)
 	batch1Addrs := []*kgo.Record{batch1[0], batch1[1], batch1[2]}
 	for _, r := range batch1 {
 		r.Recycle()
@@ -5799,11 +5795,7 @@ func TestShareGroupRecyclePoolAliasing(t *testing.T) {
 	produceNStrings(t, admin, topic, 3)
 	time.Sleep(500 * time.Millisecond)
 
-	var batch2 []*kgo.Record
-	for len(batch2) < 3 {
-		fs := consumer.PollFetches(ctx)
-		fs.EachRecord(func(r *kgo.Record) { batch2 = append(batch2, r) })
-	}
+	batch2 := consumeN(t, consumer, 3, 10*time.Second)
 
 	// Sanity: confirm the pool reused the slice so batch 2's
 	// *Record pointers coincide with batch 1's (proving we are

@@ -76,7 +76,9 @@ func pollDataLoss(cl *kgo.Client, timeout time.Duration) (dl *kgo.ErrDataLoss, r
 // timestamp, and nothing is in flight until the topic is resumed.
 func consumeThenPause(t *testing.T, cl *kgo.Client, topic string, n int) {
 	t.Helper()
-	fs := cl.PollRecords(context.Background(), n)
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	fs := cl.PollRecords(ctx, n)
 	if err := fs.Err(); err != nil {
 		t.Fatal(err)
 	}
