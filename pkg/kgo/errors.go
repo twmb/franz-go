@@ -494,9 +494,10 @@ func (e *ErrGroupSession) Unwrap() error { return e.Err }
 
 // ErrDecompressTooLarge is returned from PollFetches when a batch would
 // decompress to more than [MaxDecompressBatchBytes]. The client stops
-// consuming the partition: it is not fetched again until you [SetOffsets]
-// it past the batch, to NextOffset. Alternatively, create a new client with
-// a larger bound.
+// consuming the partition: it is not fetched again until [Client.SetOffsets]
+// moves the partition or until the partition is assigned to the client again.
+// To skip the batch, set NextOffset. Alternatively, create a new client with a
+// larger bound.
 type ErrDecompressTooLarge struct {
 	// Topic is the topic the batch is in.
 	Topic string

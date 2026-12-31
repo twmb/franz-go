@@ -203,10 +203,10 @@ type cursor struct {
 	// request or when the source is stopped.
 	useState atomic.Bool
 
-	// fatal is set when a batch decompresses past
-	// MaxDecompressBatchBytes. The cursor stays unusable, no matter
-	// what completes, until SetOffsets moves it past the batch or the
-	// partition is unassigned.
+	// fatal is set when a poll takes a fetch with a batch that decompresses
+	// past MaxDecompressBatchBytes. The cursor stays unusable, no matter
+	// what completes, until SetOffsets moves the cursor or the partition is
+	// unassigned.
 	fatal atomic.Bool
 
 	// moving disables the cursor while it is moving from a KIP-951
@@ -263,6 +263,12 @@ type cursorOffset struct {
 	// The current high watermark of the partition. Uninitialized (0) means
 	// we do not know the HWM, or there is no lag.
 	hwm int64
+
+	// tooLarge is set when the batch at this offset decompresses past
+	// MaxDecompressBatchBytes. We set `fatal` only once a poll takes the
+	// fetch that has the error. If the fetch is dropped, we fetch the batch
+	// again to return the error.
+	tooLarge bool
 }
 
 // consumedMilli returns lastConsumedMilli for a consumed record: at least 1, so
@@ -327,6 +333,9 @@ func (c *cursor) allowUsable() {
 func (c *cursor) setOffset(o cursorOffset) {
 	c.consumed = c.consumed || o.lastConsumedMilli != 0
 	c.cursorOffset = o
+	if o.tooLarge {
+		c.fatal.Store(true)
+	}
 }
 
 // cursorOffsetNext is updated while processing a fetch response.
@@ -1507,9 +1516,9 @@ func (s *source) handleReqResp(br *broker, req *fetchRequest, resp *kmsg.FetchRe
 				// Refetching the batch can only fail the same way.
 				// We keep the partition so the error reaches
 				// PollFetches, and the cursor stays unusable after
-				// the fetch is drained.
+				// a poll takes the fetch.
 				if tooLarge, ok := errors.AsType[*ErrDecompressTooLarge](fp.Err); ok {
-					partOffset.from.fatal.Store(true)
+					partOffset.tooLarge = true
 					s.cl.cfg.logger.Log(LogLevelError, "batch decompresses larger than MaxDecompressBatchBytes, stopping consuming the partition; skip the batch with SetOffsets",
 						"broker", logID(s.nodeID),
 						"topic", topic,

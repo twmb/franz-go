@@ -1006,9 +1006,8 @@ func BrokerMaxReadBytes(v int32) Opt {
 // caps the uncompressed size of a batch that [StreamingCompression]
 // merges.
 //
-// If a batch would decompress past this bound, the client stops consuming
-// the partition, PollFetches returns [ErrDecompressTooLarge], and the
-// partition is not fetched again until you [SetOffsets] past the batch.
+// If a batch would decompress past this bound, PollFetches returns
+// [ErrDecompressTooLarge] and the client stops consuming the partition.
 //
 // This option does not apply to custom decompressors, you must bound them.
 func MaxDecompressBatchBytes(n int) Opt {

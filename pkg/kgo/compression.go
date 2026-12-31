@@ -22,9 +22,10 @@ var byteBuffers = sync.Pool{New: func() any { return bytes.NewBuffer(make([]byte
 
 // ErrMaxDecompress is returned when a batch we consumed would decompress
 // larger than [MaxDecompressBatchBytes]. The client treats this error as
-// fatal for the partition and it can only be recovered via SetOffsets or by
-// you restarting your client with a higher limit. A custom decompressor that
-// returns this error fatally stops the partition the same way.
+// fatal for the partition: the client does not fetch the partition again until
+// SetOffsets moves the partition or the partition is assigned to the client
+// again. A custom decompressor that returns this error fatally stops the
+// partition the same way.
 var ErrMaxDecompress = decompress.ErrMax
 
 // CompressionCodecType is a bitfield specifying a Kafka-defined compression
