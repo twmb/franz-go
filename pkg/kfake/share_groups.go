@@ -133,7 +133,7 @@ type (
 	// re-invocation happen in the cluster run() loop.
 	watchShareFetch struct {
 		creq    *clientReq
-		session *shareSession // session at registration time; stale if overwritten
+		session *shareSession // session when the fetch arrived
 		in      []*partData
 		ackTs   []ackTopic      // piggybacked ack topics from the initial request
 		ackErrs map[tpKey]int16 // failed piggybacked acks from the initial request
@@ -255,12 +255,7 @@ func sortedTopics(topics []string) []string {
 	return slices.Compact(s)
 }
 
-func (s *shareSession) bumpEpoch() {
-	s.epoch++
-	if s.epoch < 1 {
-		s.epoch = 1
-	}
-}
+func (s *shareSession) bumpEpoch() { s.epoch = nextSessionEpoch(s.epoch) }
 
 func (w *watchShareFetch) fire() {
 	w.once.Do(func() {

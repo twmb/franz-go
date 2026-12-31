@@ -2343,16 +2343,20 @@ func TestShareFetchAckedPartitionAnsweredOnce(t *testing.T) {
 	}
 }
 
-// TestShareFetchWait verifies how a ShareFetch that waits for records ends,
-// as in Kafka: one short of MinBytes takes what there is at MaxWait, it still
-// answers its failed piggybacked acks, a wake that frees nothing for it leaves
-// it waiting, and deleting its topic leaves it waiting out MaxWait with
-// nothing to answer for the topic.
+// TestShareFetchWait verifies what a waiting ShareFetch does:
+//   - at MaxWait, the fetch takes the records there are, even if they are
+//     short of MinBytes, and answers its failed piggybacked acks
+//   - a wake that frees nothing leaves the fetch waiting
+//   - if another request uses the session, the fetch answers an error and its
+//     failed acks, and acquires nothing
+//   - if the session is replaced, the fetch acquires nothing
+//   - if the topic is deleted, the fetch waits out MaxWait and answers
+//     nothing for the topic
 func TestShareFetchWait(t *testing.T) {
 	t.Parallel()
 
-	const topic, group = "share-wait-ack-err", "share-wait-ack-err-g"
-	c := newCluster(t, NumBrokers(1), SeedTopics(1, topic))
+	const topic, added, group = "share-wait-ack-err", "share-wait-added", "share-wait-ack-err-g"
+	c := newCluster(t, NumBrokers(1), SeedTopics(1, topic, added))
 	produceShareN(t, c, topic, group, 1)
 	cl := newPlainClient(t, c)
 	memberID, topicID := joinShareGroupRaw(t, cl, group, topic)
@@ -2365,7 +2369,7 @@ func TestShareFetchWait(t *testing.T) {
 	capped.Topics = []kmsg.ShareFetchRequestTopic{{TopicID: topicID, Partitions: []kmsg.ShareFetchRequestTopicPartition{{PartitionMaxBytes: 1 << 20}}}}
 	begin := time.Now()
 	if cresp, err := capped.RequestWith(context.Background(), cl); err != nil || time.Since(begin) > time.Second || len(cresp.Topics) != 1 || len(cresp.Topics[0].Partitions[0].AcquiredRecords) != 1 {
-		t.Fatalf("fetch with MinBytes above MaxBytes: took %v, err %v; want the record at once", time.Since(begin), err)
+		t.Fatalf("fetch with MinBytes above MaxBytes: took %v, err %v; want the record immediately", time.Since(begin), err)
 	}
 	capped.ShareSessionEpoch, capped.Topics = -1, nil
 	if _, err := capped.RequestWith(context.Background(), cl); err != nil {
@@ -2426,22 +2430,20 @@ func TestShareFetchWait(t *testing.T) {
 		t.Error("the ShareFetch did not answer the acked partition")
 	}
 
-	// fetch sends the other member's next fetch from a goroutine and
-	// returns once we have the request, which we park before we handle
-	// any later request. The channel gets the response, or nil once ctx
-	// is done.
+	// fetch sends a member's next fetch from a goroutine and returns once
+	// we have the request, which we park before we handle any later
+	// request. The channel gets the response, or nil once ctx is done.
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	fetches := c.Fault(Fault{Keys: []kmsg.Key{kmsg.ShareFetch}, Observe: true, Count: -1})
-	epoch := int32(2)
-	fetch := func(wait int32) <-chan *kmsg.ShareFetchResponse {
+	fetch := func(cl *kgo.Client, member string, epoch, wait int32, topics ...kmsg.ShareFetchRequestTopic) <-chan *kmsg.ShareFetchResponse {
 		req := kmsg.NewPtrShareFetchRequest()
 		req.GroupID = kmsg.StringPtr(group)
-		req.MemberID = &other
+		req.MemberID = &member
 		req.ShareSessionEpoch = epoch
 		req.MaxWaitMillis = wait
 		req.MaxRecords = 500
-		epoch++
+		req.Topics = topics
 		hits := fetches.Hits()
 		ch := make(chan *kmsg.ShareFetchResponse, 1)
 		go func() {
@@ -2454,11 +2456,10 @@ func TestShareFetchWait(t *testing.T) {
 		return ch
 	}
 	cl2 := newPlainClient(t, c)
-
 	// We accept the record while the other member waits: the accept wakes
 	// its fetch, which still has nothing to acquire.
 	start = time.Now()
-	waiting := fetch(300)
+	waiting := fetch(cl, other, 2, 300)
 	if code := rawShareAck(t, cl2, group, memberID, topicID, 1, 0, 0, 1); code != 0 {
 		t.Fatalf("accept: %v", kerr.ErrorForCode(code))
 	}
@@ -2467,10 +2468,55 @@ func TestShareFetchWait(t *testing.T) {
 		t.Errorf("a wake that freed nothing ended the wait after %v", took)
 	}
 
+	// A member's fetch fails to ack a record that the member never acquired,
+	// and waits. A fetch on another connection moves the session's epoch
+	// from 4 to 5 and adds a topic. We produce a record to each topic, and
+	// the record in the first topic wakes the waiting fetch.
+	bad := &rt.Partitions[0].AcknowledgementBatches[0]
+	bad.FirstOffset, bad.LastOffset = 1, 1
+	waiting = fetch(cl, other, 3, 5000, rt)
+	addedID := c.TopicInfo(added).TopicID
+	rawShareFetch(t, cl2, group, other, addedID, 4)
+	produceSync(t, cl2, &kgo.Record{Topic: added, Value: []byte("v")}, &kgo.Record{Topic: topic, Value: []byte("v")})
+	if resp = <-waiting; resp == nil || resp.ErrorCode != kerr.InvalidShareSessionEpoch.Code || len(resp.Topics) != 1 || resp.Topics[0].Partitions[0].AcknowledgeErrorCode != kerr.InvalidRecordState.Code {
+		t.Errorf("after another request used the session: got %+v, want INVALID_SHARE_SESSION_EPOCH and the ack's INVALID_RECORD_STATE", resp)
+	}
+	for _, id := range [][16]byte{topicID, addedID} {
+		if _, n := rawShareFetch(t, cl2, group, "after", id, 0); n != 1 {
+			t.Errorf("acquired %d records after the failed fetch, want 1: the failed fetch acquires nothing", n)
+		}
+	}
+
+	// A fetch opens a session and waits, and a fetch on another connection
+	// uses the session. Kafka does not check the epoch of the first fetch.
+	waiting = fetch(cl, "opens", 0, 5000, first.Topics[0])
+	rawShareFetch(t, cl2, group, "opens", addedID, 1)
+	last := &kgo.Record{Topic: topic, Value: []byte("v")}
+	produceSync(t, cl2, last)
+	if resp = <-waiting; resp == nil || resp.ErrorCode != 0 || len(resp.Topics) != 0 {
+		t.Errorf("after another request used the session that the fetch opened: got %+v, want no error and no records", resp)
+	}
+	if _, n := rawShareFetch(t, cl2, group, "after opens", topicID, 0); n != 1 {
+		t.Errorf("acquired %d records after the fetch that opened the session, want 1: that fetch acquires nothing", n)
+	}
+
+	// While a member's fetch waits, a new connection replaces the member's
+	// session. The record goes to the new session.
+	rawShareFetch(t, cl2, group, "next", topicID, 0)
+	waiting = fetch(cl2, "next", 1, 5000)
+	rawShareFetch(t, cl, group, "next", topicID, 0)
+	produceSync(t, cl, &kgo.Record{Topic: topic, Value: []byte("v")})
+	if resp = <-waiting; resp == nil || resp.ErrorCode != 0 || len(resp.Topics) != 0 {
+		t.Errorf("after a new session replaced the fetch's session: got %+v, want no error and no records", resp)
+	}
+	if _, n := rawShareFetch(t, cl, group, "next", topicID, 1); n != 1 {
+		t.Errorf("the new session acquired %d records, want 1", n)
+	}
+
 	// Deleting the topic leaves the fetch waiting out MaxWait, and it
 	// answers nothing for the deleted partition.
 	start = time.Now()
-	waiting = fetch(300)
+	waiting = fetch(cl, other, 5, 300)
 	del := kmsg.NewPtrDeleteTopicsRequest()
 	dt := kmsg.NewDeleteTopicsRequestTopic()
 	dt.Topic = kmsg.StringPtr(topic)
