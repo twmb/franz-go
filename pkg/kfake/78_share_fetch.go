@@ -415,6 +415,7 @@ func (c *Cluster) handleShareFetch(creq *clientReq, w *watchShareFetch) (kmsg.Re
 			wsf.in = append(wsf.in, tgt.pd)
 		}
 		wsf.t = time.AfterFunc(remainingWait, wsf.cb)
+		creq.wsf = wsf
 		return true
 	}
 

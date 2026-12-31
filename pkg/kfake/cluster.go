@@ -513,8 +513,6 @@ outer:
 	for {
 		var (
 			creq    *clientReq
-			w       *watchFetch
-			wsf     *watchShareFetch
 			s       *slept
 			kreq    kmsg.Request
 			kresp   kmsg.Response
@@ -634,14 +632,14 @@ outer:
 				}
 			}
 
-		case w = <-c.watchFetchCh:
+		case w := <-c.watchFetchCh:
 			if w.cleaned {
 				continue // already cleaned up, this is an extraneous timer fire
 			}
 			w.cleanup()
 			creq = w.creq
 
-		case wsf = <-c.shareGroups.watchFetchCh:
+		case wsf := <-c.shareGroups.watchFetchCh:
 			if wsf.cleaned {
 				continue
 			}
@@ -689,7 +687,7 @@ outer:
 		case kmsg.Produce:
 			kresp, err = c.handleProduce(creq)
 		case kmsg.Fetch:
-			kresp, err = c.handleFetch(creq, w)
+			kresp, err = c.handleFetch(creq, creq.w)
 		case kmsg.ListOffsets:
 			kresp, err = c.handleListOffsets(creq)
 		case kmsg.Metadata:
@@ -801,7 +799,7 @@ outer:
 		case kmsg.ShareGroupDescribe:
 			kresp, err = c.handleShareGroupDescribe(creq)
 		case kmsg.ShareFetch:
-			kresp, err = c.handleShareFetch(creq, wsf)
+			kresp, err = c.handleShareFetch(creq, creq.wsf)
 		case kmsg.ShareAcknowledge:
 			kresp, err = c.handleShareAcknowledge(creq)
 		case kmsg.DescribeShareGroupOffsets:

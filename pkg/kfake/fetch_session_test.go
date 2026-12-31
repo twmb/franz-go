@@ -229,7 +229,8 @@ func TestFetchSessionRecreatedTopicResend(t *testing.T) {
 // its session's epoch when the fetch arrives, not when the fetch completes. A
 // second fetch at the same epoch fails while the first waits, and a fetch at
 // the next epoch makes the first fail. The failed fetch does not put its
-// partitions back in the session.
+// partitions back in the session. A control that sleeps a waiting fetch once
+// the fetch wakes does not make the fetch use the session again.
 func TestFetchSessionWait(t *testing.T) {
 	t.Parallel()
 	const topic = "t"
@@ -277,5 +278,16 @@ func TestFetchSessionWait(t *testing.T) {
 	}
 	if resp := do(cl2, fetchByID(session, 3, 0, id)); resp.ErrorCode != 0 || len(resp.Topics) != 0 {
 		t.Errorf("fetch after the session forgot the partition: got %+v, want no error and no topics", resp)
+	}
+
+	waiting = wait(4, 1)
+	c.ControlKey(int16(kmsg.Fetch), func(kmsg.Request) (kmsg.Response, error, bool) {
+		c.DropControl()
+		c.SleepControl(func() {})
+		return nil, nil, false
+	})
+	produceSync(t, cl2, &kgo.Record{Topic: topic, Value: []byte("v")})
+	if resp := <-waiting; resp.ErrorCode != 0 || len(resp.Topics) != 1 || len(resp.Topics[0].Partitions[0].RecordBatches) == 0 {
+		t.Errorf("waiting fetch that a control slept: got %+v, want the record", resp)
 	}
 }

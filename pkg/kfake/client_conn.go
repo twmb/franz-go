@@ -53,9 +53,11 @@ type (
 		seq    uint32
 		faults *faultCheck // faults that can match this request, see Fault
 
-		unmuted    bool          // a control slept this request with SleepOutOfOrder, releasing the mute
-		controls   []*controlCtx // controls already given this request; tryControlKey skips them
-		closeAfter bool          // the handler's response is the last: write closes the connection after it
+		unmuted    bool             // a control slept this request with SleepOutOfOrder, releasing the mute
+		controls   []*controlCtx    // controls already given this request; tryControlKey skips them
+		w          *watchFetch      // the last wait of this fetch, nil before the first
+		wsf        *watchShareFetch // same, for a share fetch
+		closeAfter bool             // the handler's response is the last: write closes the connection after it
 
 		// Pre-validated error topics to merge into the response,
 		// used when TopicID resolution fails for some topics while

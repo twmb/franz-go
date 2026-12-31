@@ -2350,6 +2350,7 @@ func TestShareFetchAckedPartitionAnsweredOnce(t *testing.T) {
 //   - if another request uses the session, the fetch answers an error and its
 //     failed acks, and acquires nothing
 //   - if the session is replaced, the fetch acquires nothing
+//   - if a control sleeps the fetch, the fetch still acquires
 //   - if the topic is deleted, the fetch waits out MaxWait and answers
 //     nothing for the topic
 func TestShareFetchWait(t *testing.T) {
@@ -2456,6 +2457,18 @@ func TestShareFetchWait(t *testing.T) {
 		return ch
 	}
 	cl2 := newPlainClient(t, c)
+	// sleep adds a control that sleeps the member's fetch until fn returns,
+	// once the fetch next arrives or wakes.
+	sleep := func(member string, fn func()) {
+		c.ControlKey(int16(kmsg.ShareFetch), func(kreq kmsg.Request) (kmsg.Response, error, bool) {
+			if *kreq.(*kmsg.ShareFetchRequest).MemberID == member {
+				c.DropControl()
+				c.SleepControl(fn)
+			}
+			return nil, nil, false
+		})
+	}
+
 	// We accept the record while the other member waits: the accept wakes
 	// its fetch, which still has nothing to acquire.
 	start = time.Now()
@@ -2511,6 +2524,14 @@ func TestShareFetchWait(t *testing.T) {
 	}
 	if _, n := rawShareFetch(t, cl, group, "next", topicID, 1); n != 1 {
 		t.Errorf("the new session acquired %d records, want 1", n)
+	}
+
+	// A control sleeps the member's next fetch once the fetch wakes.
+	waiting = fetch(cl, "next", 2, 5000)
+	sleep("next", func() {})
+	produceSync(t, cl, &kgo.Record{Topic: topic, Value: []byte("v")})
+	if resp = <-waiting; resp == nil || resp.ErrorCode != 0 || len(resp.Topics) != 1 || len(resp.Topics[0].Partitions[0].AcquiredRecords) != 1 {
+		t.Errorf("after a control slept the fetch: got %+v, want the record", resp)
 	}
 
 	// Deleting the topic leaves the fetch waiting out MaxWait, and it

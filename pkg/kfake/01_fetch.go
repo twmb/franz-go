@@ -363,6 +363,7 @@ func (c *Cluster) handleFetch(creq *clientReq, w *watchFetch) (kmsg.Response, er
 			w.in = append(w.in, pd)
 		}
 		w.t = time.AfterFunc(wait, w.cb)
+		creq.w = w
 		return nil, nil
 	}
 
