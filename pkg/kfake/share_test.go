@@ -2349,6 +2349,8 @@ func TestShareFetchAckedPartitionAnsweredOnce(t *testing.T) {
 //   - a wake that frees nothing leaves the fetch waiting
 //   - if another request uses the session, the fetch answers an error and its
 //     failed acks, and acquires nothing
+//   - if the connection drops, the member's records are released without
+//     waiting for the fetch, but only after the requests sent before the drop
 //   - if the session is replaced, the fetch acquires nothing
 //   - if a control sleeps the fetch, the fetch still acquires
 //   - if the topic is deleted, the fetch waits out MaxWait and answers
@@ -2511,6 +2513,57 @@ func TestShareFetchWait(t *testing.T) {
 	}
 	if _, n := rawShareFetch(t, cl2, group, "after opens", topicID, 0); n != 1 {
 		t.Errorf("acquired %d records after the fetch that opened the session, want 1: that fetch acquires nothing", n)
+	}
+
+	// A member's connection drops while the member's fetch waits, and we
+	// release the record that the member acquired. If a control instead
+	// sleeps the member's first fetch past the drop, the fetch acquires
+	// nothing.
+	for deliveryCount, member := range map[int16]string{1: "sleeps", 2: "waits"} {
+		produceSync(t, cl2, &kgo.Record{Topic: topic, Value: []byte("v")})
+		dropped := newPlainClient(t, c)
+		if member == "waits" {
+			if _, n := rawShareFetch(t, dropped, group, member, topicID, 0); n != 1 {
+				t.Fatalf("acquired %d records, want 1", n)
+			}
+			fetch(dropped, member, 1, 60000)
+			dropped.Close()
+		} else {
+			sleep(member, func() {
+				dropped.Close()
+				time.Sleep(100 * time.Millisecond)
+			})
+			fetch(dropped, member, 0, 0, first.Topics[0])
+		}
+		resp, n := rawShareFetch(t, cl2, group, "next", topicID, 0)
+		if n == 0 { // not released yet
+			resp = <-fetch(cl2, "next", 1, 60000) // past ctx: only the release can wake it
+		}
+		if resp == nil || len(resp.Topics) != 1 || len(resp.Topics[0].Partitions[0].AcquiredRecords) != 1 || resp.Topics[0].Partitions[0].AcquiredRecords[0].DeliveryCount != deliveryCount {
+			t.Errorf("connection dropped while the fetch %s: got %+v, want the record at delivery count %d", member, resp, deliveryCount)
+		}
+	}
+
+	// A member acquires a record, sends a fetch that accepts the record,
+	// and drops its connection. We are busy until the fetch and the drop
+	// are both queued, and still handle the fetch first.
+	last = &kgo.Record{Topic: topic, Value: []byte("v")}
+	produceSync(t, cl2, last)
+	queued := newPlainClient(t, c, kgo.DisableClientMetrics()) // metrics open a second connection
+	rawShareFetch(t, queued, group, "queued", topicID, 0)
+	req.MemberID, req.MaxWaitMillis = kmsg.StringPtr("queued"), 0
+	bad.FirstOffset, bad.LastOffset = last.Offset, last.Offset
+	c.admin(func() {
+		go req.RequestWith(ctx, queued)
+		for _, n := range []int{1, 2} { // the fetch, then the drop
+			for len(c.reqCh) < n && ctx.Err() == nil {
+				time.Sleep(time.Millisecond)
+			}
+			queued.Close()
+		}
+	})
+	if _, n := rawShareFetch(t, cl2, group, "next", topicID, 0); n != 0 || ctx.Err() != nil {
+		t.Errorf("acquired %d records after the accept and the drop, want none (ctx error %v)", n, ctx.Err())
 	}
 
 	// While a member's fetch waits, a new connection replaces the member's

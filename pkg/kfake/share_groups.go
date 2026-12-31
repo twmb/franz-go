@@ -32,8 +32,6 @@ type (
 		sweepInterval time.Duration
 
 		sessions     map[shareSessionKey]*shareSession
-		connWatch    map[*clientConn]struct{}
-		disconnCh    chan *clientConn
 		watchFetchCh chan *watchShareFetch
 	}
 
@@ -367,22 +365,6 @@ func (sgs *shareGroups) createSession(
 		}
 	}
 	sgs.sessions[key] = session
-
-	// Watch the connection for disconnect cleanup
-	// (matching Kafka's ConnectionDisconnectListener).
-	if _, watched := sgs.connWatch[cc]; !watched {
-		sgs.connWatch[cc] = struct{}{}
-		go func() {
-			select {
-			case <-cc.done:
-				select {
-				case sgs.disconnCh <- cc:
-				case <-sgs.c.die:
-				}
-			case <-sgs.c.die:
-			}
-		}()
-	}
 
 	return session, 0
 }
@@ -1007,10 +989,10 @@ func (g *shareGroup) kill() {
 }
 
 // releaseRecordsForSession releases the records that memberID acquired on the
-// session's partitions. The member can have a session on each broker: its
-// records on other partitions, and on partitions that moved to another broker,
-// stay acquired.
-func (g *shareGroup) releaseRecordsForSession(memberID string, session *shareSession) bool {
+// session's partitions, and wakes waiting fetches if it released any. The
+// member can have a session on each broker: its records on other partitions,
+// and on partitions that moved to another broker, stay acquired.
+func (g *shareGroup) releaseRecordsForSession(memberID string, session *shareSession) {
 	maxDelivery := g.c.shareMaxDeliveryAttempts(g.name)
 	released := false
 	for topicID, parts := range session.partitions {
@@ -1033,7 +1015,9 @@ func (g *shareGroup) releaseRecordsForSession(memberID string, session *shareSes
 			}
 		}
 	}
-	return released
+	if released {
+		g.fireAllShareWatchers()
+	}
 }
 
 // getSharePartition returns the share partition state for a fetch. A
@@ -1661,20 +1645,18 @@ func (sp *sharePartition) advanceSPSO() {
 	}
 }
 
-// cleanupSessionsForConn removes all share sessions owned by the given
-// connection and releases their acquired records. When a TCP connection
-// drops, all sessions on that connection are removed and acquired records
-// are released. Must only be called from run().
+// cleanupSessionsForConn removes the share sessions of a dropped connection
+// and releases their acquired records, as KIP-932 says. Kafka does both only
+// once it finishes the connection's current request, such as a fetch that
+// waits. No KIP describes that delay, so we do not copy it. Must only be
+// called from run().
 func (sgs *shareGroups) cleanupSessionsForConn(cc *clientConn) {
 	for key, session := range sgs.sessions {
 		if session.cc != cc {
 			continue
 		}
 		delete(sgs.sessions, key)
-		sg := sgs.gs[key.group]
-		if sg.releaseRecordsForSession(key.memberID, session) {
-			sg.fireAllShareWatchers()
-		}
+		sgs.gs[key.group].releaseRecordsForSession(key.memberID, session)
 	}
 }
 
@@ -1696,8 +1678,7 @@ func (pd *partData) fireShareWatchers() {
 }
 
 // fireAllShareWatchers wakes share watchers on all partitions tracked by
-// this share group. Called after a sweep or a fence releases records.
-// Must only be called from run().
+// this share group. Must only be called from run().
 func (g *shareGroup) fireAllShareWatchers() {
 	for topic, ps := range g.partitions {
 		for p := range ps {

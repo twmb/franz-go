@@ -194,20 +194,15 @@ func (c *Cluster) handleShareFetch(creq *clientReq, w *watchShareFetch) (kmsg.Re
 		}
 		ackTs := ackTopicsFromFetch(req.Topics)
 		toFire := sg.processShareAcks(creq, memberID, ackTs, maxAckType, onAck)
-		released := sg.releaseRecordsForSession(memberID, session)
 		ensureAckedParts(resp, ackTs, addTopic)
-		// fireAllShareWatchers fires every partition in the
-		// group, which is a superset of the partitions in
-		// toFire. When released is false, we only wake the
-		// specific partitions that were ack-released.
-		if released {
-			sg.fireAllShareWatchers()
-		} else {
-			fireAll(toFire)
-		}
+		fireAll(toFire)
+		sg.releaseRecordsForSession(memberID, session)
 		delete(sgs.sessions, sessionKey)
 		return resp, nil
 	} else if req.ShareSessionEpoch == 0 {
+		if creq.cc.dropped { // a control slept the fetch past the drop
+			return resp, nil
+		}
 		var ec int16
 		session, ec = sgs.createSession(sessionKey, req, creq.cc)
 		if ec != 0 {

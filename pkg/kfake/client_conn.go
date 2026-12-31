@@ -29,6 +29,8 @@ type (
 		user      string // authenticated user, set after SASL completes
 		mechanism string // the mechanism user authenticated with, which re-authentication must keep
 
+		dropped bool // the connection dropped, so we open no share session for it; only run() uses it
+
 		// lastReauth is when the connection last began SASL
 		// re-authentication; Kafka allows one per second.
 		lastReauth time.Time
@@ -108,7 +110,15 @@ func (creq *clientReq) reply(kresp kmsg.Response) bool {
 }
 
 func (cc *clientConn) read() {
-	defer cc.closeDone()
+	// A request without a kreq tells run() that the connection dropped. We
+	// use reqCh so that run() receives the connection's last request first.
+	defer func() {
+		cc.closeDone()
+		select {
+		case cc.c.reqCh <- &clientReq{cc: cc}:
+		case <-cc.c.die:
+		}
+	}()
 	defer cc.conn.Close()
 
 	// The cluster dying, or RemoveNode removing our broker, closes the
