@@ -1040,6 +1040,8 @@ type producerID struct {
 }
 
 // The producer ID and epoch of an EndTxn, and whether the EndTxn commits.
+// tryCommit is whether the caller passed TryCommit. We can send an abort for
+// TryCommit if nothing was added to the transaction.
 // EndTransaction recovers the producer ID after the EndTxn ends the
 // transaction if recoverID is set: the EndTxn is an abort at a producer ID that
 // needs recovery.
@@ -1047,6 +1049,7 @@ type sentEndTxn struct {
 	id        int64
 	epoch     int16
 	commit    bool
+	tryCommit bool
 	recoverID bool
 }
 

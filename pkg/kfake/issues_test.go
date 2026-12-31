@@ -4420,13 +4420,15 @@ func TestApiVersionsSoftwareNameValidation(t *testing.T) {
 // UNKNOWN_SERVER_ERROR), the client restores its transaction state, so
 // BeginTransaction fails. Each EndTransaction with the same TransactionEndTry
 // resends the EndTxn at the epoch it used, with no InitProducerID, and
-// EndTransaction with the other TransactionEndTry is refused. Until then,
-// ProducerID fails without reloading. INVALID_TXN_STATE answering the resend is
-// definitive. Another producer that took over the transactional ID fences the
-// retry and keeps its transaction. After a definitive answer to the EndTxn,
-// TryAbort is not refused. A produce that fails with a recoverable error while
-// the EndTxn is in flight does not hide a PRODUCER_FENCED answer. When the
-// context ends the resends, the error matches the context's error.
+// EndTransaction with the other TransactionEndTry is refused. A TryCommit that
+// sent an abort is refused once a later produce adds a partition. Until the
+// client learns the outcome, ProducerID fails without reloading.
+// INVALID_TXN_STATE answering the resend is definitive. Another producer that
+// took over the transactional ID fences the retry and keeps its transaction.
+// After a definitive answer to the EndTxn, TryAbort is not refused. A produce
+// that fails with a recoverable error while the EndTxn is in flight does not
+// hide a PRODUCER_FENCED answer. When the context ends the resends, the error
+// matches the context's error.
 func TestEndTxnUnconfirmedRetry(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
@@ -4443,7 +4445,9 @@ func TestEndTxnUnconfirmedRetry(t *testing.T) {
 		initErr    *kerr.Error // if non-nil, the reload after a healed retry gets this answer
 		purge      bool        // the client purges the topic before the retry
 		failProd   bool        // the transaction's produce fails, so no partition is added
+		retryAdd   bool        // the first AddPartitionsToTxn gets NOT_COORDINATOR
 		lateProd   *kerr.Error // if non-nil, a second produce gets this answer while the EndTxn is in flight
+		lateAdd    bool        // a second produce succeeds while the EndTxn is in flight, so a partition is added
 		// Before the retry: the coordinator committed or aborted at our
 		// epoch, another producer took over, or the client asked for its
 		// producer ID.
@@ -4469,7 +4473,12 @@ func TestEndTxnUnconfirmedRetry(t *testing.T) {
 		{name: "abort-then-commit", flip: true, wantMsg: "again with TryAbort"},
 		{name: "commit-concurrent", commit: true, concurrent: true, wantEnds: 1},
 		{name: "tv1-commit-purged", tv1: true, commit: true, purge: true, wantEnds: 1},
+		{name: "tv1-abort-purged", tv1: true, purge: true, wantEnds: 1},
+		{name: "tv1-commit-purged-aborted", tv1: true, commit: true, purge: true, retryAdd: true, aborted: true, wantErr: kerr.InvalidTxnState, wantEnds: 1},
+		{name: "tv1-commit-purged-then-abort", tv1: true, commit: true, purge: true, flip: true, wantMsg: "again with TryCommit"},
 		{name: "commit-failed-produce", commit: true, failProd: true, wantEnds: 1},
+		{name: "commit-failed-produce-late-add", commit: true, failProd: true, lateAdd: true, wantMsg: "again with TryAbort"},
+		{name: "abort-failed-produce-then-commit", failProd: true, flip: true, wantMsg: "again with TryAbort"},
 		{name: "commit-fenced", commit: true, flip: true, firstErr: kerr.ProducerFenced, wantErr: kerr.ProducerFenced},
 		{name: "commit-abortable", commit: true, flip: true, firstErr: kerr.TransactionAbortable, wantEnds: 1},
 		{name: "abortable-takeover", commit: true, flip: true, firstErr: kerr.TransactionAbortable, takeover: true, wantErr: kerr.ProducerFenced, wantEnds: 1},
@@ -4491,7 +4500,14 @@ func TestEndTxnUnconfirmedRetry(t *testing.T) {
 
 			// The observers go in first: a faulted request hits every
 			// fault it matches, and only the erroring one answers.
-			endTxns := c.Fault(Fault{Keys: []kmsg.Key{kmsg.EndTxn}, Observe: true, Count: -1})
+			var endMu sync.Mutex
+			var endCommits []bool // whether each EndTxn commits
+			endTxns := c.Fault(Fault{Keys: []kmsg.Key{kmsg.EndTxn}, Observe: true, Count: -1, When: func(kreq kmsg.Request) bool {
+				endMu.Lock()
+				defer endMu.Unlock()
+				endCommits = append(endCommits, kreq.(*kmsg.EndTxnRequest).Commit)
+				return true
+			}})
 			initPIDs := c.Fault(Fault{Keys: []kmsg.Key{kmsg.InitProducerID}, Observe: true, Count: -1})
 			first := Fault{Keys: []kmsg.Key{kmsg.EndTxn}, Err: kerr.UnknownServerError}
 			if test.concurrent {
@@ -4539,16 +4555,21 @@ func TestEndTxnUnconfirmedRetry(t *testing.T) {
 			if test.failProd {
 				c.Fault(Fault{Keys: []kmsg.Key{kmsg.Produce}, Topic: topic, Err: kerr.MessageTooLarge})
 			}
+			if test.retryAdd {
+				failNextAddPartitions(c, kerr.NotCoordinator.Code)
+			}
 			if err := cl.ProduceSync(ctx, kgo.StringRecord("first")).FirstErr(); (err != nil) != test.failProd {
 				t.Fatalf("produce: got %v, want an error %v", err, test.failProd)
 			}
 			pid, epoch, _ := cl.ProducerID(ctx)
-			if test.lateProd != nil {
+			if test.lateProd != nil || test.lateAdd {
 				// The produce waits in the broker until the EndTxn
 				// arrives, and the EndTxn is answered only once the
-				// client has failed the produce.
-				reached, release, failed := make(chan struct{}), make(chan struct{}), make(chan struct{})
-				c.Fault(Fault{Keys: []kmsg.Key{kmsg.Produce}, Topic: topic, Err: test.lateProd})
+				// client has finished the produce.
+				reached, release, finished := make(chan struct{}), make(chan struct{}), make(chan struct{})
+				if test.lateProd != nil {
+					c.Fault(Fault{Keys: []kmsg.Key{kmsg.Produce}, Topic: topic, Err: test.lateProd})
+				}
 				c.ControlKey(int16(kmsg.Produce), func(kmsg.Request) (kmsg.Response, error, bool) {
 					c.DropControl()
 					close(reached)
@@ -4560,7 +4581,7 @@ func TestEndTxnUnconfirmedRetry(t *testing.T) {
 					})
 					return nil, nil, false
 				})
-				cl.Produce(ctx, kgo.StringRecord("late"), func(*kgo.Record, error) { close(failed) })
+				cl.Produce(ctx, kgo.StringRecord("late"), func(*kgo.Record, error) { close(finished) })
 				select {
 				case <-reached:
 				case <-ctx.Done():
@@ -4571,7 +4592,7 @@ func TestEndTxnUnconfirmedRetry(t *testing.T) {
 					close(release)
 					c.SleepControl(func() {
 						select {
-						case <-failed:
+						case <-finished:
 						case <-ctx.Done():
 						}
 					})
@@ -4651,6 +4672,11 @@ func TestEndTxnUnconfirmedRetry(t *testing.T) {
 			if got := endTxns.Hits() - preEnds; got != test.wantEnds {
 				t.Errorf("retry sent %d EndTxn, want %d", got, test.wantEnds)
 			}
+			endMu.Lock()
+			if !test.flip && slices.Contains(endCommits[preEnds:], !endCommits[0]) {
+				t.Errorf("EndTxn commits: got %v, want each the same as the first", endCommits)
+			}
+			endMu.Unlock()
 			if got := initPIDs.Hits() - preInits; got != test.wantInits {
 				t.Errorf("retry sent %d InitProducerID, want %d", got, test.wantInits)
 			}

@@ -782,8 +782,10 @@ func errUnconfirmedRecreated(topics []string) error {
 // whether the commit or abort happened. You can call EndTransaction again with
 // the same TransactionEndTry to resend the same commit or abort, or close the
 // client. Until EndTransaction learns the outcome, any other TransactionEndTry
-// is refused, and ProducerID returns an error. If a resent commit returns
-// kerr.InvalidTxnState, the commit did not happen.
+// is refused, and ProducerID returns an error. If nothing was added to the
+// transaction, TryCommit can send an abort, and TryAbort is accepted after that
+// TryCommit. If a resent commit returns kerr.InvalidTxnState, the commit did not
+// happen.
 //
 // The gist is, do not retry EndTransaction after any error other than:
 //
@@ -862,16 +864,34 @@ func (cl *Client) EndTransaction(ctx context.Context, commit TransactionEndTry) 
 		cl.producer.inTxn = true
 	}
 
+	u, tryCommit := cl.producer.endUnconfirmed.Load(), bool(commit)
+	if u != nil {
+		// We do not know whether the last EndTxn happened, so we resend
+		// the same EndTxn below. As Java does, we resend only for the
+		// same TransactionEndTry: TryAbort after a commit that we do
+		// not know happened cannot tell the caller whether the commit
+		// happened. If we sent an abort for TryCommit, TryAbort resends
+		// the abort too, and we refuse another TryCommit once a
+		// partition was added.
+		if tryCommit != u.commit && (!tryCommit || !u.tryCommit || anyAdded) {
+			restore()
+			if !u.commit {
+				return errors.New("EndTransaction did not learn whether the last abort happened; call it again with TryAbort")
+			}
+			if topics := cl.producer.topicsRecreatedInTxn(); len(topics) > 0 {
+				return errUnconfirmedRecreated(topics)
+			}
+			return errors.New("EndTransaction did not learn whether the last commit happened; call it again with TryCommit, or close the client")
+		}
+		commit = TransactionEndTry(u.commit)
+	}
+
 	// If no partition was added to a transaction, then we have nothing to commit.
 	//
 	// Note that anyAdded is true if the producer ID was failed, meaning we will
 	// get to the potential recovery logic below if necessary.
-	//
-	// After a commit that we do not know happened, we resend the commit
-	// below even if no partition is left in the transaction, such as after
-	// a purge.
-	var mayHaveBegun bool
-	if u := cl.producer.endUnconfirmed.Load(); !anyAdded && (u == nil || !u.commit) {
+	mayHaveBegun := !anyAdded && cl.producer.addUnconfirmed.Load()
+	if u == nil && !anyAdded {
 		// Under KIP-890 part 2, a produce request registers its
 		// partition in the broker-side transaction before the data
 		// append, and the registration is durable even if the append
@@ -888,7 +908,6 @@ func (cl *Client) EndTransaction(ctx context.Context, commit TransactionEndTry) 
 		//
 		// Without KIP-890 part 2, we abort only if addUnconfirmed is
 		// set.
-		mayHaveBegun = cl.producer.addUnconfirmed.Load()
 		if !mayHaveBegun && (!cl.producer.tx890p2.Load() || !cl.producer.producedInTxn.Load()) {
 			cl.cfg.logger.Log(LogLevelDebug, "no records were produced during the commit; thus no transaction was began; ending without doing anything")
 			return nil
@@ -903,7 +922,7 @@ func (cl *Client) EndTransaction(ctx context.Context, commit TransactionEndTry) 
 	// Kafka can answer with INVALID_TXN_STATE.
 	sendEnd := func(id int64, epoch int16) error {
 		err := cl.endTxn(ctx, id, epoch, commit)
-		if mayHaveBegun && errors.Is(err, kerr.InvalidTxnState) {
+		if mayHaveBegun && !bool(commit) && errors.Is(err, kerr.InvalidTxnState) {
 			return nil
 		}
 		return err
@@ -917,21 +936,7 @@ func (cl *Client) EndTransaction(ctx context.Context, commit TransactionEndTry) 
 	// transactional ID. Without KIP-890 part 2, if the lost EndTxn never
 	// reached the coordinator, the reload's abort would also clear the
 	// epoch the reload retries from, and the coordinator would fence us.
-	if u := cl.producer.endUnconfirmed.Load(); u != nil {
-		// As Java does, we resend only for the same TransactionEndTry:
-		// TryAbort after a commit that we do not know happened cannot
-		// tell the caller whether the commit happened.
-		if bool(commit) != u.commit {
-			restore()
-			if !u.commit {
-				return errors.New("EndTransaction did not learn whether the last abort happened; call it again with TryAbort")
-			}
-			if topics := cl.producer.topicsRecreatedInTxn(); len(topics) > 0 {
-				return errUnconfirmedRecreated(topics)
-			}
-			return errors.New("EndTransaction did not learn whether the last commit happened; call it again with TryCommit, or close the client")
-		}
-
+	if u != nil {
 		stored := cl.producer.id.Load().(*producerID)
 		err := sendEnd(u.id, u.epoch)
 		if u.recoverID && (err == nil || errors.Is(err, kerr.InvalidProducerIDMapping)) {
@@ -985,7 +990,7 @@ func (cl *Client) EndTransaction(ctx context.Context, commit TransactionEndTry) 
 		)
 		// While the abort is in flight, producerID must not reload the
 		// producer ID, which would abort the transaction too.
-		cl.producer.endUnconfirmed.Store(&sentEndTxn{id: stored.id, epoch: stored.epoch, recoverID: true})
+		cl.producer.endUnconfirmed.Store(&sentEndTxn{id: stored.id, epoch: stored.epoch, tryCommit: tryCommit, recoverID: true})
 		err := sendEnd(stored.id, stored.epoch)
 		switch {
 		case err != nil && !definitiveTxnErr(err):
@@ -1074,7 +1079,7 @@ func (cl *Client) EndTransaction(ctx context.Context, commit TransactionEndTry) 
 				restore()
 			}
 		} else {
-			cl.producer.endUnconfirmed.Store(&sentEndTxn{id: id, epoch: epoch, commit: bool(commit)})
+			cl.producer.endUnconfirmed.Store(&sentEndTxn{id: id, epoch: epoch, commit: bool(commit), tryCommit: tryCommit})
 			cl.failProducerID(id, epoch, errReloadProducerID)
 			restore()
 		}
