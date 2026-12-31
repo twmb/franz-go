@@ -141,3 +141,42 @@ func TestConfigRejectsInt32MillisOverflow(t *testing.T) {
 		}
 	}
 }
+
+// Fetch byte limits are copied verbatim into the FetchRequest MinBytes,
+// MaxBytes, and PartitionMaxBytes wire fields (and the share-fetch
+// equivalents). A non-positive MaxBytes asks the broker for no data at all,
+// so the consumer silently never receives records; negative MinBytes or
+// PartitionMaxBytes values are not valid byte counts to put on the wire.
+// None of these were rejected at construction: the maxPartBytes clamp even
+// propagates a negative MaxBytes into PartitionMaxBytes, and the
+// broker-read-bytes cross-check passes because any read limit is larger
+// than a negative fetch limit.
+func TestConfigRejectsInvalidFetchBytes(t *testing.T) {
+	bad := []struct {
+		name string
+		opts []Opt
+	}{
+		{"zero FetchMaxBytes", []Opt{FetchMaxBytes(0)}},
+		{"negative FetchMaxBytes", []Opt{FetchMaxBytes(-1)}},
+		{"negative FetchMinBytes", []Opt{FetchMinBytes(-1)}},
+		{"negative FetchMaxPartitionBytes", []Opt{FetchMaxPartitionBytes(-1)}},
+	}
+	for _, b := range bad {
+		if _, _, err := validateCfg(b.opts...); err == nil {
+			t.Errorf("%s: expected an error, got nil", b.name)
+		}
+	}
+
+	good := []struct {
+		name string
+		opts []Opt
+	}{
+		{"small positive fetch bytes", []Opt{FetchMinBytes(1), FetchMaxBytes(1024), FetchMaxPartitionBytes(512)}},
+		{"defaults", nil},
+	}
+	for _, g := range good {
+		if _, _, err := validateCfg(g.opts...); err != nil {
+			t.Errorf("%s: unexpected error: %v", g.name, err)
+		}
+	}
+}

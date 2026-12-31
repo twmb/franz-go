@@ -396,6 +396,14 @@ func (cfg *cfg) validate() error {
 		// time.Duration string format.
 		{name: "max fetch wait", v: int64(cfg.maxWait) * int64(time.Millisecond), allowed: int64(10 * time.Millisecond), badcmp: i64lt, durs: true},
 
+		// Fetch byte limits go on the wire verbatim (MinBytes, MaxBytes,
+		// PartitionMaxBytes). A non-positive max asks the broker for no
+		// data, and negative byte counts are never valid; reject them
+		// here rather than letting the consumer silently stall.
+		{name: "max fetch bytes", v: int64(cfg.maxBytes.load()), allowed: 1, badcmp: i64lt},
+		{name: "min fetch bytes", v: int64(cfg.minBytes), allowed: 0, badcmp: i64lt},
+		{name: "max partition fetch bytes", v: int64(cfg.maxPartBytes.load()), allowed: 0, badcmp: i64lt},
+
 		// Group settings.
 		{name: "number of balancers", v: int64(len(cfg.balancers)), allowed: 1, badcmp: i64lt},
 		{name: "consumer protocol length", v: int64(len(cfg.protocol)), allowed: 1, badcmp: i64lt},
