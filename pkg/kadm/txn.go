@@ -3,6 +3,7 @@ package kadm
 import (
 	"context"
 	"errors"
+	"maps"
 	"sort"
 
 	"github.com/twmb/franz-go/pkg/kerr"
@@ -238,6 +239,7 @@ func (cl *Client) DescribeProducers(ctx context.Context, s TopicsSet) (Described
 		if err != nil {
 			return nil, err
 		}
+		s = maps.Clone(s)
 		for t, ps := range m.Topics.TopicsSet() {
 			s[t] = ps
 		}

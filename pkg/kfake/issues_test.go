@@ -7264,3 +7264,50 @@ func TestStrictPullFetchesOnlyWhilePolling(t *testing.T) {
 		})
 	}
 }
+
+func TestDescribeProducersDoesNotMutateTopicsSet(t *testing.T) {
+	t.Parallel()
+	const topic = "describe-producers-no-mutate"
+	c := newCluster(t, NumBrokers(1), SeedTopics(1, topic))
+	adm := kadm.NewClient(newPlainClient(t, c))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	var ts kadm.TopicsSet
+	ts.Add(topic)
+
+	res, err := adm.DescribeProducers(ctx, ts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res[topic].Partitions) != 1 {
+		t.Fatalf("got %d partitions, want 1", len(res[topic].Partitions))
+	}
+	if len(ts[topic]) != 0 {
+		t.Fatalf("DescribeProducers mutated caller's TopicsSet: ts[%q]=%v", topic, ts[topic])
+	}
+
+	if _, err := adm.UpdatePartitions(ctx, 2, topic); err != nil {
+		t.Fatal(err)
+	}
+	res, err = adm.DescribeProducers(ctx, ts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res[topic].Partitions) != 2 {
+		t.Fatalf("after scaling, got %d partitions, want 2", len(res[topic].Partitions))
+	}
+
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := adm.DescribeProducers(ctx, ts); err != nil {
+				t.Errorf("concurrent DescribeProducers: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+}
