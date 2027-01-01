@@ -198,6 +198,22 @@ func (vs *Versions) EachFinalizedFeature(fn func(name string, level int16)) {
 	}
 }
 
+// LookupSupportedFeature returns the lowest and highest level this version
+// supports for a feature, and whether it supports the feature at all.
+func (vs *Versions) LookupSupportedFeature(name string) (min, max int16, ok bool) {
+	r, ok := vs.supported[name]
+	return r.min, r.max, ok
+}
+
+// LookupFinalizedFeature returns a feature's finalized level and whether the
+// feature is finalized. A feature that is not finalized is at level 0, unless
+// this is from a broker that has not learned of finalized cluster features
+// yet.
+func (vs *Versions) LookupFinalizedFeature(name string) (level int16, ok bool) {
+	level, ok = vs.finalized[name]
+	return level, ok
+}
+
 // VersionGuessOpt is an option to change how version guessing is done.
 type VersionGuessOpt interface {
 	apply(*guessCfg)
@@ -221,7 +237,7 @@ func TryRaftBroker() VersionGuessOpt {
 	return guessOpt{func(*guessCfg) {}}
 }
 
-// TryRaftController previously attempted to version guest selecting for a
+// TryRaftController previously attempted to version guess selecting for a
 // raft controller.
 //
 // Deprecated: Zookeeper, KRaft broker, and KRaft controller are all checked

@@ -128,6 +128,21 @@ func TestFeaturesFromApiVersionsResponse(t *testing.T) {
 			if v, ok := vs.LookupMaxKeyVersion(0); !ok || v != 12 {
 				t.Errorf("produce max: got %d, %v; exp 12, true", v, ok)
 			}
+			expLevel, expOK := int16(22), test.epoch >= 0
+			if !expOK {
+				expLevel = 0
+			}
+			if level, ok := vs.LookupFinalizedFeature("metadata.version"); level != expLevel || ok != expOK {
+				t.Errorf("finalized metadata.version: got %d, %v; exp %d, %v", level, ok, expLevel, expOK)
+			}
+			if min, max, ok := vs.LookupSupportedFeature("transaction.version"); min != 0 || max != 2 || !ok {
+				t.Errorf("supported transaction.version: got %d-%d, %v; exp 0-2, true", min, max, ok)
+			}
+			_, _, supported := vs.LookupSupportedFeature("share.version")
+			_, finalized := vs.LookupFinalizedFeature("share.version")
+			if supported || finalized {
+				t.Errorf("share.version, which the response lacks: got supported %v, finalized %v", supported, finalized)
+			}
 		})
 	}
 
