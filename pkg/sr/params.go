@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 )
 
 // Param is a parameter that can be passed to various APIs. Each API documents
@@ -165,8 +166,13 @@ func mergeParams(p ...Param) Param {
 		if p.hardDelete {
 			merged.hardDelete = p.hardDelete
 		}
-		if p.rawParams != nil {
-			merged.rawParams = p.rawParams
+		if len(p.rawParams) > 0 {
+			if merged.rawParams == nil {
+				merged.rawParams = make(url.Values, len(p.rawParams))
+			}
+			for key, values := range p.rawParams {
+				merged.rawParams[key] = slices.Clone(values)
+			}
 		}
 	}
 	return merged
@@ -226,7 +232,10 @@ func SubjectPrefix(pfx string) Param { return Param{subjectPrefix: pfx} }
 // list-schema or list-subject operations.
 func Subject(s string) Param { return Param{subject: s} }
 
-// RawParams returns a Param with raw query parameters.
+// RawParams returns a Param with raw query parameters. If RawParams is set more
+// than once, such as in [DefaultParams] and in [WithParams], the keys are
+// merged, and the later values for a key replace the earlier ones. A key with
+// no values removes that key.
 func RawParams(v url.Values) Param { return Param{rawParams: v} }
 
 // ContextPrefix returns a Param that filters contexts by prefix.
