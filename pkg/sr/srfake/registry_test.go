@@ -1254,6 +1254,7 @@ func TestGetAllSchemas(t *testing.T) {
 		{"no params", nil, nil, 1004},
 		{"subject prefix", nil, []sr.Param{sr.SubjectPrefix("ref-")}, 1001},
 		{"offset", nil, []sr.Param{sr.Offset(2)}, 1000},
+		{"raw offset", nil, []sr.Param{sr.RawParams(url.Values{"offset": {"2"}})}, 1000},
 		{"limit", nil, []sr.Param{sr.Limit(5)}, 5},
 		{"raw limit", nil, []sr.Param{sr.RawParams(url.Values{"limit": {"5"}})}, 5},
 		{"references", references, nil, 1001},

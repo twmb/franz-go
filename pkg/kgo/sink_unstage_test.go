@@ -169,6 +169,9 @@ func TestCreateReqSkipsWhileInflight(t *testing.T) {
 	cl, s, r := sinkHarness(t)
 
 	b0 := bufferOne(t, r)
+	if req, _, _ := s.createReq(5, 0, nil); len(req.batches.bs) != 0 {
+		t.Fatal("createReq staged a batch without a Flush")
+	}
 	stageOne(t, s)
 	r.okOnSink = true
 	bufferOne(t, r)

@@ -3,9 +3,12 @@ package kfake
 import (
 	"context"
 	"errors"
+	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/twmb/franz-go/pkg/kadm"
@@ -494,6 +497,77 @@ func TestAuditSetOffsetsReenablesFatalCursorWithPendingLoad(t *testing.T) {
 	got := consumeN(t, cl, 1, 8*time.Second)
 	if got[0].Offset != tooLarge.NextOffset {
 		t.Fatalf("BUG REPRODUCED: first record after SetOffsets(%d) has offset %d", tooLarge.NextOffset, got[0].Offset)
+	}
+}
+
+// Polls must return the error for a batch over MaxDecompressBatchBytes exactly
+// once, even if the client first drops the fetch that has the error.
+func TestDecompressTooLargeAfterDroppedFetch(t *testing.T) {
+	const topic = "too-large-dropped"
+	for _, tc := range []struct {
+		name string
+		drop func(*Cluster, *kgo.Client)
+		want []string
+	}{
+		{"pause", func(_ *Cluster, cl *kgo.Client) {
+			cl.PauseFetchTopics(topic)
+			cl.PollFetches(nil) // drops what is buffered
+			cl.ResumeFetchTopics(topic)
+		}, []string{"too large"}},
+		{"leader move", func(c *Cluster, _ *kgo.Client) {
+			if err := c.MoveTopicPartition(topic, 0, 1-c.LeaderFor(topic, 0)); err != nil {
+				t.Error(err)
+			}
+		}, []string{"too large"}},
+		{"SetOffsets of another partition", func(_ *Cluster, cl *kgo.Client) {
+			cl.SetOffsets(map[string]map[int32]kgo.EpochOffset{topic: {1: {Epoch: -1}}})
+		}, []string{"too large"}},
+		// An error that did not wait for a poll to take the fetch would be
+		// returned twice here.
+		{"SetOffsets before the batch", func(_ *Cluster, cl *kgo.Client) {
+			cl.SetOffsets(map[string]map[int32]kgo.EpochOffset{topic: {0: {Epoch: -1}}})
+		}, []string{"0", "too large"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var stack VirtualNetwork
+				dial := kgo.Dialer(stack.DialContext)
+				c := newCluster(t, NumBrokers(2), Ports(19635, 19636), ListenFn(stack.Listen), SeedTopics(2, topic))
+				producer := newPlainClient(t, c, dial, kgo.RecordPartitioner(kgo.ManualPartitioner()), kgo.ProducerBatchCompression(kgo.GzipCompression()))
+				for _, n := range []int{1, 100 << 10, 1} {
+					produceSync(t, producer, &kgo.Record{Topic: topic, Value: make([]byte, n)})
+				}
+				cl := newPlainClient(t, c, dial,
+					kgo.ConsumeTopics(topic),
+					kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()),
+					kgo.MaxDecompressBatchBytes(10<<10),
+					kgo.MetadataMinAge(50*time.Millisecond),
+					kgo.MetadataMaxAge(100*time.Millisecond),
+				)
+				consumeN(t, cl, 1, 10*time.Second)
+				time.Sleep(10 * time.Second) // the next fetch buffers the error
+				tc.drop(c, cl)
+				time.Sleep(10 * time.Second)
+
+				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				defer cancel()
+				var got []string
+				for ctx.Err() == nil {
+					fs := cl.PollFetches(ctx)
+					fs.EachRecord(func(r *kgo.Record) { got = append(got, strconv.FormatInt(r.Offset, 10)) })
+					for _, e := range fs.Errors() {
+						if _, ok := errors.AsType[*kgo.ErrDecompressTooLarge](e.Err); ok {
+							got = append(got, "too large")
+						} else if !errors.Is(e.Err, context.DeadlineExceeded) {
+							got = append(got, e.Err.Error())
+						}
+					}
+				}
+				if !slices.Equal(got, tc.want) {
+					t.Errorf("got %q, want %q", got, tc.want)
+				}
+			})
+		})
 	}
 }
 

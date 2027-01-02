@@ -7172,7 +7172,7 @@ func TestIssue1676(t *testing.T) {
 
 				// We produce "b" while a drain loop waits for the request
 				// for "a" to end. The loop looks for more records to send
-				// after that.
+				// once that request ends.
 				ctx, cancel := context.WithCancel(context.Background())
 				defer cancel()
 				flushed := make(chan error, 1)

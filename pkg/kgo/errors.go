@@ -301,8 +301,6 @@ var (
 	// time after an epoch validation could not answer.
 	errResetAfterUndefinedEpoch = errors.New("resetting by time after an undefined epoch offset")
 
-	errFetchNoProgress = errors.New("fetch response contained record batches but none contained or exceeded the requested offset")
-
 	// Injected as a fake errored fetch when an OffsetFetch response
 	// repeatedly omits a partition we requested; the group coordinator
 	// answers every requested partition, so an omission is a broker bug
@@ -496,9 +494,10 @@ func (e *ErrGroupSession) Unwrap() error { return e.Err }
 
 // ErrDecompressTooLarge is returned from PollFetches when a batch would
 // decompress to more than [MaxDecompressBatchBytes]. The client stops
-// consuming the partition: it is not fetched again until you [SetOffsets]
-// it past the batch, to NextOffset. Alternatively, create a new client with
-// a larger bound.
+// consuming the partition: it is not fetched again until [Client.SetOffsets]
+// moves the partition or until the partition is assigned to the client again.
+// To skip the batch, set NextOffset. Alternatively, create a new client with a
+// larger bound.
 type ErrDecompressTooLarge struct {
 	// Topic is the topic the batch is in.
 	Topic string
@@ -521,6 +520,22 @@ func (e *ErrDecompressTooLarge) Error() string {
 }
 
 func (*ErrDecompressTooLarge) Unwrap() error { return ErrMaxDecompress }
+
+// errUndecoded is returned from polls when we cannot decode a batch.
+type errUndecoded struct {
+	topic     string
+	partition int32
+	offset    int64 // the first offset that we want from the batch
+	skipTo    int64 // the offset after the batch, as far as we can tell
+	err       error
+}
+
+func (e *errUndecoded) Error() string {
+	return fmt.Sprintf("topic %s partition %d: unable to decode the batch at offset %d; use SetOffsets to skip to offset %d: %v",
+		e.topic, e.partition, e.offset, e.skipTo, e.err)
+}
+
+func (e *errUndecoded) Unwrap() error { return e.err }
 
 type errDecompress struct {
 	err error
@@ -575,6 +590,10 @@ var errShareAckDeadline = errors.New("unable to acknowledge before the record's 
 // errors.Is against. The condition is non-actionable per-record;
 // the right user response is to log and treat the ack as failed.
 var errBrokerOmittedAckPartition = errors.New("broker omitted partition from share fetch response that we sent acks for")
+
+// Returned from polls in a share group when the broker says that it acquired
+// records for us, but its response has no record data.
+var errShareNoRecords = errors.New("the broker acquired records for us, but returned no record data")
 
 func (e *errApiVersionsReset) Error() string { return e.err.Error() }
 func (e *errApiVersionsReset) Unwrap() error { return e.err }

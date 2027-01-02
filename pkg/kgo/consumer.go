@@ -487,8 +487,9 @@ func (c *consumer) waitReady(ctx context.Context, closed <-chan struct{}) error 
 	return err
 }
 
-// allowFetch adds a poll to pollActive and wakes the current session's fetch
-// manager. We add first, so that a new session's manager counts this poll.
+// allowFetch adds a poll to pollActive and wakes the fetch manager of the
+// current session, or of the share consumer. We add first, so that a new
+// session's manager counts this poll.
 func (c *consumer) allowFetch() {
 	c.pollActive.Add(1)
 	fm := &c.loadSession().fetchManager
@@ -890,7 +891,16 @@ func (cl *Client) ResumeFetchPartitions(topicPartitions map[string][]int32) {
 
 // SetOffsets sets the partitions in setOffsets to the given offsets.
 // Fetching continues from the new offset. SetOffsets skips a partition that
-// is not being consumed and skips a negative offset.
+// is not being consumed and skips a negative offset. If you do not know the
+// leader epoch of an offset, set Epoch to -1. In a group, the next commit
+// commits the new offset, even if you did not finish or mark the records
+// that you polled before it.
+//
+// In a share group, SetOffsets only resumes a partition that stopped because we
+// could not decode a batch. If the broker gives us that batch again and we still
+// cannot decode it, we reject its records before the new offset, and no consumer
+// in the group receives those records again. To try the batch again, set the
+// offset of the batch.
 //
 // If using transactions, it is advised to just use a GroupTransactSession and
 // avoid this function entirely.
@@ -923,6 +933,8 @@ func (cl *Client) setOffsets(setOffsets map[string]map[int32]EpochOffset, user b
 	case c.g != nil:
 		assigns = c.g.applySetOffsets(setOffsets, user)
 		tps = c.g.tps
+	case c.s != nil:
+		c.s.setOffsets(setOffsets)
 	}
 	if len(assigns) == 0 {
 		return

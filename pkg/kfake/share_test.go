@@ -3,12 +3,14 @@ package kfake
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/twmb/franz-go/pkg/kerr"
@@ -3356,4 +3358,83 @@ func TestShareGroupFetchPastDeadline(t *testing.T) {
 		}
 	}
 	t.Fatal("no records after a ShareFetch past its deadline")
+}
+
+// TestShareGroupUndecodedBatch verifies that a share consumer stops after one
+// delivery of a batch that it cannot decode, and delivers the batches before and
+// after that batch. SetOffsets to the batch, or a new assignment, tries the
+// batch again. Another consumer can receive the batch. SetOffsets past the batch
+// rejects the batch on its next delivery.
+func TestShareGroupUndecodedBatch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const topic, group = "share-undecoded", "share-undecoded-g"
+		var stack VirtualNetwork
+		dial := kgo.Dialer(stack.DialContext)
+		c := newCluster(t, NumBrokers(1), Ports(19634), ListenFn(stack.Listen), SeedTopics(1, topic))
+		c.SetGroupConfigs(group, map[string]string{"share.auto.offset.reset": "earliest"})
+		producer := newPlainClient(t, c, dial, kgo.DefaultProduceTopic(topic), kgo.ProducerBatchCompression(kgo.GzipCompression()))
+		produce := func(sizes ...int) {
+			for _, n := range sizes {
+				produceSync(t, producer, &kgo.Record{Value: make([]byte, n)})
+			}
+		}
+		const small, big = 1, 100 << 10
+
+		// poll polls for longer than a heartbeat interval. A record is
+		// its offset/delivery count.
+		poll := func(cl *kgo.Client, wantErrs int, want ...string) {
+			t.Helper()
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			var got []string
+			var errs []error
+			for ctx.Err() == nil {
+				fs := cl.PollFetches(ctx)
+				fs.EachRecord(func(r *kgo.Record) { got = append(got, fmt.Sprintf("%d/%d", r.Offset, r.DeliveryCount())) })
+				for _, e := range fs.Errors() {
+					if !errors.Is(e.Err, context.DeadlineExceeded) {
+						errs = append(errs, e.Err)
+						if strings.Count(e.Err.Error(), "use SetOffsets") != 1 {
+							t.Errorf("want the error to say once to use SetOffsets: %v", e.Err)
+						}
+					}
+				}
+			}
+			if !slices.Equal(got, want) || len(errs) != wantErrs {
+				t.Fatalf("got records %v and errors %v, want %v and %d errors", got, errs, want, wantErrs)
+			}
+		}
+		setOffset := func(cl *kgo.Client, o int64) {
+			cl.SetOffsets(map[string]map[int32]kgo.EpochOffset{topic: {0: {Epoch: -1, Offset: o}}})
+		}
+
+		// A poll drops what is buffered for a paused partition, but it
+		// must still say that we stopped.
+		produce(small, big, small)
+		cl := newShareConsumer(t, c, topic, group, dial, kgo.MaxDecompressBatchBytes(10<<10))
+		time.Sleep(time.Second)
+		cl.PauseFetchTopics(topic)
+		poll(cl, 1)
+		cl.ResumeFetchTopics(topic)
+		setOffset(cl, -1) // not an offset, so the partition stays stopped
+		poll(cl, 0)
+		setOffset(cl, 1)
+		poll(cl, 1, "0/2", "2/2")
+
+		c.Fault(Fault{Keys: []kmsg.Key{kmsg.ShareGroupHeartbeat}, Err: kerr.UnknownMemberID}) // the client rejoins
+		poll(cl, 1)
+		able := newShareConsumer(t, c, topic, group, dial)
+		poll(able, 0, "1/4")
+		able.Close()
+
+		setOffset(cl, 2) // the consumer above accepted offset 1, so we stop at the new batch
+		produce(big)
+		poll(cl, 1)
+		setOffset(cl, 4)
+		produce(small)
+		poll(cl, 0, "4/1")
+		cl.Close()
+		produce(small)
+		poll(newShareConsumer(t, c, topic, group, dial), 0, "5/1")
+	})
 }
