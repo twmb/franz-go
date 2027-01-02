@@ -12,6 +12,8 @@ package kslog
 import (
 	"context"
 	"log/slog"
+	"runtime"
+	"time"
 
 	"github.com/twmb/franz-go/pkg/kgo"
 )
@@ -46,7 +48,17 @@ func (l *Logger) Level() kgo.LogLevel {
 
 // Log is for the kgo.Logger interface.
 func (l *Logger) Log(level kgo.LogLevel, msg string, keyvals ...any) {
-	l.sl.Log(context.Background(), kgoToSlogLevel(level), msg, keyvals...)
+	ctx, slogLevel := context.Background(), kgoToSlogLevel(level)
+	if !l.sl.Enabled(ctx, slogLevel) {
+		return
+	}
+	// slog.Logger.Log would use this function as the source of every log. We
+	// skip runtime.Callers, this function, and kgo's internal logger wrapper.
+	var pcs [1]uintptr
+	runtime.Callers(3, pcs[:])
+	r := slog.NewRecord(time.Now(), slogLevel, msg, pcs[0])
+	r.Add(keyvals...)
+	_ = l.sl.Handler().Handle(ctx, r)
 }
 
 func kgoToSlogLevel(level kgo.LogLevel) slog.Level {
