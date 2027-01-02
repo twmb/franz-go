@@ -232,7 +232,10 @@ func SubjectPrefix(pfx string) Param { return Param{subjectPrefix: pfx} }
 // list-schema or list-subject operations.
 func Subject(s string) Param { return Param{subject: s} }
 
-// RawParams returns a Param with raw query parameters.
+// RawParams returns a Param with raw query parameters. If RawParams is set more
+// than once, such as in [DefaultParams] and in [WithParams], the keys are
+// merged, and the later values for a key replace the earlier ones. A key with
+// no values removes that key.
 func RawParams(v url.Values) Param { return Param{rawParams: v} }
 
 // ContextPrefix returns a Param that filters contexts by prefix.

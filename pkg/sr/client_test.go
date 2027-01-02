@@ -498,6 +498,13 @@ func TestSchemaRegistryAPI(t *testing.T) {
 			expected: `[".mycontext"]`,
 		},
 		{
+			name: "a second RawParams keeps the first one's keys",
+			fn: func() (any, error) {
+				return c.Contexts(WithParams(WithParams(ctx, RawParams(url.Values{"contextPrefix": {".my"}})), RawParams(url.Values{"x": {"1"}})))
+			},
+			expected: `[".mycontext"]`,
+		},
+		{
 			name:     "get contexts in schema context",
 			fn:       func() (any, error) { return c.Contexts(InContext(ctx, ".mycontext")) },
 			expected: `[".mycontext",".other"]`,
