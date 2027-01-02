@@ -395,6 +395,9 @@ func (cfg *cfg) validate() error {
 		// but we want the error message to be in the nice
 		// time.Duration string format.
 		{name: "max fetch wait", v: int64(cfg.maxWait) * int64(time.Millisecond), allowed: int64(10 * time.Millisecond), badcmp: i64lt, durs: true},
+		{name: "max fetch bytes", v: int64(cfg.maxBytes.load()), allowed: 1, badcmp: i64lt},
+		{name: "min fetch bytes", v: int64(cfg.minBytes), allowed: 0, badcmp: i64lt},
+		{name: "max partition fetch bytes", v: int64(cfg.maxPartBytes.load()), allowed: 1, badcmp: i64lt},
 
 		// Group settings.
 		{name: "number of balancers", v: int64(len(cfg.balancers)), allowed: 1, badcmp: i64lt},
