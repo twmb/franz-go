@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/twmb/franz-go/pkg/kerr"
+	"github.com/twmb/franz-go/pkg/kgo"
 	"github.com/twmb/franz-go/pkg/kmsg"
 )
 
@@ -221,5 +222,72 @@ func TestFetchSessionRecreatedTopicResend(t *testing.T) {
 	}
 	if err := fetchPartitionErr(t, incr, oldID); err != kerr.InconsistentTopicID {
 		t.Fatalf("the session's entry got %v after the re-send, want INCONSISTENT_TOPIC_ID", err)
+	}
+}
+
+// TestFetchSessionWait verifies that, as in Kafka, an incremental fetch moves
+// its session's epoch when the fetch arrives, not when the fetch completes. A
+// second fetch at the same epoch fails while the first waits, and a fetch at
+// the next epoch makes the first fail. The failed fetch does not put its
+// partitions back in the session. A control that sleeps a waiting fetch once
+// the fetch wakes does not make the fetch use the session again.
+func TestFetchSessionWait(t *testing.T) {
+	t.Parallel()
+	const topic = "t"
+	c := newCluster(t, NumBrokers(1), SeedTopics(1, topic))
+	cl, cl2 := newPlainClient(t, c), newPlainClient(t, c)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	id := c.TopicInfo(topic).TopicID
+	do := func(cl *kgo.Client, req *kmsg.FetchRequest) *kmsg.FetchResponse {
+		resp, err := req.RequestWith(ctx, cl)
+		if err != nil {
+			t.Errorf("fetch at epoch %d: %v", req.SessionEpoch, err)
+			return kmsg.NewPtrFetchResponse()
+		}
+		return resp
+	}
+	session := do(cl, fetchByID(0, 0, 0, id, 0)).SessionID
+
+	fetches := c.Fault(Fault{Keys: []kmsg.Key{kmsg.Fetch}, Observe: true, Count: -1})
+	wait := func(epoch int32, offset int64) <-chan *kmsg.FetchResponse {
+		req := fetchByID(session, epoch, 5000, id, 0)
+		req.Topics[0].Partitions[0].FetchOffset = offset
+		hits := fetches.Hits()
+		ch := make(chan *kmsg.FetchResponse, 1)
+		go func() { ch <- do(cl, req) }()
+		if err := fetches.Wait(ctx, hits+1); err != nil {
+			t.Fatal("the fetch never reached us")
+		}
+		return ch
+	}
+
+	waiting := wait(1, 0)
+	if got := do(cl2, fetchByID(session, 1, 0, id)).ErrorCode; got != kerr.InvalidFetchSessionEpoch.Code {
+		t.Errorf("fetch at the epoch of a waiting fetch: got %v, want INVALID_FETCH_SESSION_EPOCH", kerr.ErrorForCode(got))
+	}
+	forget := fetchByID(session, 2, 0, id)
+	forget.ForgottenTopics = []kmsg.FetchRequestForgottenTopic{{TopicID: id, Partitions: []int32{0}}}
+	if got := do(cl2, forget).ErrorCode; got != 0 {
+		t.Errorf("fetch at the next epoch while another waits: got %v, want no error", kerr.ErrorForCode(got))
+	}
+	produceSync(t, cl2, &kgo.Record{Topic: topic, Value: []byte("v")})
+	if got := (<-waiting).ErrorCode; got != kerr.InvalidFetchSessionEpoch.Code {
+		t.Errorf("waiting fetch after another used the session: got %v, want INVALID_FETCH_SESSION_EPOCH", kerr.ErrorForCode(got))
+	}
+	if resp := do(cl2, fetchByID(session, 3, 0, id)); resp.ErrorCode != 0 || len(resp.Topics) != 0 {
+		t.Errorf("fetch after the session forgot the partition: got %+v, want no error and no topics", resp)
+	}
+
+	waiting = wait(4, 1)
+	c.ControlKey(int16(kmsg.Fetch), func(kmsg.Request) (kmsg.Response, error, bool) {
+		c.DropControl()
+		c.SleepControl(func() {})
+		return nil, nil, false
+	})
+	produceSync(t, cl2, &kgo.Record{Topic: topic, Value: []byte("v")})
+	if resp := <-waiting; resp.ErrorCode != 0 || len(resp.Topics) != 1 || len(resp.Topics[0].Partitions[0].RecordBatches) == 0 {
+		t.Errorf("waiting fetch that a control slept: got %+v, want the record", resp)
 	}
 }

@@ -276,7 +276,7 @@ func joinShareGroupRaw(t *testing.T, cl *kgo.Client, group, topic string) (membe
 
 // rawShareFetch sends a ShareFetch request and returns the response and count
 // of acquired records.
-func rawShareFetch(t *testing.T, cl *kgo.Client, group, memberID string, topicID [16]byte, epoch int32) (*kmsg.ShareFetchResponse, int) {
+func rawShareFetch(t *testing.T, cl kmsg.Requestor, group, memberID string, topicID [16]byte, epoch int32) (*kmsg.ShareFetchResponse, int) {
 	t.Helper()
 	sfReq := kmsg.NewPtrShareFetchRequest()
 	sfReq.GroupID = &group
@@ -307,7 +307,7 @@ func rawShareFetch(t *testing.T, cl *kgo.Client, group, memberID string, topicID
 
 // rawShareAck acknowledges offsets first through last of partition 0 and
 // returns the top-level error, or else the partition's.
-func rawShareAck(t *testing.T, cl *kgo.Client, group, memberID string, topicID [16]byte, epoch int32, first, last int64, types ...int8) int16 {
+func rawShareAck(t *testing.T, cl kmsg.Requestor, group, memberID string, topicID [16]byte, epoch int32, first, last int64, types ...int8) int16 {
 	t.Helper()
 	req := kmsg.NewPtrShareAcknowledgeRequest()
 	req.GroupID, req.MemberID, req.ShareSessionEpoch = &group, &memberID, epoch

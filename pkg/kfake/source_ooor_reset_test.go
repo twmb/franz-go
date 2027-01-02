@@ -76,7 +76,9 @@ func pollDataLoss(cl *kgo.Client, timeout time.Duration) (dl *kgo.ErrDataLoss, r
 // timestamp, and nothing is in flight until the topic is resumed.
 func consumeThenPause(t *testing.T, cl *kgo.Client, topic string, n int) {
 	t.Helper()
-	fs := cl.PollRecords(context.Background(), n)
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	fs := cl.PollRecords(ctx, n)
 	if err := fs.Err(); err != nil {
 		t.Fatal(err)
 	}
@@ -270,7 +272,9 @@ func TestOutOfRangeNothingConsumed(t *testing.T) {
 // where it resumes. The default rewinds a minute from the last record
 // consumed: ten seconds apart that is six records back, two minutes apart it
 // stays on the record itself. A LookbackOffset keeps the last thirty seconds
-// of the log instead, ahead of where we were if need be.
+// of the log instead, ahead of where we were if need be. ListOffsets v0 looks
+// up segments by when they were last modified, and every segment was just
+// written, so we resume at the log start.
 func TestOutOfRangeReset(t *testing.T) {
 	t.Parallel()
 
@@ -278,6 +282,9 @@ func TestOutOfRangeReset(t *testing.T) {
 		topic = "ooor-reset"
 		nrecs = 10
 	)
+
+	v0 := kversion.Stable()
+	v0.SetMaxKeyVersion(int16(kmsg.ListOffsets), 0)
 
 	for _, test := range []struct {
 		name     string
@@ -293,6 +300,7 @@ func TestOutOfRangeReset(t *testing.T) {
 		{name: "at start", nconsume: nrecs, apart: 10 * time.Second, opt: kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()), want: 0},
 		{name: "at end", nconsume: 8, apart: 10 * time.Second, opt: kgo.ConsumeResetOffset(kgo.NewOffset().AtEnd()), want: nrecs},
 		{name: "relative to the end", nconsume: 8, apart: 10 * time.Second, opt: kgo.ConsumeResetOffset(kgo.NewOffset().AtEnd().Relative(-3)), want: nrecs - 3},
+		{name: "rewind with ListOffsets v0", nconsume: nrecs, apart: 10 * time.Second, opt: kgo.MaxVersions(v0), want: 0},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
@@ -436,8 +444,10 @@ func TestOutOfRangeInRangeNeverSkipsForward(t *testing.T) {
 // before it, record 4. Set only as the reset offset, the lookback becomes the
 // start offset too. Below ListOffsets v7 the client looks back from the
 // current time instead, which a moment after producing falls between records
-// 4 and 5. The last row consumes records from before 1970 with a negative
-// AfterMilli instead, which must start at the log start.
+// 4 and 5. With ListOffsets v0, every segment was modified after the lookback's
+// timestamp, so the client starts at the log start. The last row consumes
+// records from before 1970 with a negative AfterMilli, which must start at the
+// log start.
 func TestLookbackStartOffset(t *testing.T) {
 	t.Parallel()
 
@@ -448,6 +458,8 @@ func TestLookbackStartOffset(t *testing.T) {
 
 	v6 := kversion.Stable()
 	v6.SetMaxKeyVersion(int16(kmsg.ListOffsets), 6)
+	v0 := kversion.Stable()
+	v0.SetMaxKeyVersion(int16(kmsg.ListOffsets), 0)
 
 	for _, test := range []struct {
 		name string
@@ -460,6 +472,7 @@ func TestLookbackStartOffset(t *testing.T) {
 		{name: "reset offset alone", opts: []kgo.Opt{kgo.ConsumeResetOffset(kgo.LookbackOffset(5 * time.Minute))}, want: 4},
 		{name: "relative and epoch ignored", opts: []kgo.Opt{kgo.ConsumeStartOffset(kgo.LookbackOffset(5 * time.Minute).Relative(-2).WithEpoch(3))}, want: 4},
 		{name: "below ListOffsets v7", opts: []kgo.Opt{kgo.ConsumeStartOffset(kgo.LookbackOffset(5 * time.Minute)), kgo.MaxVersions(v6)}, want: 5},
+		{name: "ListOffsets v0", opts: []kgo.Opt{kgo.ConsumeStartOffset(kgo.LookbackOffset(5 * time.Minute)), kgo.MaxVersions(v0)}, want: 0},
 		{name: "after milli -1", opts: []kgo.Opt{kgo.ConsumeStartOffset(kgo.NewOffset().AfterMilli(-1))}, want: 0, before1970: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {

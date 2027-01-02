@@ -432,6 +432,8 @@ func (cfg *cfg) validate() error {
 		if cfg.dialTLS != nil {
 			return errors.New("cannot set both Dialer and DialTLSConfig")
 		}
+	} else if cfg.dialTimeout < 0 { // net.Dialer fails every dial
+		return fmt.Errorf("invalid negative dial timeout %v", cfg.dialTimeout)
 	}
 
 	if len(cfg.group) > 0 {
@@ -521,14 +523,8 @@ func (cfg *cfg) validate() error {
 		return errors.New("RewindOffset is only valid as ConsumeResetOffset, not as ConsumeStartOffset")
 	}
 
-	// These options take a value; if explicitly set to "" it is a mistake (an
-	// empty transactional or instance ID is not valid). Both are *string so an
-	// explicit "" is distinguishable from unset (nil). ConsumerGroup and
-	// ShareGroup are plain strings, indistinguishable from unset, so they are
-	// not checked here.
-	if cfg.txnID != nil && *cfg.txnID == "" {
-		return errors.New("invalid empty TransactionalID")
-	}
+	// We do not reject an empty ConsumerGroup or ShareGroup: both are
+	// plain strings, where "" is the same as unset.
 	if cfg.instanceID != nil && *cfg.instanceID == "" {
 		return errors.New("invalid empty InstanceID")
 	}
@@ -1575,7 +1571,7 @@ func TransactionalID(id string) ProducerOpt {
 	return producerOpt{func(cfg *cfg) { cfg.txnID = &id }}
 }
 
-// TransactionTimeout sets the allowed for a transaction, overriding the
+// TransactionTimeout sets the allowed time for a transaction, overriding the
 // default 40s. It is a good idea to keep this less than a group's session
 // timeout, so that a group member will always be alive for the duration of a
 // transaction even if connectivity dies. This helps prevent a transaction
@@ -1603,7 +1599,8 @@ func TransactionTimeout(timeout time.Duration) ProducerOpt {
 // ShareFetch is in flight, no acks can be sent to the broker, so a long
 // MaxWait stalls ack delivery for that entire window.
 func FetchMaxWait(wait time.Duration) ConsumerOpt {
-	return consumerOpt{func(cfg *cfg) { cfg.maxWait = int32(wait.Milliseconds()) }}
+	millis := max(-math.MaxInt32, min(wait.Milliseconds(), math.MaxInt32)) // math.MinInt32 means unset
+	return consumerOpt{func(cfg *cfg) { cfg.maxWait = int32(millis) }}
 }
 
 // FetchMaxBytes sets the maximum amount of bytes a broker will try to send
@@ -2132,7 +2129,7 @@ func SessionTimeout(timeout time.Duration) GroupOpt {
 	return groupOpt{func(cfg *cfg) { cfg.sessionTimeout = timeout }}
 }
 
-// RebalanceTimeout sets how long group members are allowed to take when a a
+// RebalanceTimeout sets how long group members are allowed to take when a
 // rebalance has begun, overriding the default 60,000ms. This timeout is how
 // long all members are allowed to complete work and commit offsets, minus the
 // time it took to detect the rebalance (from a heartbeat).
@@ -2283,8 +2280,9 @@ func OnPartitionsAssigned(onAssigned func(context.Context, *Client, map[string][
 // that once the callback has completed any subsequent polls will not return
 // records for the revoked partitions.
 //
-// This function is called if a "fatal" group error is encountered and you have
-// not set [OnPartitionsLost]. See OnPartitionsLost for more details.
+// This function is not called on "fatal" group errors; use [OnPartitionsLost]
+// for those. A [GroupTransactSession] does call this function on fatal errors
+// if you have not set OnPartitionsLost.
 //
 // Do not call Close or LeaveGroup synchronously from within this callback;
 // see the warning on [OnPartitionsAssigned].

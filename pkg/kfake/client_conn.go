@@ -29,6 +29,8 @@ type (
 		user      string // authenticated user, set after SASL completes
 		mechanism string // the mechanism user authenticated with, which re-authentication must keep
 
+		dropped bool // the connection dropped, so we open no share session for it; only run() uses it
+
 		// lastReauth is when the connection last began SASL
 		// re-authentication; Kafka allows one per second.
 		lastReauth time.Time
@@ -53,9 +55,11 @@ type (
 		seq    uint32
 		faults *faultCheck // faults that can match this request, see Fault
 
-		unmuted    bool          // a control slept this request with SleepOutOfOrder, releasing the mute
-		controls   []*controlCtx // controls already given this request; tryControlKey skips them
-		closeAfter bool          // the handler's response is the last: write closes the connection after it
+		unmuted    bool             // a control slept this request with SleepOutOfOrder, releasing the mute
+		controls   []*controlCtx    // controls already given this request; tryControlKey skips them
+		w          *watchFetch      // the last wait of this fetch, nil before the first
+		wsf        *watchShareFetch // same, for a share fetch
+		closeAfter bool             // the handler's response is the last: write closes the connection after it
 
 		// Pre-validated error topics to merge into the response,
 		// used when TopicID resolution fails for some topics while
@@ -106,7 +110,15 @@ func (creq *clientReq) reply(kresp kmsg.Response) bool {
 }
 
 func (cc *clientConn) read() {
-	defer cc.closeDone()
+	// A request without a kreq tells run() that the connection dropped. We
+	// use reqCh so that run() receives the connection's last request first.
+	defer func() {
+		cc.closeDone()
+		select {
+		case cc.c.reqCh <- &clientReq{cc: cc}:
+		case <-cc.c.die:
+		}
+	}()
 	defer cc.conn.Close()
 
 	// The cluster dying, or RemoveNode removing our broker, closes the

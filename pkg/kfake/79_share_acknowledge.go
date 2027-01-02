@@ -103,11 +103,8 @@ func (c *Cluster) handleShareAcknowledge(creq *clientReq) (kmsg.Response, error)
 		sg := sgs.get(groupID) // non-nil: DeleteGroups drops a group's sessions with it
 		ackTs := ackTopicsFromAcknowledge(req.Topics)
 		toFire := sg.processShareAcks(creq, memberID, ackTs, maxAckType, onPartition)
-		released := sg.releaseRecordsForSession(memberID, session)
 		fireAll(toFire)
-		if released {
-			sg.fireAllShareWatchers()
-		}
+		sg.releaseRecordsForSession(memberID, session)
 		delete(sgs.sessions, sessionKey)
 		return resp, nil
 	}

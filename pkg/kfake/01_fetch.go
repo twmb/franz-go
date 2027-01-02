@@ -72,6 +72,9 @@ func (c *Cluster) handleFetch(creq *clientReq, w *watchFetch) (kmsg.Response, er
 			resp.ErrorCode = errCode
 			return resp, nil
 		}
+		if !newSession { // the client first uses a new session at epoch 1
+			session.bumpEpoch()
+		}
 
 		// Handle ForgottenTopics - remove partitions from session. Kafka
 		// forgets an entry by the ID it was added under, and the entry
@@ -103,6 +106,12 @@ func (c *Cluster) handleFetch(creq *clientReq, w *watchFetch) (kmsg.Response, er
 	}
 	if session != nil {
 		resp.SessionID = session.id
+		// Like Kafka, if another request used the session while we
+		// waited, we answer an error.
+		if !newSession && session.epoch != nextSessionEpoch(req.SessionEpoch) {
+			resp.ErrorCode = kerr.InvalidFetchSessionEpoch.Code
+			return resp, nil
+		}
 	}
 
 	// Build the list of partitions to fetch. With sessions, we need to merge:
@@ -354,6 +363,7 @@ func (c *Cluster) handleFetch(creq *clientReq, w *watchFetch) (kmsg.Response, er
 			w.in = append(w.in, pd)
 		}
 		w.t = time.AfterFunc(wait, w.cb)
+		creq.w = w
 		return nil, nil
 	}
 
@@ -542,13 +552,6 @@ full:
 	// Record partition state in the session. For incremental fetches
 	// (not new), also filter out unchanged partitions.
 	session.updateAndFilterResponse(resp, !newSession)
-
-	// Bump session epoch after successful fetch, but not for newly created
-	// sessions. The client will send epoch=1 for its first incremental fetch
-	// after receiving the new session ID.
-	if !newSession {
-		session.bumpEpoch()
-	}
 
 	return resp, nil
 }
@@ -818,14 +821,14 @@ func (s *fetchSession) forgetUnknownID(topicID uuid, partition int32) {
 }
 
 func (s *fetchSession) bumpEpoch() {
-	if s == nil {
-		return
-	}
-	s.epoch++
-	if s.epoch < 0 {
-		s.epoch = 1
+	if s != nil {
+		s.epoch = nextSessionEpoch(s.epoch)
 	}
 }
+
+// nextSessionEpoch returns the epoch that follows epoch in a fetch or share
+// session: 0 creates a session, so the epoch wraps to 1.
+func nextSessionEpoch(epoch int32) int32 { return max(epoch+1, 1) }
 
 // updateAndFilterResponse records the HWM and logStartOffset from each
 // partition as baseline state. When filter is true, unchanged partitions

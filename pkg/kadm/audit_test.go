@@ -2,6 +2,8 @@ package kadm
 
 import (
 	"errors"
+	"maps"
+	"slices"
 	"testing"
 
 	"github.com/twmb/franz-go/pkg/kerr"
@@ -131,9 +133,8 @@ func TestShardErrEachBrokerRecordsResponseErrors(t *testing.T) {
 	}
 }
 
-// mergeShardErrs must not lose a non-ShardErrors error: a first-round
-// AuthError followed by an error-free rerequest round previously merged to
-// nil, reporting partial results as clean.
+// mergeShardErrs must return an error if either input is an error:
+// ListOffsetsAfterMilli would otherwise report partial results as clean.
 func TestMergeShardErrs(t *testing.T) {
 	ae := &AuthError{Err: kerr.GroupAuthorizationFailed}
 	if got := mergeShardErrs(ae, nil); got != error(ae) {
@@ -237,5 +238,55 @@ func TestCalculateGroupLagEndOffsetErr(t *testing.T) {
 		if got.Lag != test.lag || got.Err != test.err {
 			t.Errorf("partition %d: got lag %d err %v, want lag %d err %v", test.p, got.Lag, got.Err, test.lag, test.err)
 		}
+	}
+}
+
+// DeleteRecords given -1 deletes every record, so Offsets must leave out a
+// partition that has no offset. KOffsets keeps such a partition, because kgo
+// reads -1 as the end.
+func TestOffsetsLeavesOutMissing(t *testing.T) {
+	at := func(p int32, at int64) Offset { return Offset{Topic: "t", Partition: p, At: at, LeaderEpoch: -1} }
+	listed := func(p int32, at int64, err error) ListedOffset {
+		return ListedOffset{Topic: "t", Partition: p, Offset: at, LeaderEpoch: -1, Err: err}
+	}
+	for _, test := range []struct {
+		name string
+		in   interface {
+			Offsets() Offsets
+			KOffsets() map[string]map[int32]kgo.Offset
+		}
+		want  []int32 // partitions in Offsets
+		wantK []int32 // partitions in KOffsets
+	}{
+		{"listed", ListedOffsets{"t": {
+			-1: listed(-1, 0, kerr.UnknownTopicOrPartition), // a topic that failed to load
+			0:  listed(0, 0, nil),
+			1:  listed(1, -1, nil), // the max timestamp of an empty partition
+			2:  listed(2, 0, kerr.OffsetNotAvailable),
+		}}, []int32{0}, []int32{-1, 0, 1, 2}},
+		{"responses", OffsetResponses{"t": {
+			0: {Offset: at(0, 0)},
+			1: {Offset: at(1, -1)},                               // no commit
+			2: {Offset: at(2, 5), Err: kerr.RebalanceInProgress}, // a failed commit, which can be retried
+		}}, []int32{0, 2}, []int32{0, 1, 2}},
+		{"by hand", OffsetsList{at(0, -1)}, []int32{0}, []int32{0}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if got := slices.Sorted(maps.Keys(test.in.Offsets()["t"])); !slices.Equal(got, test.want) {
+				t.Errorf("Offsets has partitions %v, want %v", got, test.want)
+			}
+			if got := slices.Sorted(maps.Keys(test.in.KOffsets()["t"])); !slices.Equal(got, test.wantK) {
+				t.Errorf("KOffsets has partitions %v, want %v", got, test.wantK)
+			}
+		})
+	}
+
+	id := TopicID{1}
+	byID := OffsetResponsesByID{id: {
+		0: {Offset: Offset{TopicID: id, Partition: 0, At: 0}},
+		1: {Offset: Offset{TopicID: id, Partition: 1, At: -1}, Err: kerr.UnstableOffsetCommit},
+	}}
+	if got := slices.Collect(maps.Keys(byID.Offsets()[id])); !slices.Equal(got, []int32{0}) {
+		t.Errorf("Offsets by ID has partitions %v, want only 0", got)
 	}
 }

@@ -23,7 +23,7 @@ import (
 // * epoch 0: Create new session, populate from request Topics
 // * epoch >0: Incremental - Topics are ADDED, ForgottenTopicsData REMOVED
 // * epoch -1: Close session, process final acks, release acquired records
-// * Watcher re-invocation reuses existing session
+// * Watcher re-invocation reuses the session the fetch arrived with
 //
 // Version notes:
 // * v0: Initial share fetch (KIP-932)
@@ -167,12 +167,20 @@ func (c *Cluster) handleShareFetch(creq *clientReq, w *watchShareFetch) (kmsg.Re
 	sgs := &c.shareGroups
 	var session *shareSession
 	if w != nil {
-		// Watcher re-invocation: session was already validated.
-		// If the session was overwritten by a new epoch-0 request,
-		// this watcher is stale -- return an empty response so the
-		// client retries with a fresh epoch-0.
-		session = sgs.sessions[sessionKey]
-		if session == nil || session != w.session {
+		session = w.session
+		for k, ec := range w.ackErrs {
+			onAck(k.tid, k.p, ec)
+		}
+		// If the session was closed or replaced, or if another request
+		// used the session, we answer our ack results and acquire
+		// nothing. Kafka acquires even then. No KIP describes that, so
+		// we do not copy it.
+		moved := session.epoch != nextSessionEpoch(req.ShareSessionEpoch)
+		if moved || sgs.sessions[sessionKey] != session {
+			ensureAckedParts(resp, w.ackTs, addTopic)
+			if moved && req.ShareSessionEpoch > 0 { // Kafka does not check a fetch that created the session
+				resp.ErrorCode = kerr.InvalidShareSessionEpoch.Code
+			}
 			return resp, nil
 		}
 	} else if req.ShareSessionEpoch == -1 {
@@ -186,20 +194,15 @@ func (c *Cluster) handleShareFetch(creq *clientReq, w *watchShareFetch) (kmsg.Re
 		}
 		ackTs := ackTopicsFromFetch(req.Topics)
 		toFire := sg.processShareAcks(creq, memberID, ackTs, maxAckType, onAck)
-		released := sg.releaseRecordsForSession(memberID, session)
 		ensureAckedParts(resp, ackTs, addTopic)
-		// fireAllShareWatchers fires every partition in the
-		// group, which is a superset of the partitions in
-		// toFire. When released is false, we only wake the
-		// specific partitions that were ack-released.
-		if released {
-			sg.fireAllShareWatchers()
-		} else {
-			fireAll(toFire)
-		}
+		fireAll(toFire)
+		sg.releaseRecordsForSession(memberID, session)
 		delete(sgs.sessions, sessionKey)
 		return resp, nil
 	} else if req.ShareSessionEpoch == 0 {
+		if creq.cc.dropped { // a control slept the fetch past the drop
+			return resp, nil
+		}
 		var ec int16
 		session, ec = sgs.createSession(sessionKey, req, creq.cc)
 		if ec != 0 {
@@ -272,14 +275,9 @@ func (c *Cluster) handleShareFetch(creq *clientReq, w *watchShareFetch) (kmsg.Re
 	}
 
 	// Process piggybacked acks first (skipped on watcher re-invocation,
-	// since acks were already processed in the initial call). The
-	// re-invocation answers the failed acks the initial call kept.
+	// since acks were already processed in the initial call).
 	if len(ackTs) > 0 {
 		toFire = sg.processShareAcks(creq, memberID, ackTs, maxAckType, onAck)
-	} else if w != nil {
-		for k, ec := range w.ackErrs {
-			onAck(k.tid, k.p, ec)
-		}
 	}
 
 	// Build target list from session partitions.
@@ -341,7 +339,7 @@ func (c *Cluster) handleShareFetch(creq *clientReq, w *watchShareFetch) (kmsg.Re
 				}
 				continue
 			}
-			if pd.leader.node != creq.cc.b.node {
+			if pd.leader != creq.cc.b {
 				if gone(topicID, p) {
 					continue
 				}
@@ -412,6 +410,7 @@ func (c *Cluster) handleShareFetch(creq *clientReq, w *watchShareFetch) (kmsg.Re
 			wsf.in = append(wsf.in, tgt.pd)
 		}
 		wsf.t = time.AfterFunc(remainingWait, wsf.cb)
+		creq.wsf = wsf
 		return true
 	}
 

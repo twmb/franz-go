@@ -502,11 +502,11 @@ func (os OffsetResponsesByID) Each(fn func(OffsetResponse)) {
 }
 
 // Offsets returns these offset responses as offsets keyed by topic ID.
-// Responses with an empty TopicID are skipped.
+// Responses with an empty TopicID, or with no offset, are left out.
 func (os OffsetResponsesByID) Offsets() OffsetsByID {
 	i := make(OffsetsByID)
 	os.Each(func(o OffsetResponse) {
-		if o.TopicID == (TopicID{}) {
+		if o.TopicID == (TopicID{}) || o.At < 0 {
 			return
 		}
 		ot := i[o.TopicID]

@@ -501,7 +501,9 @@ func TestAddRemovePartitions(t *testing.T) {
 	)
 	defer cl.Close()
 
-	if err := cl.ProduceSync(context.Background(),
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	if err := cl.ProduceSync(ctx,
 		&Record{Topic: t1, Partition: 0, Value: []byte("v1")},
 		&Record{Topic: t1, Partition: 1, Value: []byte("v2")},
 		&Record{Topic: t1, Partition: 1, Value: []byte("v3")},
@@ -513,7 +515,7 @@ func TestAddRemovePartitions(t *testing.T) {
 		t1: {0: NewOffset().At(0)},
 	})
 
-	recs := cl.PollFetches(context.Background()).Records()
+	recs := cl.PollFetches(ctx).Records()
 	if len(recs) != 1 || string(recs[0].Value) != "v1" {
 		t.Fatalf("expected to see v1, got %v", recs)
 	}
@@ -532,7 +534,11 @@ func TestAddRemovePartitions(t *testing.T) {
 
 	recs = recs[:0]
 	for len(recs) < 2 {
-		recs = append(recs, cl.PollFetches(context.Background()).Records()...)
+		fs := cl.PollFetches(ctx)
+		if err := fs.Err0(); err != nil {
+			t.Fatal(err)
+		}
+		recs = append(recs, fs.Records()...)
 	}
 	if len(recs) > 2 {
 		t.Fatalf("expected to see 2 records, got %v", recs)
@@ -888,7 +894,7 @@ func TestIssue865(t *testing.T) {
 	)
 	defer cl.Close()
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 
 	const (
@@ -927,6 +933,9 @@ func TestIssue865(t *testing.T) {
 	wg.Wait()
 
 	for i := 2 * nrecs; i > 0; {
+		if ctx.Err() != nil {
+			t.Fatalf("timeout consuming, %d records left", i)
+		}
 		ctx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
 		fs := cl.PollRecords(ctx, 100)
 		cancel()
@@ -1039,6 +1048,8 @@ func TestPooling(t *testing.T) {
 
 	const nrecs = 10
 
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
 	var wg sync.WaitGroup
 	for range nrecs {
 		wg.Add(1)
@@ -1047,19 +1058,22 @@ func TestPooling(t *testing.T) {
 			{Key: "h1", Value: []byte("v1")},
 			{Key: "h2", Value: []byte("v2")},
 		}
-		cl.Produce(context.Background(), r, func(_ *Record, err error) {
+		cl.Produce(ctx, r, func(_ *Record, err error) {
 			defer wg.Done()
 			if err != nil {
-				t.Fatal(err)
+				t.Error(err)
 			}
 		})
 	}
 
-	cl.Flush(context.Background())
+	cl.Flush(ctx)
 	wg.Wait()
 
 	for consumed := 0; consumed < nrecs; {
-		fs := cl.PollFetches(context.Background())
+		fs := cl.PollFetches(ctx)
+		if err := fs.Err0(); err != nil {
+			t.Fatal(err)
+		}
 		consumed += fs.NumRecords()
 		fs.EachRecord(func(r *Record) {
 			if len(r.Headers) != 2 || r.Headers[0].Key != "h1" || r.Headers[1].Key != "h2" {
@@ -1113,12 +1127,14 @@ func TestGroupSimple(t *testing.T) {
 			cl, _ := newTestClient(opts...)
 			defer cl.Close()
 
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			defer cancel()
 			for range 2 {
-				if err := cl.ProduceSync(context.Background(), StringRecord("foo")).FirstErr(); err != nil {
+				if err := cl.ProduceSync(ctx, StringRecord("foo")).FirstErr(); err != nil {
 					t.Fatal(err)
 				}
 
-				fs := cl.PollFetches(context.Background())
+				fs := cl.PollFetches(ctx)
 
 				if errs := fs.Errors(); errs != nil {
 					t.Errorf("unexpected fetch errors: %v", errs)
@@ -1126,7 +1142,7 @@ func TestGroupSimple(t *testing.T) {
 				if num := fs.NumRecords(); num != 1 {
 					t.Errorf("expected only one record, got %d", num)
 				}
-				if err := cl.CommitUncommittedOffsets(context.Background()); err != nil {
+				if err := cl.CommitUncommittedOffsets(ctx); err != nil {
 					t.Errorf("unexpected err: %v", err)
 				}
 			}

@@ -163,11 +163,7 @@ func TestPersistGroupCommitsRestart(t *testing.T) {
 			kgo.HeartbeatInterval(100*time.Millisecond),
 			kgo.FetchMaxWait(250*time.Millisecond),
 		)
-		var consumed int
-		for consumed < 5 {
-			fetches := consCl.PollFetches(ctx)
-			fetches.EachRecord(func(_ *kgo.Record) { consumed++ })
-		}
+		consumeN(t, consCl, 5, 5*time.Second)
 		if err := consCl.CommitUncommittedOffsets(ctx); err != nil {
 			t.Fatal(err)
 		}
@@ -818,11 +814,7 @@ func TestPersistSyncWritesGroupCommitCrash(t *testing.T) {
 			kgo.HeartbeatInterval(100*time.Millisecond),
 			kgo.FetchMaxWait(250*time.Millisecond),
 		)
-		var consumed int
-		for consumed < 5 {
-			fetches := consCl.PollFetches(ctx)
-			fetches.EachRecord(func(_ *kgo.Record) { consumed++ })
-		}
+		consumeN(t, consCl, 5, 5*time.Second)
 		if err := consCl.CommitUncommittedOffsets(ctx); err != nil {
 			t.Fatal(err)
 		}
@@ -901,11 +893,7 @@ func TestPersistSyncWritesDeleteCrash(t *testing.T) {
 					kgo.HeartbeatInterval(100*time.Millisecond),
 					kgo.FetchMaxWait(250*time.Millisecond),
 				)
-				var consumed int
-				for consumed < 5 {
-					fetches := consCl.PollFetches(ctx)
-					fetches.EachRecord(func(_ *kgo.Record) { consumed++ })
-				}
+				consumeN(t, consCl, 5, 5*time.Second)
 				if err := consCl.CommitUncommittedOffsets(ctx); err != nil {
 					t.Fatal(err)
 				}
@@ -2168,12 +2156,7 @@ func TestPersistGroupPhantomMemberExpiry(t *testing.T) {
 			kgo.RetryTimeout(50*time.Millisecond),
 		)
 		// Wait for group to stabilize.
-		for {
-			fetches := consCl.PollFetches(ctx)
-			if fetches.NumRecords() > 0 {
-				break
-			}
-		}
+		consumeN(t, consCl, 1, 5*time.Second)
 
 		// Close server first - client's LeaveGroup will fail,
 		// leaving a phantom member in the saved session state.
@@ -2297,12 +2280,7 @@ func TestPersistGroupPhantomMemberExpiry848(t *testing.T) {
 			kgo.FetchMaxWait(50*time.Millisecond),
 			kgo.RetryTimeout(50*time.Millisecond),
 		)
-		for {
-			fetches := consCl.PollFetches(ctx)
-			if fetches.NumRecords() > 0 {
-				break
-			}
-		}
+		consumeN(t, consCl, 1, 5*time.Second)
 
 		c.Close()
 		consCl.Close()
@@ -2747,11 +2725,7 @@ func TestPersistSessionStateClassicGroup(t *testing.T) {
 			kgo.FetchMaxWait(250*time.Millisecond),
 			kgo.SessionTimeout(45*time.Second),
 		)
-		var consumed int
-		for consumed < 5 {
-			fetches := consCl.PollFetches(ctx)
-			fetches.EachRecord(func(_ *kgo.Record) { consumed++ })
-		}
+		consumeN(t, consCl, 5, 5*time.Second)
 		if err := consCl.CommitUncommittedOffsets(ctx); err != nil {
 			t.Fatal(err)
 		}
@@ -3132,6 +3106,9 @@ func TestPersistLogCompaction(t *testing.T) {
 	var totalConsumed int
 	for totalConsumed < 50 {
 		fetches := cl.PollFetches(ctx)
+		if err := fetches.Err0(); err != nil {
+			t.Fatal(err)
+		}
 		fetches.EachRecord(func(_ *kgo.Record) { totalConsumed++ })
 		if err := cl.CommitUncommittedOffsets(ctx); err != nil {
 			t.Fatal(err)
@@ -3236,6 +3213,9 @@ func TestPersistLogCompactionCrashGroups(t *testing.T) {
 			consumed := 0
 			for consumed < 20 {
 				fetches := cl.PollFetches(ctx)
+				if err := fetches.Err0(); err != nil {
+					return err
+				}
 				fetches.EachRecord(func(_ *kgo.Record) { consumed++ })
 				if err := cl.CommitUncommittedOffsets(ctx); err != nil {
 					return err
@@ -3538,7 +3518,7 @@ func TestPersistShareGroupRestart(t *testing.T) {
 					sg := c.shareGroups.getOrCreate(group)
 					sg.partitions.set(topic, 0, sharePartition{records: make(map[int64]shareRecord)})
 					size := c.groupsLogSize
-					sg.releaseRecordsForSession("m", &shareSession{partitions: map[uuid]map[int32]bool{c.data.t2id[topic]: {0: false}}})
+					sg.releaseRecordsForSession("m", &shareSession{cc: &clientConn{b: c.bs[0]}, partitions: map[uuid]map[int32]bool{c.data.t2id[topic]: {0: false}}})
 					if c.groupsLogSize != size {
 						t.Error("closing a session that held no record wrote to groups.log")
 					}

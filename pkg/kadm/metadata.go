@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"sort"
+	"sync"
 
 	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
@@ -377,8 +378,16 @@ func (l ListedOffsets) Error() error {
 	return nil
 }
 
-// Offsets returns these listed offsets as offsets.
+// Offsets returns these listed offsets as offsets. Partitions that failed to
+// be listed, or that have no offset, are left out. You can use Error to check
+// whether any failed.
 func (l ListedOffsets) Offsets() Offsets {
+	os := l.offsets()
+	os.DeleteFunc(func(o Offset) bool { return o.At < 0 || l[o.Topic][o.Partition].Err != nil })
+	return os
+}
+
+func (l ListedOffsets) offsets() Offsets {
 	o := make(Offsets)
 	l.Each(func(l ListedOffset) {
 		o.Add(Offset{
@@ -391,9 +400,10 @@ func (l ListedOffsets) Offsets() Offsets {
 	return o
 }
 
-// KOffsets returns these listed offsets as a kgo offset map.
+// KOffsets returns these listed offsets as a kgo offset map. A partition that
+// the broker returned no offset for is at -1, the partition end.
 func (l ListedOffsets) KOffsets() map[string]map[int32]kgo.Offset {
-	return l.Offsets().KOffsets()
+	return l.offsets().KOffsets()
 }
 
 // ListStartOffsets returns the start (oldest) offsets for each partition in
@@ -488,15 +498,47 @@ func (cl *Client) ListCommittedOffsets(ctx context.Context, topics ...string) (L
 // the current end offset. A negative millisecond, a time before 1970, lists the
 // start offsets, without timestamps.
 //
+// Kafka 0.10.0 and older look up whole segments by time and return no
+// timestamps, so with those brokers an offset can be before the millisecond.
+//
 // If any topics being listed do not exist, a special -1 partition is added
 // to the response with the expected error code kerr.UnknownTopicOrPartition.
 //
 // This may return *ShardErrors.
 func (cl *Client) ListOffsetsAfterMilli(ctx context.Context, millisecond int64, topics ...string) (ListedOffsets, error) {
 	if millisecond < 0 { // ListOffsets reserves negative timestamps, such as -1 for the end
-		millisecond = -2 // the log start
+		return cl.listOffsets(ctx, 0, -2, topics) // the log start
 	}
-	return cl.listOffsets(ctx, 0, millisecond, topics)
+	tds, err := cl.ListTopics(ctx, topics...)
+	if err != nil {
+		return nil, err
+	}
+
+	// We list the ends before the timestamp. If we listed the ends second,
+	// a matching record could be produced between the two listings, and we
+	// would return the end past that record.
+	ends, endErr := cl.listTopicOffsets(ctx, 0, -1, tds)
+	list, err := cl.listTopicOffsets(ctx, 0, millisecond, tds)
+	listStarts := sync.OnceValues(func() (ListedOffsets, error) { return cl.listTopicOffsets(ctx, 0, -2, tds) })
+	var missingErr error
+	for t, ps := range list {
+		for p, o := range ps {
+			if o.Err != nil || o.Offset >= 0 {
+				continue
+			}
+			from, fromErr := ends, endErr
+			if o.Offset == -2 { // an empty ListOffsets v0 answer
+				from, fromErr = listStarts()
+			}
+			if o, ok := from.Lookup(t, p); ok {
+				ps[p] = o
+			} else {
+				delete(ps, p)
+				missingErr = fromErr
+			}
+		}
+	}
+	return list, mergeShardErrs(missingErr, err)
 }
 
 func (cl *Client) listOffsets(ctx context.Context, isolation int8, timestamp int64, topics []string) (ListedOffsets, error) {
@@ -504,10 +546,10 @@ func (cl *Client) listOffsets(ctx context.Context, isolation int8, timestamp int
 	if err != nil {
 		return nil, err
 	}
+	return cl.listTopicOffsets(ctx, isolation, timestamp, tds)
+}
 
-	// If we request with timestamps, we may request twice: once for after
-	// timestamps, and once for any -1 (and no error) offsets where the
-	// timestamp is in the future.
+func (cl *Client) listTopicOffsets(ctx context.Context, isolation int8, timestamp int64, tds TopicDetails) (ListedOffsets, error) {
 	list := make(ListedOffsets)
 
 	for _, td := range tds {
@@ -521,7 +563,6 @@ func (cl *Client) listOffsets(ctx context.Context, isolation int8, timestamp int
 			}
 		}
 	}
-	rerequest := make(map[string][]int32)
 	shardfn := func(kr kmsg.Response) error {
 		resp := kr.(*kmsg.ListOffsetsResponse)
 		for _, t := range resp.Topics {
@@ -534,24 +575,24 @@ func (cl *Client) listOffsets(ctx context.Context, isolation int8, timestamp int
 				if err := maybeAuthErr(p.ErrorCode); err != nil {
 					return err
 				}
+				offset := p.Offset
+				if old := p.OldStyleOffsets; len(old) > 0 {
+					offset = old[0]
+				} else if resp.Version == 0 && timestamp >= 0 && p.ErrorCode == 0 {
+					// v0 lists the start offsets of the segments last
+					// modified at or before timestamp. If there are none,
+					// any segment can have the first matching record, so
+					// we use -2. ListOffsetsAfterMilli turns -2 into the
+					// log start.
+					offset = -2
+				}
 				lt[p.Partition] = ListedOffset{
 					Topic:       t.Topic,
 					Partition:   p.Partition,
 					Timestamp:   p.Timestamp,
-					Offset:      p.Offset,
+					Offset:      offset,
 					LeaderEpoch: p.LeaderEpoch,
 					Err:         kerr.ErrorForCode(p.ErrorCode),
-				}
-				// Rerequest only for real by-time listings (their -1 means
-				// "no offset at or after this timestamp"; we return end
-				// offsets, the documented ListOffsetsAfterMilli fallback).
-				// The special negative listings must NOT rerequest: -1 is
-				// their honest answer (an empty partition has no max
-				// timestamp offset; an untiered partition has no remote
-				// offset), and rewriting it with the end offset invents an
-				// answer the broker never gave.
-				if timestamp >= 0 && p.Offset == -1 && p.ErrorCode == 0 {
-					rerequest[t.Topic] = append(rerequest[t.Topic], p.Partition)
 				}
 			}
 		}
@@ -576,22 +617,5 @@ func (cl *Client) listOffsets(ctx context.Context, isolation int8, timestamp int
 		req.Topics = append(req.Topics, rt)
 	}
 	shards := cl.cl.RequestSharded(ctx, req)
-	err = shardErrEach(req, shards, shardfn)
-	if len(rerequest) > 0 {
-		req.Topics = req.Topics[:0]
-		for t, ps := range rerequest {
-			rt := kmsg.NewListOffsetsRequestTopic()
-			rt.Topic = t
-			for _, p := range ps {
-				rp := kmsg.NewListOffsetsRequestTopicPartition()
-				rp.Partition = p
-				rp.Timestamp = -1 // we always list end offsets when rerequesting
-				rt.Partitions = append(rt.Partitions, rp)
-			}
-			req.Topics = append(req.Topics, rt)
-		}
-		shards = cl.cl.RequestSharded(ctx, req)
-		err = mergeShardErrs(err, shardErrEach(req, shards, shardfn))
-	}
-	return list, err
+	return list, shardErrEach(req, shards, shardfn)
 }

@@ -109,11 +109,15 @@ func NoResetOffset() Offset {
 //
 //	AfterMilli(time.Now().UnixMilli())
 //
-// As a reset offset, this resumes at the first offset after this timestamp. You
-// can use NoResetOffset().AfterMilli(...) to instead switch the client to a
-// fatal state on an OffsetOutOfRange error (for the affected partition).
+// As a reset offset, this resumes at the first offset after this timestamp, or
+// at the offset the client was consuming, whichever is earlier. You can use
+// NoResetOffset().AfterMilli(...) to instead switch the client to a fatal
+// state on an OffsetOutOfRange error (for the affected partition).
 //
 // A negative millisecond, a time before 1970, is the start of the partition.
+//
+// Kafka 0.10.0 and older look up whole segments by time, so with those brokers
+// the offset can be before the timestamp.
 func (o Offset) AfterMilli(millisec int64) Offset {
 	o.at = millisec
 	o.relative = 0
@@ -2565,8 +2569,7 @@ func alignListResps(a, b *kmsg.ListOffsetsResponse) {
 		}
 		// As well, for topics that match, we only keep partitions that
 		// match. In this case, we also want both partitions to be
-		// error free, otherwise we keep an error on both. If one has
-		// old style offsets, both must.
+		// error free, otherwise we keep an error on both.
 		lp := lt[0].Partitions
 		rp := rt[0].Partitions
 		lkeepp := lp[:0]
@@ -2577,12 +2580,6 @@ func alignListResps(a, b *kmsg.ListOffsetsResponse) {
 				continue
 			}
 			if rp[0].Partition < lp[0].Partition {
-				rp = rp[1:]
-				continue
-			}
-			if len(lp[0].OldStyleOffsets) > 0 && len(rp[0].OldStyleOffsets) == 0 ||
-				len(lp[0].OldStyleOffsets) == 0 && len(rp[0].OldStyleOffsets) > 0 {
-				lp = lp[1:]
 				rp = rp[1:]
 				continue
 			}
@@ -2728,10 +2725,18 @@ func (cl *Client) listOffsetsForBrokerLoad(ctx context.Context, broker *broker, 
 				p := &resp2.Topics[i].Partitions[j]
 				return poffset(p), p.LeaderEpoch
 			}
-			third := func() (int64, int32) {
-				p := &resp3.Topics[i].Partitions[j]
+			// ListOffsets v0 lists the start offsets of the segments
+			// last modified at or before our timestamp. If there are
+			// none, any segment can have the first record we want, so
+			// we use the log start, the oldest offset in the first
+			// response.
+			listedByTime := func(p *kmsg.ListOffsetsResponseTopicPartition) (int64, int32) {
+				if old := rPartition.OldStyleOffsets; poffset(p) == -1 && len(old) > 0 {
+					return old[len(old)-1], -1
+				}
 				return poffset(p), p.LeaderEpoch
 			}
+			third := func() (int64, int32) { return listedByTime(&resp3.Topics[i].Partitions[j]) }
 
 			// We ensured the resp2 shape is as we want and has no
 			// error, so resp2 lookups are safe.
@@ -2788,10 +2793,10 @@ func (cl *Client) listOffsetsForBrokerLoad(ctx context.Context, broker *broker, 
 				}
 			} else if loadPart.startsByTime() {
 				// We listed the end offset, and then the first offset
-				// at or after our timestamp. If no record matched, the
-				// second answer is -1 and we keep the end.
-				if p := &resp2.Topics[i].Partitions[j]; poffset(p) != -1 {
-					offset, epoch = poffset(p), p.LeaderEpoch
+				// at or after our timestamp. If listedByTime returns
+				// -1, no record matched and we keep the end.
+				if o, e := listedByTime(&resp2.Topics[i].Partitions[j]); o != -1 {
+					offset, epoch = o, e
 				}
 			} else if loadPart.at >= 0 {
 				// If an exact offset, we listed start and end.
@@ -2825,13 +2830,13 @@ func (cl *Client) listOffsetsForBrokerLoad(ctx context.Context, broker *broker, 
 			// Every arm above yields a non-negative offset from a
 			// well-behaved broker: by-time listings exist only for
 			// afterMilli and for a reset after consuming, whose -1
-			// is replaced by the end listing and by the offset we
-			// were at, and the start/end/exact arms bound within
-			// the responses. A negative offset here means the broker
-			// violated the protocol; clamping to 0 (the old
-			// behavior) would silently re-consume the partition
-			// from the start. Surface the misbehavior and retry
-			// the load instead.
+			// is replaced by the end listing, by the offset we were
+			// at, or, with v0, by the log start, and the
+			// start/end/exact arms bound within the responses. A
+			// negative offset here means the broker violated the
+			// protocol; clamping to 0 (the old behavior) would
+			// silently re-consume the partition from the start.
+			// Surface the misbehavior and retry the load instead.
 			if offset < 0 {
 				loaded.add(loadedOffset{
 					topic:     topic,
@@ -3083,7 +3088,7 @@ func (o offsetLoadMap) buildListReq(isolationLevel int8, reset Offset, lookbacks
 			p.Partition = partition
 			p.CurrentLeaderEpoch = offset.currentEpoch // KIP-320
 			p.Timestamp = timestamp
-			p.MaxNumOffsets = 1
+			p.MaxNumOffsets = math.MaxInt32 // v0 only: list every segment
 
 			parts = append(parts, p)
 		}

@@ -237,8 +237,6 @@ func NewCluster(opts ...Opt) (*Cluster, error) {
 	c.shareGroups.c = c
 	c.shareGroups.gs = make(map[string]*shareGroup)
 	c.shareGroups.sessions = make(map[shareSessionKey]*shareSession)
-	c.shareGroups.connWatch = make(map[*clientConn]struct{})
-	c.shareGroups.disconnCh = make(chan *clientConn, 16)
 	c.shareGroups.watchFetchCh = make(chan *watchShareFetch, 16)
 	c.pids.c = c
 	c.pids.ids = make(map[int64]*pidinfo)
@@ -513,8 +511,6 @@ outer:
 	for {
 		var (
 			creq    *clientReq
-			w       *watchFetch
-			wsf     *watchShareFetch
 			s       *slept
 			kreq    kmsg.Request
 			kresp   kmsg.Response
@@ -547,11 +543,6 @@ outer:
 			c.shareGroups.sweepAllExpiredAcquisitions()
 			continue
 
-		case cc := <-c.shareGroups.disconnCh:
-			delete(c.shareGroups.connWatch, cc)
-			c.shareGroups.cleanupSessionsForConn(cc)
-			continue
-
 		case admin := <-c.adminCh:
 			admin()
 			// If the admin function closed c.die (shutdown persist),
@@ -566,6 +557,11 @@ outer:
 			continue
 
 		case creq = <-c.reqCh:
+			if creq.kreq == nil { // the connection dropped
+				creq.cc.dropped = true
+				c.shareGroups.cleanupSessionsForConn(creq.cc)
+				continue
+			}
 			if c.cfg.sleepOutOfOrder {
 				break
 			}
@@ -634,14 +630,14 @@ outer:
 				}
 			}
 
-		case w = <-c.watchFetchCh:
+		case w := <-c.watchFetchCh:
 			if w.cleaned {
 				continue // already cleaned up, this is an extraneous timer fire
 			}
 			w.cleanup()
 			creq = w.creq
 
-		case wsf = <-c.shareGroups.watchFetchCh:
+		case wsf := <-c.shareGroups.watchFetchCh:
 			if wsf.cleaned {
 				continue
 			}
@@ -689,7 +685,7 @@ outer:
 		case kmsg.Produce:
 			kresp, err = c.handleProduce(creq)
 		case kmsg.Fetch:
-			kresp, err = c.handleFetch(creq, w)
+			kresp, err = c.handleFetch(creq, creq.w)
 		case kmsg.ListOffsets:
 			kresp, err = c.handleListOffsets(creq)
 		case kmsg.Metadata:
@@ -801,7 +797,7 @@ outer:
 		case kmsg.ShareGroupDescribe:
 			kresp, err = c.handleShareGroupDescribe(creq)
 		case kmsg.ShareFetch:
-			kresp, err = c.handleShareFetch(creq, wsf)
+			kresp, err = c.handleShareFetch(creq, creq.wsf)
 		case kmsg.ShareAcknowledge:
 			kresp, err = c.handleShareAcknowledge(creq)
 		case kmsg.DescribeShareGroupOffsets:

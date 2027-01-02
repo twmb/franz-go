@@ -703,8 +703,16 @@ func (os OffsetResponses) Keep(o Offsets) {
 	})
 }
 
-// Offsets returns these offset responses as offsets.
+// Offsets returns these offset responses as offsets. Partitions that have no
+// offset, such as those without a commit, are left out, so the result is empty
+// if the group has no commits.
 func (os OffsetResponses) Offsets() Offsets {
+	i := os.offsets()
+	i.DeleteFunc(func(o Offset) bool { return o.At < 0 })
+	return i
+}
+
+func (os OffsetResponses) offsets() Offsets {
 	i := make(Offsets)
 	os.Each(func(o OffsetResponse) {
 		i.Add(o.Offset)
@@ -712,9 +720,10 @@ func (os OffsetResponses) Offsets() Offsets {
 	return i
 }
 
-// KOffsets returns these offset responses as a kgo offset map.
+// KOffsets returns these offset responses as a kgo offset map. Partitions that
+// have no offset, such as those without a commit, are at -1, the end.
 func (os OffsetResponses) KOffsets() map[string]map[int32]kgo.Offset {
-	return os.Offsets().KOffsets()
+	return os.offsets().KOffsets()
 }
 
 // KeepFunc keeps only the offsets for which fn returns true.
@@ -1060,8 +1069,8 @@ const FetchAllGroupTopics = "|fetch-all-group-topics|"
 // topic/partition that does not yet have a commit.
 //
 // If any partition fetched or listed has an error, this function returns an
-// error. The returned offset responses are ready to be used or converted
-// directly to pure offsets with Offsets, or into kgo offsets with KOffsets.
+// error. The returned offset responses are ready to be used or converted with
+// Offsets, which leaves out partitions without a commit, or with KOffsets.
 //
 // By default, this function returns offsets for only the requested topics. You
 // can use the special "topic" [FetchAllGroupTopics] to return all committed-to
@@ -1423,7 +1432,7 @@ type GroupMemberLag struct {
 	Topic     string // Topic is the topic this lag is for.
 	Partition int32  // Partition is the partition this lag is for.
 
-	Commit Offset       // Commit is this member's current offset commit.
+	Commit Offset       // Commit is this member's current offset commit. Its At is -1 if there is no commit.
 	Start  ListedOffset // Start is a reference to the start of this partition, if provided. Start offsets are optional; if not provided, Start.Err is a non-nil error saying this partition is missing from list offsets. This is always present if lag is calculated via Client.Lag.
 	End    ListedOffset // End is a reference to the end offset of this partition.
 	Lag    int64        // Lag is how far behind this member is, or -1 if Err is non-nil. A Start error is ignored: with no commit and a Start error, Lag is the end offset.
@@ -2878,7 +2887,7 @@ type ShareOffset struct {
 	Topic       string  // Topic is the topic name.
 	TopicID     TopicID // TopicID is the unique topic ID.
 	Partition   int32   // Partition is the partition index.
-	StartOffset int64   // StartOffset is the share-partition start offset.
+	StartOffset int64   // StartOffset is the share-partition start offset, or -1 if there is none.
 	LeaderEpoch int32   // LeaderEpoch is the leader epoch of the partition.
 	Lag         int64   // Lag is the share-partition lag, or -1 if not available.
 	Err         error   // Err is non-nil if this partition had an error.

@@ -759,6 +759,28 @@ func TestIssueTimestampInclusivity(t *testing.T) {
 			)
 		}
 	}
+
+	// A matching record can arrive between the two listings. The answer
+	// must not be past that record.
+	var lists int
+	prod := newPlainClient(t, c)
+	c.ControlKey(int16(kmsg.ListOffsets), func(kmsg.Request) (kmsg.Response, error, bool) {
+		c.KeepControl()
+		lists++
+		if lists == 2 {
+			c.SleepControl(func() {
+				produceSync(t, prod, &kgo.Record{Topic: testTopic, Timestamp: time.UnixMilli(12_000)})
+			})
+		}
+		return nil, nil, false
+	})
+	offsets, err := adm.ListOffsetsAfterMilli(ctx, 11_000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if o, _ := offsets.Lookup(testTopic, 0); lists != 2 || o.Offset != 15 {
+		t.Errorf("got %d listings and offset %d, want 2 listings and offset 15", lists, o.Offset)
+	}
 }
 
 func TestIssue1142(t *testing.T) {
@@ -5650,6 +5672,30 @@ func TestListOffsetsV0(t *testing.T) {
 	check("-2", list(-2, 10), []int64{0})
 	check("before everything", list(0, 10), nil)
 	check("after everything", list(time.Now().Add(time.Hour).UnixMilli(), 10), []int64{3, 2, 1, 0})
+
+	adm := kadm.NewClient(cl)
+	for _, test := range []struct {
+		name string
+		list func(context.Context, ...string) (kadm.ListedOffsets, error)
+		want int64
+	}{
+		{"start", adm.ListStartOffsets, 0},
+		{"end", adm.ListEndOffsets, 3},
+		{"before everything", func(ctx context.Context, topics ...string) (kadm.ListedOffsets, error) {
+			return adm.ListOffsetsAfterMilli(ctx, 0, topics...)
+		}, 0},
+		{"after everything", func(ctx context.Context, topics ...string) (kadm.ListedOffsets, error) {
+			return adm.ListOffsetsAfterMilli(ctx, time.Now().Add(time.Hour).UnixMilli(), topics...)
+		}, 3},
+	} {
+		listed, err := test.list(ctx, topic)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if o, _ := listed.Lookup(topic, 0); o.Offset != test.want {
+			t.Errorf("kadm %s: got offset %d, want %d", test.name, o.Offset, test.want)
+		}
+	}
 
 	// A timestamp equal to segment 1's modification time lists from the
 	// last segment modified at or before it down to the first.
